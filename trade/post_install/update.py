@@ -48,6 +48,59 @@ def _pip_env() -> dict:
     return env
 
 
+_GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
+
+
+def _run(
+    cmd: list[str],
+    *,
+    timeout: int | float,
+    step: str,
+    cwd: str | Path | None = None,
+    kind: str = "git",
+    reraise_not_found: bool = False,
+) -> subprocess.CompletedProcess:
+    """统一子进程调用包装：注入非交互环境并把 TimeoutExpired/OSError 转为结构化失败。
+
+    为什么必须统一包装：pip / git 超时抛出的 subprocess.TimeoutExpired 一旦穿透
+    update_trade()，会导致代码已切到新提交却跳过回滚、依赖装到一半。
+    返回码约定：124 = 超时，127 = 命令不存在，126 = 其他 OSError。
+    """
+    if kind == "git":
+        env = {**os.environ, **_GIT_ENV}
+    elif kind == "pip":
+        env = _pip_env()
+    else:
+        env = None
+
+    kwargs: dict = {
+        "capture_output": True,
+        "text": True,
+        "timeout": timeout,
+    }
+    if cwd is not None:
+        kwargs["cwd"] = str(cwd)
+    if env is not None:
+        kwargs["env"] = env
+
+    try:
+        return subprocess.run(cmd, **kwargs)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            cmd, 124, "", f"{step} 超时（{int(timeout)} 秒）"
+        )
+    except FileNotFoundError:
+        if reraise_not_found:
+            raise
+        return subprocess.CompletedProcess(
+            cmd, 127, "", f"{step} 命令未找到：{cmd[0] if cmd else ''}"
+        )
+    except OSError as exc:
+        return subprocess.CompletedProcess(
+            cmd, 126, "", f"{step} 执行失败：{exc}"
+        )
+
+
 def _trade_venv_python() -> Path | None:
     """Trade 自己的虚拟环境解释器；不存在（或不是 venv）返回 None。"""
     for base in (_get_trade_home() / "venv", Path.home() / ".trade" / "venv"):
@@ -353,9 +406,11 @@ def _install_trade_package(trade_dir: Path, emit, warnings: list[str]) -> str | 
     python.exe + server.py（见 win_setup.resolve_trade_command）。所以这里降级为
     警告，**升级照常算成功**（可用性高于一切）。
     """
-    result = subprocess.run(
+    result = _run(
         _pip_install_args("-e", str(trade_dir), "--no-deps"),
-        capture_output=True, text=True, timeout=600, env=_pip_env(),
+        timeout=600,
+        step="Step 3 pip install -e .",
+        kind="pip",
     )
     if result.returncode == 0:
         emit("  ✓ Package updated")
@@ -456,7 +511,7 @@ def _git_head(trade_dir: Path) -> str | None:
 
 #: git 子进程的固定环境：禁止任何交互提示。
 #: 私有仓库/凭证过期时，`git` 会在后台服务里静等账号密码，界面永远停在"更新中"。
-_GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
+# _GIT_ENV 已在模块顶部定义，此处复用同一配置
 
 # 更新跟随的分支（2026-11-20 决定）：main 开发，stable 只在验证后快进。
 # 环境变量可覆盖，用于回滚到 main 或临时测试其它分支。
@@ -634,17 +689,25 @@ def _sync_to_update_branch(trade_dir: Path, target_sha: str) -> subprocess.Compl
     更新分支合进 main 且从此不再快进。`fetch` + `checkout -B` 能一次性完成
     「切换分支 + 对齐到确认过的提交」（2026-11-20 起更新跟随 stable）。
     """
-    fetch = subprocess.run(
+    fetch = _run(
         ["git", "fetch", "origin", _UPDATE_BRANCH],
-        cwd=str(trade_dir), capture_output=True, text=True, timeout=120,
+        cwd=trade_dir,
+        timeout=120,
+        step="Step 1 git fetch",
+        kind="git",
+        reraise_not_found=True,
     )
-    # 拉取失败原样返回，交给调用方走现有的 stash/重试流程
+    # 拉取失败原样返回，交给调用方走现有的 stash/重试流程（超时 124 直接致命失败）
     if fetch.returncode != 0:
         return fetch
     # fetch 成功后再把本地分支对齐到钉选提交（checkout 失败同样交给调用方）
-    return subprocess.run(
+    return _run(
         ["git", "checkout", "-B", _UPDATE_BRANCH, target_sha],
-        cwd=str(trade_dir), capture_output=True, text=True, timeout=120,
+        cwd=trade_dir,
+        timeout=120,
+        step="Step 1 git checkout",
+        kind="git",
+        reraise_not_found=True,
     )
 
 
@@ -896,9 +959,12 @@ def update_trade(
             }
         _emit(f"  ℹ️ 本次安装钉选提交：{target_sha[:8]}")
         try:
-            clone_result = subprocess.run(
+            clone_result = _run(
                 ["git", "clone", _REPO_URL, str(trade_dir)],
-                capture_output=True, text=True, timeout=300,
+                timeout=300,
+                step="Step 1 git clone",
+                kind="git",
+                reraise_not_found=True,
             )
         except FileNotFoundError:
             _emit("  ❌ git 命令未找到，请先安装 Git for Windows 并重启终端")
@@ -910,9 +976,12 @@ def update_trade(
             errors.append(f"git clone failed: {err}")
             return {"ok": False, "version": "", "error": err, "errors": errors, "warnings": warnings, "messages": messages}
         # 把本地更新分支指到钉选提交（clone 期间远端可能被推进）；之后回读校验
-        pinned = subprocess.run(
+        pinned = _run(
             ["git", "checkout", "-B", _UPDATE_BRANCH, target_sha],
-            cwd=str(trade_dir), capture_output=True, text=True, timeout=120,
+            cwd=trade_dir,
+            timeout=120,
+            step="Step 1 git checkout",
+            kind="git",
         )
         if pinned.returncode != 0:
             err = (pinned.stderr or pinned.stdout).strip()
@@ -955,20 +1024,29 @@ def update_trade(
             return {"ok": False, "version": "", "error": "Git 未安装或不在 PATH 中，请先安装 Git for Windows", "errors": errors, "warnings": warnings, "messages": messages}
         if result.returncode != 0:
             err_text = result.stderr.strip()
+            # 超时（124）直接致命中止并回滚，不再无意义地 stash 重试
+            if result.returncode == 124:
+                _emit(f"  ❌ {err_text}")
+                errors.append(err_text)
+                _rollback_if_possible(err_text)
+                return {
+                    "ok": False, "version": "", "error": err_text,
+                    "errors": errors, "warnings": warnings, "messages": messages,
+                }
             _emit(f"  ⚠ git 同步失败: {err_text}")
             _emit("  💡 尝试自动 stash 后重试...")
-            stash = subprocess.run(
-                ["git", "stash"], cwd=str(trade_dir),
-                capture_output=True, text=True, timeout=30,
+            stash = _run(
+                ["git", "stash"], cwd=trade_dir,
+                timeout=30, step="Step 1 git stash", kind="git",
             )
             if stash.returncode == 0:
                 # stash 成功后重试同一套「fetch + checkout」同步
                 sync_retry = _sync_to_update_branch(trade_dir, target_sha)
                 if sync_retry.returncode == 0:
                     _emit(f"  ✓ 已同步到 {_UPDATE_BRANCH}@{target_sha[:8]}（stash 后重试）")
-                    pop = subprocess.run(
-                        ["git", "stash", "pop"], cwd=str(trade_dir),
-                        capture_output=True, text=True, timeout=30,
+                    pop = _run(
+                        ["git", "stash", "pop"], cwd=trade_dir,
+                        timeout=30, step="Step 1 git stash pop", kind="git",
                     )
                     # stash pop 冲突：index 进入 unmerged 状态，后续 reset --keep 必然
                     # fatal。必须立即中止，并把代码恢复到升级前（改动仍在 stash 里，
@@ -976,10 +1054,10 @@ def update_trade(
                     if pop.returncode != 0:
                         _emit(f"  ⚠ git stash pop 冲突：{pop.stderr.strip()}")
                         if pre_update_sha:
-                            hard = subprocess.run(
+                            hard = _run(
                                 ["git", "reset", "--hard", pre_update_sha],
-                                cwd=str(trade_dir), capture_output=True,
-                                text=True, timeout=120,
+                                cwd=trade_dir, timeout=120,
+                                step="Step 1 git reset --hard", kind="git",
                             )
                             if hard.returncode == 0:
                                 _emit(f"  ↩ 已恢复到升级前代码（{pre_update_sha[:8]}）")
@@ -1027,9 +1105,10 @@ def update_trade(
 
         # 用户确认过的固定提交：拉取后钉回该提交（拉取期间远端可能已前进）。
         if requested_sha:
-            anc = subprocess.run(
+            anc = _run(
                 ["git", "merge-base", "--is-ancestor", target_sha, "FETCH_HEAD"],
-                cwd=str(trade_dir), capture_output=True, text=True, timeout=60,
+                cwd=trade_dir, timeout=60,
+                step="Step 1 git merge-base", kind="git",
             )
             if anc.returncode != 0:
                 # 内部标记保留 main 字样：既有失败识别与测试依赖它
@@ -1041,9 +1120,10 @@ def update_trade(
                     "error": f"目标提交不在 {_UPDATE_BRANCH} 分支上，请重新检查更新后重试。",
                     "errors": errors, "warnings": warnings, "messages": messages,
                 }
-            pin = subprocess.run(
+            pin = _run(
                 ["git", "reset", "--keep", target_sha],
-                cwd=str(trade_dir), capture_output=True, text=True, timeout=120,
+                cwd=trade_dir, timeout=120,
+                step="Step 1 git reset --keep", kind="git",
             )
             if pin.returncode != 0:
                 detail = (pin.stderr or pin.stdout).strip()[:200]
@@ -1107,9 +1187,11 @@ def update_trade(
     _emit("→ Step 3/6: pip install ...")
     req_file = trade_dir / "requirements.txt"
     if req_file.is_file():
-        result = subprocess.run(
+        result = _run(
             _pip_install_args("-r", str(req_file)),
-            capture_output=True, text=True, timeout=600, env=_pip_env(),
+            timeout=600,
+            step="Step 3 pip install -r requirements.txt",
+            kind="pip",
         )
         if result.returncode != 0:
             err = result.stderr.strip()

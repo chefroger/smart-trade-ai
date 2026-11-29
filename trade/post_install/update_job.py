@@ -514,12 +514,12 @@ def start_update_job(
             import traceback
 
             traceback.print_exc()
-            log_path = logger(str(exc))
+            log_path = logger(f"未预期异常，已尝试回滚：{exc}")
             result = {
                 "ok": False,
                 "version": "",
                 "target_sha": target_sha or "",
-                "error": f"更新过程中出现异常：{exc}",
+                "error": f"更新过程中出现未预期异常（已尝试回滚）：{exc}",
                 "errors": [str(exc)],
                 "warnings": [],
                 "messages": [],
