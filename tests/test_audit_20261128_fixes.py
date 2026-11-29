@@ -283,3 +283,87 @@ def test_p2_b_retry_job_source_recomputes_verdict_and_rejects_running(tmp_path, 
     assert json.loads(json.dumps(saved["report"]))["layers"]["domain_intel"]["registered"] is True
 
 
+def test_p3_h_retry_without_report_rejected_before_network(tmp_path, monkeypatch):
+    """P3-H：无报告的 failed 任务在发起任何网络请求前即拒绝重试；有部分报告的 cancelled 任务仍可重试。"""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from trade import database as db_mod
+    from trade import osint_jobs
+    from trade.api.deps import _ACTIVE_COMPANY, set_session_token
+    from trade.api.osint_jobs import router as osint_jobs_router
+
+    db_path = tmp_path / "p3h.db"
+    monkeypatch.setattr(db_mod, "_get_db_path", lambda: db_path)
+    db_mod.init_db()
+    conn = db_mod.get_connection()
+    try:
+        conn.execute("INSERT INTO companies (id, name, slug) VALUES (1, 'Fictional Co', 'fictional')")
+        conn.execute(
+            "INSERT INTO trade_companies (company_id, data_dir, is_active) VALUES (1, ?, 1)",
+            (str(tmp_path),),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    whois_calls = {"n": 0}
+
+    def _spy_whois(dom):
+        whois_calls["n"] += 1
+        return {"domain": dom, "registered": True, "days_old": 4000, "age_category": "old"}
+
+    monkeypatch.setattr("trade.osint.orchestrator.domain_whois", _spy_whois)
+
+    # 1) failed 且 report 为 None → 直接抛 ValueError 且不触发任何网络调用
+    failed_job, _ = osint_jobs.create_job(1, "fictional-failed.org")
+    osint_jobs._update_status(failed_job["id"], "failed", None)
+    with pytest.raises(ValueError, match="此任务没有可合并的报告，请重新发起背调"):
+        osint_jobs.retry_job_source(1, failed_job["id"], "domain_intel")
+    assert whois_calls["n"] == 0
+
+    # 通过 FastAPI 路由校验返回 400 且含中文提示
+    app = FastAPI()
+    app.include_router(osint_jobs_router, prefix="/api/trade")
+    client = TestClient(app)
+    set_session_token("tok-p3h")
+    _ACTIVE_COMPANY["tok-p3h"] = 1
+    try:
+        r = client.post(
+            f"/api/trade/osint/jobs/{failed_job['id']}/retry-source",
+            headers={"X-Hermes-Session-Token": "tok-p3h", "X-Company-ID": "1"},
+            json={"source": "domain_intel"},
+        )
+        assert r.status_code == 400
+        assert "此任务没有可合并的报告，请重新发起背调" in r.json()["detail"]
+        assert whois_calls["n"] == 0
+    finally:
+        _ACTIVE_COMPANY.pop("tok-p3h", None)
+
+    # 2) cancelled 但已有部分报告 → 仍允许重试并合并
+    cancelled_job, _ = osint_jobs.create_job(1, "fictional-cancelled.org")
+    partial_report = {
+        "target": "fictional-cancelled.org",
+        "target_type": "domain",
+        "overall_rating": "incomplete",
+        "overall_score": None,
+        "flags": [],
+        "unverified": ["domain_intel"],
+        "layers": {
+            "domain_intel": {"error": "网络或代理连接失败", "error_code": "network", "retryable": True},
+            "sanctions": {"is_sanctioned": False, "hits": [], "coverage": {"degraded": False}},
+            "tech_stack": {"technologies": ["nginx"]},
+            "email_registration": None,
+            "email_verification": None,
+            "linkedin": None,
+        },
+        "sources": {},
+        "recommendations": [],
+    }
+    osint_jobs._update_status(cancelled_job["id"], "cancelled", partial_report)
+    res = osint_jobs.retry_job_source(1, cancelled_job["id"], "domain_intel")
+    assert res is not None and res["status"] == "hit"
+    assert whois_calls["n"] == 1
+
+
+

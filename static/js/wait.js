@@ -521,6 +521,12 @@
                     retryBtn.textContent = '重试该层';
                     return;
                   }
+                  if (res.error) {
+                    selfWait._log('重试失败：' + String(res.error), 'bad', s2.label);
+                    retryBtn.disabled = false;
+                    retryBtn.textContent = '重试该层';
+                    return;
+                  }
                   var st2 = SRC_STATUS[res.status] || res.status || '完成';
                   var ec2 = res.error_code && ERROR_CODE_ZH[res.error_code] ? ERROR_CODE_ZH[res.error_code] : '';
                   var d2 = '重试结果：' + st2 + (ec2 ? '（' + ec2 + '）' : '') + (res.ms != null ? ' · ' + (res.ms / 1000).toFixed(1) + 's' : '');

@@ -400,6 +400,9 @@ def retry_job_source(company_id: int, job_id: int, source: str) -> dict | None:
     # 运行中/排队中禁止单层重试，避免结果不落库或被主流程最终报告覆盖（P2-B）
     if job.get("status") not in TERMINAL:
         raise ValueError("任务仍在运行中，请等待本轮完成后再重试失败层")
+    # 失败/取消且没有任何可合并报告的任务，禁止空跑网络请求后丢弃结果（P3-H）
+    if not isinstance(job.get("report"), dict):
+        raise ValueError("此任务没有可合并的报告，请重新发起背调")
 
     src_key = str(source or "").strip()
     if not src_key:

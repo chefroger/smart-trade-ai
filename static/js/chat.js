@@ -2192,8 +2192,9 @@ function _attachOsintTaskPanel(container, job) {
     _watchOsintJob(jobId);
 }
 
+// #region osint_retry
 function _retryOsintSource(jobId, source) {
-    /** 单独重试背调任务的某个可重试来源（P2-4）。 */
+    /** 单独重试背调任务的某个可重试来源（P2-4 / P3-H：非 2xx 返回 {error} 供面板展示）。 */
     return fetch('/api/trade/osint/jobs/' + encodeURIComponent(jobId) + '/retry-source', {
         method: 'POST',
         headers: {
@@ -2203,9 +2204,17 @@ function _retryOsintSource(jobId, source) {
         },
         body: JSON.stringify({source: String(source || '')}),
     }).then(function (resp) {
-        return resp.ok ? resp.json() : null;
-    }).catch(function () { return null; });
+        if (resp.ok) return resp.json();
+        return resp.json().then(function (body) {
+            return {error: String((body && body.detail) || '重试失败，请稍后再试')};
+        }, function () {
+            return {error: '重试失败，请稍后再试'};
+        });
+    }).catch(function () {
+        return {error: '网络错误，请稍后再试'};
+    });
 }
+// #endregion osint_retry
 
 function _watchOsintJob(jobId) {
     if (_osintJobReaders[jobId]) return;
