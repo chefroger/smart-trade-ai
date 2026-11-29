@@ -7,10 +7,10 @@
 - **Excel 防公式注入指引升级（P3-I）**：系统提示词与 `b2b-doc-generation` 技能改教逐单元格使用 `write_xlsx_text_cell`（置 `data_type='s'`），避免型号/零件号出现字面撇号。
 - **行为变更（M4 / G4 背调评级）**：当全部公开数据源均调用失败（超时 / 限流 / 网络或上游异常）时，背调总评由 `limited` 改为 `incomplete`（「未完成核验」），避免将未查通的数据源误读为无风险。
 - **数据安全（M3 凭据擦除收窄）**：软删除公司时不再对整个目录做宽泛子串匹配或误删 Keynote `.key` / `Company Credentials *.pptx` / `Secretary_*.xlsx` 及 `libraries/`、`clients/` 业务子目录；仅精确擦除已知凭据文件与 PEM 格式私钥，并在审计日志记录相对路径。
-- **M7 软预算与历史预估接线**：补齐 `chat.py` 同步/流式对话的软 token 预算注册、实时用量同步与释放，补传真实 `duration_ms`，修正 `skill_history_stats` 价格窗口标签与措辞。
-- **背调单层重试（P2-4）**：新增 `POST /osint/jobs/{id}/retry-source` 接口并接入 `TradeWait`「重试该层」按钮及样式；无报告的失败任务拒绝无效重试并向面板展示具体失败原因。
+- **M7 软预算与历史预估接线**：软预算代码已接入对话链路，**默认关闭**（`TRADE_TASK_SOFT_TOKEN_BUDGET` 默认 `0`），不会因 token 影响使用；账本继续精确记录 token、费用、耗时（补传真实 `duration_ms`），并修正 `skill_history_stats` 价格窗口标签与措辞。需要时可设为 `auto`（历史中位数的 2 倍）或正整数开启；开启后只在**确实拦截了检索工具**时才在回复开头写明「提前收尾」及未完成项。
+- **背调单层重试（P2-4）**：新增 `POST /osint/jobs/{id}/retry-source` 接口并接入 `TradeWait`「重试该层」按钮及样式；任务运行中不能重试（接口返回 400，按钮禁用，终态后自动可点）；重试成功后重算总评、未核验清单与建议；无报告的失败任务拒绝无效重试并向面板展示具体失败原因。
 - **背调分类、错误码与账本口径**：大买家双重角色域名（清单移入 `platform_domains.toml` 的 `dual_role_buyer`，支持用户覆盖）在背调邮箱、裸域名及无路径官网首页时均按企业官网处理，带店铺/商品路径的网址仍按平台处理；`registries_misc` / `usernames` 全失败改返 `error_result`；未知异常归类 `unknown` 不再误报 `network`；`pricing.toml` 补官方别名并对未知模型记 `unknown_model`；文档库预热抽取透传 `company_id`。
-- **前端与文档**：DOMPurify 白名单放开 `details`/`summary` 以支持折叠「其他来源」；移除供应商抽取面板写死的 `budget: 180`；对齐 6 层背调顺序文档。
+- **询价单与文档**：询价单脚本文本列写入后不再出现字面撇号（`write_xlsx_text_cell`，`data_type='s'`），公式注入仍被阻止；README 的「仓库安全检查」说明改为与 `repo_safety.sh` 实际检查项一致；DOMPurify 白名单放开 `details`/`summary` 以支持折叠「其他来源」；移除供应商抽取面板写死的 `budget: 180`；对齐 6 层背调顺序文档。
 
 ## v0.9.62 — 2026-11-27
 
