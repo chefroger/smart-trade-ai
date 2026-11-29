@@ -118,21 +118,21 @@ def resolve_trade_command(trade_dir: Path, *, executable: str | None = None) -> 
 
 
 def build_autostart_bat(command: str, log_file: str) -> str:
-    """开机自启用的 .bat：跑服务、不打开浏览器、输出重定向到日志。
+    """开机自启用的 .bat：跑服务、不打开浏览器、输出追加重定向到日志（避免重启覆盖崩溃现场）。
 
     `--no-browser` 是必须的 —— 登录时不该弹浏览器；界面由桌面快捷方式负责打开。
     """
     return (
         "@echo off\r\n"
-        f"{command} --no-browser > \"{log_file}\" 2>&1\r\n"
+        f"{command} --no-browser >> \"{log_file}\" 2>&1\r\n"
     )
 
 
 def build_open_bat(command: str, log_file: str) -> str:
-    """桌面快捷方式用的 .bat：起服务 + 开浏览器。"""
+    """桌面快捷方式用的 .bat：起服务 + 开浏览器，输出追加写日志。"""
     return (
         "@echo off\r\n"
-        f"{command} open > \"{log_file}\" 2>&1\r\n"
+        f"{command} open >> \"{log_file}\" 2>&1\r\n"
     )
 
 

@@ -734,22 +734,44 @@ function _showRestartPrompt() {
     if (rb && !_tradeUpdateInFlight) rb.hidden = false;
 }
 
+// #region update-error-text
 /**
  * 把升级失败结果拼成一段时间不会消失的提示文本。
  *
- * 后端返回 {error, errors, messages}：error 是给用户看的短句，messages 是
- * 逐步日志。只显示前半句时用户无法自助排查，所以附上日志最后几行。
+ * 优先保留 errors 与全部带 ❌ / ⚠ 的关键行，再附上最后 4 行（避免非关键刷屏把
+ * 真正报错挤掉），末尾附上 log_path 方便排查。
  */
 function _updateErrorText(resp) {
     const err = (resp && (resp.error || (resp.errors && resp.errors.join('; ')))) || '未知原因';
     let text = '❌ 更新失败：' + err;
     const msgs = (resp && resp.messages) || [];
-    if (msgs.length) {
-        // 最后 4 行足以定位（git / pip 的报错都在末尾），避免糊一屏
-        text += '\n\n' + msgs.slice(-4).join('\n');
+    const lines = [];
+    const seen = new Set();
+    const pushUnique = (line) => {
+        const s = String(line || '').trim();
+        if (!s || seen.has(s)) return;
+        seen.add(s);
+        lines.push(s);
+    };
+    if (resp && Array.isArray(resp.errors)) {
+        for (const e of resp.errors) pushUnique('❌ ' + e);
+    }
+    for (const m of msgs) {
+        const s = String(m || '');
+        if (s.includes('❌') || s.includes('⚠')) pushUnique(s);
+    }
+    for (const m of msgs.slice(-4)) {
+        pushUnique(m);
+    }
+    if (lines.length) {
+        text += '\n\n' + lines.join('\n');
+    }
+    if (resp && resp.log_path) {
+        text += '\n\n详细日志：' + resp.log_path;
     }
     return text;
 }
+// #endregion update-error-text
 
 // 更新与重启必须串行：升级请求还在跑时点重启，watchdog 会把跑升级的进程
 // 一起杀掉，pip 安装 / 模板同步 / 数据库检查全部中断

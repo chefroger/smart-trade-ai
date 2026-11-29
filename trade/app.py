@@ -1297,6 +1297,79 @@ def serve_trade_chat(app: FastAPI) -> None:
         )
 
 
+# ── Startup journal & server rotating log (P2-5 / P3) ───────────────────────
+
+
+def _rotate_oversized_logs(max_bytes: int = 5 * 1024 * 1024) -> None:
+    """启动时轮转超过 max_bytes（默认 5 MB）的启动器日志文件（只保留 1 份 .1）。"""
+    try:
+        from trade.post_install.skills import _get_trade_home
+
+        log_dir = _get_trade_home() / "logs"
+        if not log_dir.is_dir():
+            return
+        for name in ("trade-autostart.log", "trade-open.log", "trade-launchd.log"):
+            p = log_dir / name
+            if p.is_file() and p.stat().st_size > max_bytes:
+                backup = p.with_name(name + ".1")
+                os.replace(str(p), str(backup))
+    except OSError:
+        pass
+
+
+def _configure_server_logging() -> None:
+    """配置服务端 RotatingFileHandler（logs/server.log，5 MB × 3），不记录任何密钥。"""
+    try:
+        import logging
+        from logging.handlers import RotatingFileHandler
+
+        from trade.post_install.skills import _get_trade_home
+
+        log_dir = _get_trade_home() / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        server_log = log_dir / "server.log"
+        root = logging.getLogger("trade")
+        # 避免重复挂载同路径 handler
+        for h in root.handlers:
+            if isinstance(h, RotatingFileHandler) and getattr(h, "baseFilename", "") == str(server_log):
+                return
+        handler = RotatingFileHandler(
+            str(server_log),
+            maxBytes=5 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+        )
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+        )
+        root.addHandler(handler)
+        if root.level == logging.NOTSET:
+            root.setLevel(logging.INFO)
+    except OSError:
+        pass
+
+
+def record_startup(reason: str = "unknown") -> Path:
+    """向 `<TRADE_HOME>/logs/startup.log` 追加一条启动记录（started_at/pid/reason/version）。"""
+    from trade.post_install.skills import _get_trade_home
+
+    log_dir = _get_trade_home() / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / "startup.log"
+    started_at = time.strftime("%Y-%m-%dT%H:%M:%S")
+    try:
+        from importlib.metadata import version as _pkg_version
+
+        ver = _pkg_version("smart-trade-ai")
+    except Exception:  # noqa: BLE001
+        ver = ""
+    safe_reason = (reason or "unknown").strip().replace("\n", " ") or "unknown"
+    line = f"started_at={started_at} pid={os.getpid()} reason={safe_reason} version={ver}\n"
+    with log_file.open("a", encoding="utf-8") as fh:
+        fh.write(line)
+    return log_file
+
+
 # ── Entry point ──────────────────────────────────────────────────────────────
 
 def main() -> None:
@@ -1308,7 +1381,20 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--no-gateway", action="store_true", help="不检查/启动 Hermes Gateway")
+    parser.add_argument(
+        "--start-reason",
+        default="unknown",
+        help="本次启动来源（autostart/open/restart/watchdog/launchd/manual）",
+    )
     args = parser.parse_args()
+
+    # 轮转超大启动日志、挂载 server.log、记录本次启动原因与 PID
+    _rotate_oversized_logs()
+    _configure_server_logging()
+    try:
+        record_startup(reason=args.start_reason)
+    except OSError:
+        pass
 
     # 写入 PID 文件（0600 权限防止被其他用户篡改）
     import atexit

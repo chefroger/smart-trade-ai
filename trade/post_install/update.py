@@ -282,18 +282,51 @@ def _ensure_windows_auto_start(trade_dir: Path) -> None:
 
 
 def _ensure_macos_auto_start(trade_dir: Path) -> None:
-    """macOS: 创建 launchd plist 用户级守护进程（Label: com.trade.assistant）。
+    """macOS: 创建或修补 launchd plist 用户级守护进程（Label: com.trade.assistant）。
 
-    plist 写入 ~/Library/LaunchAgents/，login 时自动加载。
+    plist 写入 ~/Library/LaunchAgents/，login 时自动加载；必须配置 StandardOutPath /
+    StandardErrorPath 到 ~/.trade/logs/trade-launchd.log，避免服务端崩溃日志丢失。
+    若旧 plist 已存在但缺少这两个日志键，自动补齐并重新加载一次。
     """
-    plist_dir = Path.home() / "Library" / "LaunchAgents"
+    home_str = os.environ.get("HOME") or str(Path.home())
+    home_path = Path(home_str)
+    plist_dir = home_path / "Library" / "LaunchAgents"
     plist_file = plist_dir / "com.trade.assistant.plist"
+    log_dir = home_path / ".trade" / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    launchd_log = str(log_dir / "trade-launchd.log")
+    uid = os.getuid() if hasattr(os, "getuid") else 501
+
     if plist_file.is_file():
-        print("  ✓ 开机自启动任务已存在")
+        existing = plist_file.read_text(encoding="utf-8")
+        if "StandardOutPath" in existing and "StandardErrorPath" in existing:
+            print("  ✓ 开机自启动任务已存在")
+            return
+        # 旧 plist 缺少日志路径：在 </dict> 前补上并重载一次
+        patch_block = (
+            "        <key>StandardOutPath</key>\n"
+            f"        <string>{launchd_log}</string>\n"
+            "        <key>StandardErrorPath</key>\n"
+            f"        <string>{launchd_log}</string>\n"
+        )
+        if "</dict>" in existing:
+            patched = existing.replace("</dict>", patch_block + "    </dict>", 1)
+            plist_file.write_text(patched, encoding="utf-8")
+            subprocess.run(
+                ["launchctl", "bootout", f"gui/{uid}/com.trade.assistant"],
+                capture_output=True, timeout=30,
+            )
+            subprocess.run(
+                ["launchctl", "bootstrap", f"gui/{uid}", str(plist_file)],
+                capture_output=True, timeout=30,
+            )
+            print("  ✓ 已为旧版开机自启 plist 补齐日志路径")
+        else:
+            print("  ✓ 开机自启动任务已存在")
         return
 
     # trade 命令路径（优先 ~/.local/bin/trade，其次 PATH 中的 trade）
-    trade_bin = os.environ.get("HOME", str(Path.home())) + "/.local/bin/trade"
+    trade_bin = home_str + "/.local/bin/trade"
     plist_content = textwrap.dedent(f"""\
     <?xml version="1.0" encoding="UTF-8"?>
     <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -305,7 +338,13 @@ def _ensure_macos_auto_start(trade_dir: Path) -> None:
         <array>
             <string>{trade_bin}</string>
             <string>--no-browser</string>
+            <string>--start-reason</string>
+            <string>launchd</string>
         </array>
+        <key>StandardOutPath</key>
+        <string>{launchd_log}</string>
+        <key>StandardErrorPath</key>
+        <string>{launchd_log}</string>
         <key>RunAtLoad</key>
         <true/>
         <key>KeepAlive</key>
@@ -317,7 +356,7 @@ def _ensure_macos_auto_start(trade_dir: Path) -> None:
     plist_file.write_text(plist_content, encoding="utf-8")
     # bootstrap 加载到当前用户的 GUI session
     subprocess.run(
-        ["launchctl", "bootstrap", f"gui/{os.getuid()}", str(plist_file)],
+        ["launchctl", "bootstrap", f"gui/{uid}", str(plist_file)],
         capture_output=True, timeout=30,
     )
     print("  ✓ 已设置开机自启动")
