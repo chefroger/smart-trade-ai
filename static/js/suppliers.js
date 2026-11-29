@@ -960,13 +960,22 @@ function _spRenderImportUpload(panel) {
             _spState.extractWait = waitObj;
         }
 
+// #region sp_poll_miss
+function _spNextPollMiss(prevCount, gotJob) {
+    if (gotJob) return { count: 0, stop: false };
+    const next = (Number(prevCount) || 0) + 1;
+    return { count: next, stop: next >= 3 };
+}
+// #endregion sp_poll_miss
+
         let missCount = 0;
         const pollOnce = async function () {
             const job = await api('GET', '/api/trade/suppliers/extract/jobs/' + encodeURIComponent(jobId), null, undefined, { silent: true });
+            const missState = _spNextPollMiss(missCount, !!job);
+            missCount = missState.count;
             if (!job) {
-                missCount += 1;
-                // 服务重启或任务失效导致连续 404/空响应时终止轮询并恢复按钮，避免死循环（P3-17）
-                if (missCount >= 3) {
+                // 服务重启或任务失效导致连续 3 次空响应时终止轮询并恢复按钮，避免死循环（P3-17）
+                if (missState.stop) {
                     _spClearExtractWait();
                     _spState.extractJobId = null;
                     const btn = document.getElementById('sp-extract-go-btn');
@@ -977,7 +986,6 @@ function _spRenderImportUpload(panel) {
                 }
                 return;
             }
-            missCount = 0;
             _spState.extractEventCursor = _spFeedExtractEvents(_spState.extractWait, job.events, _spState.extractEventCursor);
             const stEl = document.getElementById('sp-extract-status');
             if (stEl && job.status === 'running') {
