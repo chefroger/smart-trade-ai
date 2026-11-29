@@ -1544,6 +1544,84 @@ async function sendMsg() {
     }
     armSilence();
 
+// #region chat-net-error
+/**
+ * 返回按当前平台展示的本机 Trade 日志目录路径。
+ */
+function _tradeLogDirHint(platformStr) {
+    const p = String(
+        platformStr !== undefined
+            ? platformStr
+            : (typeof navigator !== 'undefined' && navigator.platform) || ''
+    ).toLowerCase();
+    return p.includes('win') ? '%LOCALAPPDATA%\\trade\\logs' : '~/.trade/logs';
+}
+
+/**
+ * 探测一次本机 /api/status（2 秒超时，重试最多 3 次）。
+ */
+async function _probeLocalStatus(fetchFn, retries, timeoutMs) {
+    const fn = fetchFn || fetch;
+    const maxTries = typeof retries === 'number' ? retries : 3;
+    const ms = typeof timeoutMs === 'number' ? timeoutMs : 2000;
+    for (let i = 0; i < maxTries; i++) {
+        const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const tid = ctrl ? setTimeout(() => ctrl.abort(), ms) : null;
+        try {
+            const r = await fn('/api/status?_=' + Date.now(), {
+                cache: 'no-store',
+                signal: ctrl ? ctrl.signal : undefined,
+            });
+            if (r && r.ok) {
+                return await r.json();
+            }
+        } catch (_) {
+            // 尝试下一次探测
+        } finally {
+            if (tid) clearTimeout(tid);
+        }
+    }
+    return null;
+}
+
+/**
+ * 根据流失败前后本机 /api/status 的 started_at 变化，生成可操作的故障说明。
+ * 三种分支均不引导「检查网络」——本机 SSE 断连核心原因是本机服务重启、中断或无响应。
+ */
+async function describeStreamFailure(err, startedAtBefore, fetchStatus, opts) {
+    const o = opts || {};
+    const lang = o.lang || (typeof currentLang !== 'undefined' ? currentLang : 'zh');
+    const logDir = _tradeLogDirHint(o.platform);
+    let status = null;
+    try {
+        if (typeof fetchStatus === 'function') {
+            status = await fetchStatus();
+        } else {
+            status = await _probeLocalStatus(o.fetchFn, o.retries, o.timeoutMs);
+        }
+    } catch (_) {
+        status = null;
+    }
+
+    if (status && status.started_at && startedAtBefore && status.started_at !== startedAtBefore) {
+        if (lang === 'en') {
+            return 'Local Trade service restarted while the task was running. Please retry, or open the log folder (' + logDir + ') to see why it restarted.';
+        }
+        return '本机 Trade 服务在任务进行中重启过，本次连接已中断。你可以直接重试，或查看日志目录（' + logDir + '）了解重启原因。';
+    }
+    if (status) {
+        if (lang === 'en') {
+            return 'Connection to local Trade service was interrupted. Completed partial results are kept in conversation history. Log folder: ' + logDir + '.';
+        }
+        return '与本机 Trade 服务的连接被中断，对话历史里会保留已完成的部分结果。你可以重试，必要时查看日志目录（' + logDir + '）。';
+    }
+    if (lang === 'en') {
+        return 'Local Trade service is not responding right now. Please verify Trade is running and inspect logs in ' + logDir + '.';
+    }
+    return '本机 Trade 服务目前没有响应，请确认 Trade 正在运行，并打开日志目录（' + logDir + '）排查原因。';
+}
+// #endregion chat-net-error
+
     const toolEls = {};
     let progressDiv = null;
     let responseText = '';
@@ -1551,6 +1629,12 @@ async function sendMsg() {
     let responseBlocks = null;
     let sawDone = false;  // 服务端是否发过 done（区分「服务端没内容」与「连接断了」）
     _currentConvId = null;
+    // 发流请求前读取一次本机服务 started_at，用于异常断开时区分「服务重启过」与「连接中断」
+    let startedAtBefore = '';
+    try {
+        const st0 = await _probeLocalStatus(null, 1, 2000);
+        if (st0 && st0.started_at) startedAtBefore = st0.started_at;
+    } catch (_) {}
 
     function ensureProgress() {
         if (!progressDiv) { progressDiv = document.createElement('div'); progressDiv.className = 'tool-progress'; progDiv.appendChild(progressDiv); }
@@ -1705,7 +1789,8 @@ async function sendMsg() {
         } else {
             if (wait) { wait.finish({phase:'failed'}); wait = null; }
             progDiv.remove();
-            deliver('assistant',`网络错误：${e.message}`);
+            const failureMsg = await describeStreamFailure(e, startedAtBefore);
+            deliver('assistant', failureMsg);
         }
     } finally {
         clearInterval(elapsedTimer);
