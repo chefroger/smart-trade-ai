@@ -874,12 +874,14 @@ def _create_system_router() -> APIRouter:
         from trade.post_install import update_trade as _do_update
         from trade.post_install.update_job import start_update_job
 
-        return start_update_job(
+        result = start_update_job(
             payload.target_sha if payload else None,
             update_fn=_do_update,
             log_failure_fn=_log_update_failure,
             in_proc_lock=_update_lock,
         )
+        result["restart_scheduled"] = False
+        return result
 
     @router.get("/system/update-status")
     def api_update_status(request: Request):
