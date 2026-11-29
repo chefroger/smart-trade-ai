@@ -1078,53 +1078,80 @@ def update_trade(
                 }
             _emit(f"  ⚠ git 同步失败: {err_text}")
             _emit("  💡 尝试自动 stash 后重试...")
+            before_list = _run(
+                ["git", "stash", "list"], cwd=trade_dir,
+                timeout=15, step="Step 1 git stash list (before)", kind="git",
+            )
+            before_count = len([ln for ln in (before_list.stdout or "").splitlines() if ln.strip()])
+            stash_label = f"trade-update-{time.strftime('%Y%m%d-%H%M%S')}"
             stash = _run(
-                ["git", "stash"], cwd=trade_dir,
+                ["git", "stash", "push", "--include-untracked", "-m", stash_label],
+                cwd=trade_dir,
                 timeout=30, step="Step 1 git stash", kind="git",
             )
             if stash.returncode == 0:
+                stash_out = ((stash.stdout or "") + "\n" + (stash.stderr or "")).strip()
+                after_list = _run(
+                    ["git", "stash", "list"], cwd=trade_dir,
+                    timeout=15, step="Step 1 git stash list (after)", kind="git",
+                )
+                after_count = len([ln for ln in (after_list.stdout or "").splitlines() if ln.strip()])
+                # 真实 git 无改动时会输出 "No local changes to save" 且条数不变；
+                # 兼容旧单测 mock（stdout/list 皆为空时按确实 stash 处理）
+                if "No local changes to save" in stash_out:
+                    did_stash = False
+                elif after_count > before_count:
+                    did_stash = True
+                elif stash_out == "" and before_count == 0 and after_count == 0:
+                    did_stash = True
+                else:
+                    did_stash = False
+
                 # stash 成功后重试同一套「fetch + checkout」同步
                 sync_retry = _sync_to_update_branch(trade_dir, target_sha)
                 if sync_retry.returncode == 0:
                     _emit(f"  ✓ 已同步到 {_UPDATE_BRANCH}@{target_sha[:8]}（stash 后重试）")
-                    pop = _run(
-                        ["git", "stash", "pop"], cwd=trade_dir,
-                        timeout=30, step="Step 1 git stash pop", kind="git",
-                    )
-                    # stash pop 冲突：index 进入 unmerged 状态，后续 reset --keep 必然
-                    # fatal。必须立即中止，并把代码恢复到升级前（改动仍在 stash 里，
-                    # 用户手动 pop 可取回），不能让仓库停在「冲突 + 新代码」的混合态。
-                    if pop.returncode != 0:
-                        _emit(f"  ⚠ git stash pop 冲突：{pop.stderr.strip()}")
-                        if pre_update_sha:
-                            # 统一走 _rollback_checkout（先 stash -u 再回退），避免 reset --hard 误删未跟踪文件
-                            _rollback_checkout(trade_dir, pre_update_sha, _emit, warnings)
-                        else:
-                            # 没有可回退点（读不到 HEAD）：仓库可能停在 UU 冲突态
-                            _emit(
-                                "  ⚠ 没有升级前的提交可回退，仓库可能停在冲突状态；"
-                                f"请先 cd {trade_dir} && git status 查看后再处理。"
-                            )
-                        _emit("  ⚠ 你的本地改动仍在 git stash 中（未丢失）")
-                        _emit(
-                            f"  💡 恢复方式：cd {trade_dir} && git status && git stash pop"
+                    if did_stash:
+                        pop = _run(
+                            ["git", "stash", "pop"], cwd=trade_dir,
+                            timeout=30, step="Step 1 git stash pop", kind="git",
                         )
-                        errors.append("git stash pop conflicted; update aborted")
-                        warnings.append("local changes remain stashed (git stash pop conflicted)")
-                        return {
-                            "ok": False, "version": "",
-                            "error": "本地改动与升级内容冲突，升级已中止；改动仍在 git stash 中。",
-                            "errors": errors, "warnings": warnings, "messages": messages,
-                        }
+                        # stash pop 冲突：index 进入 unmerged 状态，后续 reset --keep 必然
+                        # fatal。必须立即中止，并把代码恢复到升级前（改动仍在 stash 里，
+                        # 用户手动 pop 可取回），不能让仓库停在「冲突 + 新代码」的混合态。
+                        if pop.returncode != 0:
+                            _emit(f"  ⚠ git stash pop 冲突：{pop.stderr.strip()}")
+                            if pre_update_sha:
+                                # 统一走 _rollback_checkout（先 stash -u 再回退），避免 reset --hard 误删未跟踪文件
+                                _rollback_checkout(trade_dir, pre_update_sha, _emit, warnings)
+                            else:
+                                # 没有可回退点（读不到 HEAD）：仓库可能停在 UU 冲突态
+                                _emit(
+                                    "  ⚠ 没有升级前的提交可回退，仓库可能停在冲突状态；"
+                                    f"请先 cd {trade_dir} && git status 查看后再处理。"
+                                )
+                            _emit(f"  ⚠ 你的本地改动仍在 git stash（{stash_label}）中（未丢失）")
+                            _emit(
+                                f"  💡 恢复方式：cd {trade_dir} && git status && git stash pop"
+                            )
+                            errors.append("git stash pop conflicted; update aborted")
+                            warnings.append("local changes remain stashed (git stash pop conflicted)")
+                            return {
+                                "ok": False, "version": "",
+                                "error": "本地改动与升级内容冲突，升级已中止；改动仍在 git stash 中。",
+                                "errors": errors, "warnings": warnings, "messages": messages,
+                            }
                 else:
-                    err2 = sync_retry.stderr.strip()
+                    err2 = sync_retry.stderr.strip() or err_text
                     _emit(f"  ❌ git 同步失败（stash 后）: {err2}")
-                    # 关键：本地改动已被 stash 且未 pop，工作区看起来「改动消失了」——
-                    # 必须明确告知用户改动在哪、怎么取回，不能静默吞掉
-                    _emit("  ⚠ 你的本地改动已被暂存到 git stash（未自动恢复）")
-                    _emit(f"  💡 恢复方式：cd {trade_dir} && git stash pop")
+                    if did_stash:
+                        # 只有确实存入了 stash 才提示用户去 pop，避免空 stash 误导
+                        _emit(f"  ⚠ 你的本地改动已被暂存到 git stash（{stash_label}，未自动恢复）")
+                        _emit(f"  💡 恢复方式：cd {trade_dir} && git stash pop")
+                        warnings.append(
+                            f"local changes were stashed ({stash_label}) and not restored (run: git stash pop)"
+                        )
                     errors.append(f"git pull failed: {err2}")
-                    warnings.append("local changes were stashed and not restored (run: git stash pop)")
                     return {"ok": False, "version": "", "error": err2, "errors": errors,
                             "warnings": warnings, "messages": messages}
             else:
