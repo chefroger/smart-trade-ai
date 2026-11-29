@@ -61,6 +61,8 @@ router = APIRouter(tags=["chat"])
 # 超时后必须下发 error 事件并中止 agent，不能让流无声结束。
 # 提为模块常量是为了可测 —— 超时路径以前没有测试覆盖（它的 error 事件曾被丢弃）。
 _STREAM_DEADLINE_SECONDS = 1800.0
+# SSE 静默心跳间隔（秒）：超过该时长无事件时发 `: ping` 及在跑工具的 `tool_progress`。
+_HEARTBEAT_INTERVAL_SECONDS = 15.0
 
 # 同步聊天的 Agent 兜底超时（秒）。提为模块常量以便测试缩短。
 _SYNC_TIMEOUT_SECONDS = 600.0
@@ -1380,13 +1382,21 @@ async def trade_chat_stream(
 
         loop.call_soon_threadsafe(_safe_put, event_type, data or {})
 
+    # 正在运行中的工具（tc_id -> (name, start_monotonic)），供 15s 心跳下发真实已用秒数
+    running_tools: dict[str, tuple[str, float]] = {}
+    running_tools_lock = threading.Lock()
+
     def _tool_start(tc_id, name, args):
+        with running_tools_lock:
+            running_tools[tc_id] = (name, time.monotonic())
         tools.on_start(name, args)
         if evidence is not None:
             evidence.on_start(tc_id, name, args)
         _emit_threadsafe("tool_start", {"tool_call_id": tc_id, "name": name, "args": args})
 
     def _tool_complete(tc_id, name, args, result):
+        with running_tools_lock:
+            running_tools.pop(tc_id, None)
         # 证据收集与 SSE 推送解耦：队列满丢事件不影响完整性判定。
         tools.on_complete(name, args, result)
         if evidence is not None:
@@ -1759,8 +1769,8 @@ async def trade_chat_stream(
                     yield _sse("error", {"message": message})
                     break
                 try:
-                    # 取 15s 心跳与剩余 deadline 的较小值，确保 deadline 到期时能及时触发
-                    wait_sec = min(15.0, remaining)
+                    # 取心跳间隔（默认 15s）与剩余 deadline 的较小值，确保 deadline 到期时能及时触发
+                    wait_sec = min(_HEARTBEAT_INTERVAL_SECONDS, remaining)
                     ev_type, ev_data = await asyncio.wait_for(event_queue.get(), timeout=wait_sec)
                 except TimeoutError:
                     if agent_task.done():
@@ -1777,6 +1787,16 @@ async def trade_chat_stream(
                                 })
                         break
                     yield ": ping\n\n"
+                    # 长工具运行期间每 15 秒推送一次真实已用秒数（不报估计剩余时间或百分比）
+                    with running_tools_lock:
+                        active_snap = list(running_tools.items())
+                    now_mono = time.monotonic()
+                    for active_tc_id, (active_name, start_mono) in active_snap:
+                        yield _sse("tool_progress", {
+                            "tool_call_id": active_tc_id,
+                            "name": active_name,
+                            "elapsed_s": int(max(0.0, now_mono - start_mono)),
+                        })
                     continue
 
                 yield _sse(ev_type, ev_data)

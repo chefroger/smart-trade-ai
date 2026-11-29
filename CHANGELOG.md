@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **长工具调用每 15 秒推送真实已用时长**：网页抓取、浏览器等慢工具执行期间，后端每 15 秒下发 `tool_progress`（工具名 + 真实已用秒数），等待面板实时展示运行秒数并重置静默提示。
 - **对话断连提示改为本机服务状态诊断**：流式对话异常断开时自动比对 `/api/status` 的 `started_at`，明确区分「本机服务在任务中途重启」「本机连接中断（保留已完成部分结果）」「本机服务无响应」，并附上对应平台的日志目录路径，不再误导为「网络错误 / 检查网络」。
 - **日志留存与升级错误展示增强**：Windows 启动脚本改用 `>>` 追加写日志并支持超 5 MB 自动轮转；macOS `com.trade.assistant.plist` 自动补齐 `StandardOutPath`/`StandardErrorPath` 到 `~/.trade/logs/trade-launchd.log`；每次服务启动写入 `logs/startup.log`（时间/PID/原因）并挂载 `logs/server.log` 轮转日志；升级失败提示优先展示全部 `❌`/`⚠` 关键行及日志路径。
 - **更新 README 手动升级指引与代理提示**：手动升级步骤统一改为先完全退出后台 Trade 进程、备份数据、使用 `git stash push --include-untracked` 与 `python -m pip install --no-user`，并移除所有面向用户的 `git config --global` 全局代理提示。

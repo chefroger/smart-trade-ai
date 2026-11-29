@@ -1544,6 +1544,32 @@ async function sendMsg() {
     }
     armSilence();
 
+// #region tool-progress
+/**
+ * 处理后端每 15 秒推送的 tool_progress 心跳：展示真实工具名与已用秒数并重置静默计时。
+ */
+function applyToolProgressEvent(data, wait, armSilenceFn, opts) {
+    if (!data) return '';
+    const o = opts || {};
+    const lang = o.lang || (typeof currentLang !== 'undefined' ? currentLang : 'zh');
+    const rawName = String(data.name || 'tool');
+    const label = (typeof o.fmtTool === 'function')
+        ? o.fmtTool(rawName)
+        : (typeof fmtTool === 'function' ? fmtTool(rawName) : rawName);
+    const elapsed = Math.max(0, Math.floor(Number(data.elapsed_s) || 0));
+    const text = (lang === 'en')
+        ? (label + ' running for ' + elapsed + 's')
+        : (label + ' 已运行 ' + elapsed + ' 秒');
+    if (wait && !wait.final && typeof wait.phase === 'function') {
+        wait.phase('working', text);
+    }
+    if (typeof armSilenceFn === 'function') {
+        armSilenceFn();
+    }
+    return text;
+}
+// #endregion tool-progress
+
 // #region chat-net-error
 /**
  * 返回按当前平台展示的本机 Trade 日志目录路径。
@@ -1707,6 +1733,9 @@ async function describeStreamFailure(err, startedAtBefore, fetchStatus, opts) {
                         if (wait) wait.push({type:'tool_start', id:data.tool_call_id, label:fmtTool(data.name)});
                         else addToolItem(data.tool_call_id,data.name,'running');
                         armSilence();
+                        break;
+                    case 'tool_progress':
+                        applyToolProgressEvent(data, wait, armSilence);
                         break;
                     case 'tool_complete':
                         if (wait) wait.push({type:'tool_complete', id:data.tool_call_id});
