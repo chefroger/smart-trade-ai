@@ -81,7 +81,10 @@ def is_pid_alive(pid: int, *, windows: bool | None = None) -> bool:
         return False
 
     is_win = (os.name == "nt") if windows is None else bool(windows)
-    if is_win:
+    # 重要：Windows 上 os.kill(pid, 0) 的 0 是 CTRL_C_EVENT，会直接把目标进程（含测试父进程）
+    # 打断成 KeyboardInterrupt；因此只要实际宿主机是 Windows，即便单测传入 windows=False，
+    # 也必须走 psutil.pid_exists / OpenProcess，绝不调用 os.kill(pid, 0)。
+    if is_win or os.name == "nt":
         # Windows 路径优先用 psutil.pid_exists（底层 OpenProcess）
         try:
             import psutil

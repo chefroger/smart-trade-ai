@@ -294,7 +294,8 @@ def _ensure_macos_auto_start(trade_dir: Path) -> None:
     plist_file = plist_dir / "com.trade.assistant.plist"
     log_dir = home_path / ".trade" / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
-    launchd_log = str(log_dir / "trade-launchd.log")
+    # macOS launchd plist 始终使用 POSIX 正斜杠路径（在 Windows 跑单测时亦保持一致）
+    launchd_log = (log_dir / "trade-launchd.log").as_posix()
     uid = os.getuid() if hasattr(os, "getuid") else 501
 
     if plist_file.is_file():
