@@ -421,28 +421,33 @@ def _erase_company_credentials(
         try:
             d_resolved = d.resolve()
             d_resolved.relative_to(trade_root)
-        except ValueError:
+        except (ValueError, OSError):
             continue
-        for f in d.rglob("*"):
-            if f.is_symlink() or not f.is_file():
-                continue
-            # 跳过 libraries/ 与 clients/ 业务文档目录，绝不触碰用户业务资料
+        try:
+            candidates = list(d.rglob("*"))
+        except OSError:
+            candidates = []
+        for f in candidates:
             try:
-                rel_to_dir = f.resolve().relative_to(d_resolved)
-            except ValueError:
+                if f.is_symlink() or not f.is_file():
+                    continue
+                # 跳过 libraries/ 与 clients/ 业务文档目录，绝不触碰用户业务资料
+                f_resolved = f.resolve()
+                rel_to_dir = f_resolved.relative_to(d_resolved)
+            except (ValueError, OSError):
                 continue
             if rel_to_dir.parts and rel_to_dir.parts[0].lower() in _BUSINESS_SUBDIRS:
                 continue
-            key = str(f.resolve())
+            key = str(f_resolved)
             if key in seen_files:
                 continue
             seen_files.add(key)
             if _is_credential_file(f):
                 try:
                     f.unlink(missing_ok=True)
-                    rel_to_root = f.resolve().relative_to(trade_root).as_posix()
+                    rel_to_root = f_resolved.relative_to(trade_root).as_posix()
                     erased_paths.append(rel_to_root)
-                except OSError:
+                except (OSError, ValueError):
                     pass
 
     # 2) 清理进程内仍绑定在该公司上的 session

@@ -1439,15 +1439,51 @@ async function createCompany() {
     } else toast(r?.detail||'创建失败');
 }
 
+// #region delete_company
 async function deleteCompany(id) {
     if (!confirm('确定停用该公司？数据将保留 30 天后自动清理。')) return;
-    // 后端要求 X-Confirm-Delete: yes，否则 400（审计 P1-8）
-    const r = await api('DELETE', `/api/trade/companies/${id}`, null, {
-        'X-Confirm-Delete': 'yes',
-    });
-    if (r?.ok) { toast('已停用'); if (currentCompanyId===id) onCompanyChange(''); await loadCompanies(); loadCompanyListUI(); }
-    else toast(r?.detail||'删除失败');
+    const targetId = String(id);
+    const prevId = currentCompanyId != null && currentCompanyId !== '' ? String(currentCompanyId) : '';
+    const deletingOther = !!(prevId && prevId !== targetId);
+
+    // 后端跨公司防线要求 DELETE /companies/{id} 的 X-Company-ID 必须等于 {id}。
+    // 当用户在管理弹窗中删除「非当前选中的公司」时，先显式切换 session 到目标公司，
+    // 删完再切回原公司，避免 403 Cannot delete another company。
+    if (deletingOther) {
+        const sw = await api('POST', '/api/trade/companies/' + encodeURIComponent(targetId) + '/switch', null, {
+            'X-Company-ID': targetId,
+        });
+        if (!sw) return;
+    }
+
+    let r = null;
+    try {
+        // 后端要求 X-Confirm-Delete: yes，否则 400（审计 P1-8）
+        r = await api('DELETE', '/api/trade/companies/' + encodeURIComponent(targetId), null, {
+            'X-Company-ID': targetId,
+            'X-Confirm-Delete': 'yes',
+        });
+    } finally {
+        // 删除的是其他公司时，无论成功与否都把后端 session 恢复回原活跃公司
+        if (deletingOther && prevId) {
+            await api('POST', '/api/trade/companies/' + encodeURIComponent(prevId) + '/switch', null, {
+                'X-Company-ID': prevId,
+            }, { silent: true });
+        }
+    }
+
+    if (r?.ok) {
+        toast('已停用');
+        if (!deletingOther && String(currentCompanyId || '') === targetId) {
+            await onCompanyChange('');
+        }
+        await loadCompanies();
+        loadCompanyListUI();
+    } else if (r && r.detail) {
+        toast(r.detail);
+    }
 }
+// #endregion delete_company
 
 async function onCompanyChange(cid) {
     // 清空视图缓存

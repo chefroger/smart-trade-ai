@@ -17,7 +17,7 @@ function normalizeBody(body) {
 }
 
 // 401 自动恢复：token 失效（服务重启）→ 重取新 token；公司缺失 → 重载公司列表
-async function recoverAuth(method, path, body) {
+async function recoverAuth(method, path, body, extraHeaders) {
     if (_authRecovering) return null;
     _authRecovering = true;
     try {
@@ -28,7 +28,7 @@ async function recoverAuth(method, path, body) {
             var m = html.match(/(?:const|let|var)\s+TOKEN\s*=\s*"([^"]+)"/);
             if (m && m[1] && m[1] !== TOKEN) {
                 TOKEN = m[1];
-                var retry = await api(method, path, body);
+                var retry = await api(method, path, body, extraHeaders);
                 if (retry !== null) return retry;
             }
         }
@@ -36,12 +36,12 @@ async function recoverAuth(method, path, body) {
         var prevCid = currentCompanyId;
         currentCompanyId = null;
         await loadCompanies();
-        if (prevCid && !companies.find(function(c) { return c.id === prevCid; })) {
+        if (prevCid && !companies.find(function(c) { return String(c.id) === String(prevCid); })) {
             toast(t('toast.no_company'));
             return null;
         }
         if (currentCompanyId) {
-            var retry2 = await api(method, path, body);
+            var retry2 = await api(method, path, body, extraHeaders);
             if (retry2 !== null) return retry2;
         }
         return null;
@@ -89,8 +89,8 @@ async function api(method, path, body, extraHeaders, options) {
             const err = await r.json().catch(() => ({}));
             const msg = err.detail || `请求失败 (${r.status})`;
             if (r.status === 401) {
-                // 自动恢复一次：重取 token / 重载公司
-                const recovered = await recoverAuth(method, path, body);
+                // 自动恢复一次：重取 token / 重载公司（透传 extraHeaders，避免丢 X-Confirm-Delete）
+                const recovered = await recoverAuth(method, path, body, extraHeaders);
                 if (recovered !== null) return recovered;
                 if (!silent) toast(t('toast.no_company'));
             }
