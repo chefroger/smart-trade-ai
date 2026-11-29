@@ -1230,6 +1230,12 @@ class TestUpdateRollback:
             elif cmd[:2] == ["git", "reset"]:
                 cp.returncode = reset_rc
                 cp.stderr = "error: could not reset" if reset_rc else ""
+            elif cmd[:3] == ["git", "checkout", "-B"] and reset_rc and any(
+                c[:2] == ["git", "reset"] for c in calls
+            ):
+                # P1-4：reset --keep 失败后会再试 checkout -B，模拟回滚命令全部失败
+                cp.returncode = reset_rc
+                cp.stderr = "error: could not checkout"
             elif cmd[:3] == ["git", "stash"]:
                 cp.stdout = "No local changes"
             elif cmd[0:4] == [sys.executable, "-m", "pip", "install"]:
@@ -2155,8 +2161,15 @@ class TestLaunchdDetection:
 
         assert result["ok"] is False
         assert "stash" in result["error"]
+        # P1-4：pop 冲突改为统一走 _rollback_checkout（先 stash -u，再 reset --keep / checkout -B），
+        # 不再使用会误删未跟踪文件的 reset --hard
         assert any(
-            c[:3] == ["git", "reset", "--hard"] and pre_sha in c for c in calls
+            c[:4] == ["git", "stash", "push", "--include-untracked"] for c in calls
+        ), "回滚前必须先 stash --include-untracked 保护本地改动"
+        assert any(
+            (c[:3] == ["git", "reset", "--keep"] or c[:3] == ["git", "checkout", "-B"])
+            and pre_sha in c
+            for c in calls
         ), "必须恢复到升级前代码，不能停在冲突态"
 
     def test_rollback_resets_repo(self, tmp_path):

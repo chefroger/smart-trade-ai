@@ -778,54 +778,97 @@ def _restore_db_after_failed_migration(
     return True
 
 
+def _format_manual_rollback_hint(
+    trade_dir: Path,
+    target_sha: str,
+    *,
+    windows: bool | None = None,
+) -> str:
+    """生成回滚失败后用户可照做的恢复命令（分 Windows / macOS 两套，不含全局配置）。"""
+    is_win = (os.name == "nt") if windows is None else bool(windows)
+    short_sha = target_sha[:8]
+    if is_win:
+        return (
+            "手动恢复步骤（Windows PowerShell）：\n"
+            '  cd "$env:LOCALAPPDATA\\trade\\foreign-trade-assistant"\n'
+            "  git stash push --include-untracked -m manual-restore\n"
+            f"  git checkout -B {_UPDATE_BRANCH} {short_sha}"
+        )
+    return (
+        "手动恢复步骤（macOS / Linux 终端）：\n"
+        f"  cd {trade_dir}\n"
+        "  git stash push --include-untracked -m manual-restore\n"
+        f"  git checkout -B {_UPDATE_BRANCH} {short_sha}"
+    )
+
+
 def _rollback_checkout(
-    trade_dir: Path, target_sha: str, emit, warnings: list[str],
+    trade_dir: Path,
+    target_sha: str,
+    emit,
+    warnings: list[str],
+    *,
+    windows: bool | None = None,
 ) -> bool:
     """把检出回退到升级前的提交，返回是否成功。
 
-    为什么必须回滚：git pull 成功后，后面任何一步致命失败（pip 装不上、数据库
-    迁移失败）都会留下「源码已是新版、依赖还是旧版」的半升级状态 —— 服务不重启，
-    但下次重启就会用新代码配旧依赖启动，直接起不来（2026-10-21 审计 P0）。
-    回到旧源码，至少让失败升级保持「可继续用旧版本运行」。
-
-    为什么用 `reset --keep` 而不是 `--hard`：`--keep` 保留用户在运行目录里的
-    未提交改动，且当回退会覆盖这些改动时**直接中止** —— `--hard` 会静默删掉
-    用户的工作，比半升级更难挽回。
+    回滚前先执行 `git stash push --include-untracked` 安全收起本地改动（避免
+    `reset --keep` 因未提交改动报错而让 HEAD 停在新提交），随后尝试 `reset --keep`
+    并在失败时再试 `checkout -B <分支> <旧提交>`。回滚成功后不自动 pop，而是明确
+    告诉用户改动保存在哪条 stash 以及如何取回。
     """
-    try:
-        r = subprocess.run(
-            ["git", "reset", "--keep", target_sha],
-            cwd=str(trade_dir), capture_output=True, text=True, timeout=120,
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    stash_label = f"trade-rollback-{stamp}"
+    stashed_name = ""
+
+    # 1) 回滚前先安全收起本地改动（含未跟踪文件），避免覆盖或导致回滚中止
+    stash_res = _run(
+        ["git", "stash", "push", "--include-untracked", "-m", stash_label],
+        cwd=trade_dir,
+        timeout=60,
+        step="rollback git stash",
+        kind="git",
+    )
+    stash_out = ((stash_res.stdout or "") + "\n" + (stash_res.stderr or "")).strip()
+    if stash_res.returncode == 0 and "No local changes to save" not in stash_out:
+        stashed_name = stash_label
+        emit(f"  💾 回滚前已暂存本地改动：{stashed_name}")
+
+    # 2) 先尝试 reset --keep；失败或 HEAD 未对齐时再尝试 checkout -B
+    r = _run(
+        ["git", "reset", "--keep", target_sha],
+        cwd=trade_dir,
+        timeout=120,
+        step="rollback git reset --keep",
+        kind="git",
+    )
+    now_head = _git_head(trade_dir) if r.returncode == 0 else None
+    if r.returncode != 0 or now_head is None or not now_head.startswith(target_sha[:8]):
+        r2 = _run(
+            ["git", "checkout", "-B", _UPDATE_BRANCH, target_sha],
+            cwd=trade_dir,
+            timeout=120,
+            step="rollback git checkout -B",
+            kind="git",
         )
-    except (FileNotFoundError, OSError, subprocess.SubprocessError) as e:
-        msg = f"rollback to {target_sha[:8]} failed: {e}"
-        emit(f"  ❌ 回退失败：{e}")
-        warnings.append(msg)
-        return False
+        if r2.returncode == 0:
+            now_head = _git_head(trade_dir)
+        else:
+            r = r2
 
-    if r.returncode != 0:
-        detail = (r.stderr or r.stdout).strip()
-        msg = f"rollback to {target_sha[:8]} failed: {detail[:200]}"
-        emit(f"  ❌ 回退失败（可能有未提交改动与之冲突）：{detail[:200]}")
-        emit(f"  💡 手动恢复：cd {trade_dir} && git reset --keep {target_sha}")
-        warnings.append(msg)
-        return False
-
-    # 退出码不等于回退成功：`git reset --keep` 在遇到冲突的未提交改动时
-    # **静默放弃、既不改工作树也不报错，退出码仍是 0**（2026-10-21 真机实测）。
-    # 只信退出码会把"没回退"误报成"已回退" —— 用户以为回到了旧版本，
-    # 实际代码还停在新版。唯一可靠的判据是回读 HEAD。
-    now_head = _git_head(trade_dir)
     if now_head is None or not now_head.startswith(target_sha[:8]):
-        msg = f"rollback to {target_sha[:8]} did not take effect (HEAD={now_head})"
-        emit("  ❌ 回退未生效（工作区有与回退冲突的未提交改动，git 已放弃回退）")
-        emit(f"  💡 手动恢复：cd {trade_dir} && git stash && git reset --keep {target_sha}")
+        detail = (r.stderr or r.stdout or "").strip()[:200]
+        msg = f"rollback to {target_sha[:8]} failed: {detail or f'HEAD={now_head}'}"
+        emit(f"  ❌ 回退未生效：{detail or f'HEAD 仍停在 {now_head}'}")
+        emit(_format_manual_rollback_hint(trade_dir, target_sha, windows=windows))
         warnings.append(msg)
         return False
 
     emit(f"  ↩ 已回退代码到升级前版本（{target_sha[:8]}），继续用旧版本运行。")
-    # Step 2/3 已把新代码的技能复制进 ~/.hermes/skills —— 回退代码后重新同步一次，
-    # 保持「代码版本 ↔ 技能版本」自洽；失败只是多一条警告，不掩盖回滚本身成功。
+    if stashed_name:
+        emit(f"  💡 你的本地改动已保存在 {stashed_name}，可按需执行：git stash pop")
+
+    # 回退代码后重新同步本地技能，保持「代码版本 ↔ 技能版本」自洽；失败只记警告。
     try:
         install_skills()
     except (SystemExit, Exception) as e:
@@ -1054,18 +1097,8 @@ def update_trade(
                     if pop.returncode != 0:
                         _emit(f"  ⚠ git stash pop 冲突：{pop.stderr.strip()}")
                         if pre_update_sha:
-                            hard = _run(
-                                ["git", "reset", "--hard", pre_update_sha],
-                                cwd=trade_dir, timeout=120,
-                                step="Step 1 git reset --hard", kind="git",
-                            )
-                            if hard.returncode == 0:
-                                _emit(f"  ↩ 已恢复到升级前代码（{pre_update_sha[:8]}）")
-                            else:
-                                _emit(
-                                    "  ⚠ 自动恢复失败，请手动执行："
-                                    f"cd {trade_dir} && git reset --hard {pre_update_sha}"
-                                )
+                            # 统一走 _rollback_checkout（先 stash -u 再回退），避免 reset --hard 误删未跟踪文件
+                            _rollback_checkout(trade_dir, pre_update_sha, _emit, warnings)
                         else:
                             # 没有可回退点（读不到 HEAD）：仓库可能停在 UU 冲突态
                             _emit(
