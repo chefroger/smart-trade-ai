@@ -1403,11 +1403,14 @@ def background_github_skills_sync():
     def _sync_once():
         try:
             from trade.post_install import update_skills
-            update_skills()
+            update_skills(total_deadline=60.0)
         except SystemExit:
             pass  # update_skills 内部 sys.exit 转为静默返回
-        except Exception:
-            pass  # 静默失败，不影响主服务
+        except Exception as exc:
+            # 静默失败，仅记录日志，不影响主服务
+            import logging as _logging
+
+            _logging.getLogger(__name__).debug("background_github_skills_sync failed: %s", exc)
 
     def _run():
         _time.sleep(10)  # 首次：等服务完全就绪

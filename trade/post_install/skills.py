@@ -498,21 +498,29 @@ def install_skills(progress_callback=None) -> None:
         print("[post_install] Done.")
 
 
-def update_skills() -> None:
-    """从 GitHub 拉取最新 B2B skill 定义 (SKILL.md) 更新到本地 Hermes 目录。
+def skills_raw_base() -> str:
+    """返回远端技能 raw.githubusercontent.com 基础 URL（默认跟随 stable 分支）。
+
+    可用环境变量 `TRADE_UPDATE_BRANCH` 覆盖（与系统升级分支保持同一口径）。
+    """
+    branch = (os.environ.get("TRADE_UPDATE_BRANCH") or "stable").strip() or "stable"
+    return f"https://raw.githubusercontent.com/chefroger/smart-trade-ai/{branch}/skills"
+
+
+def update_skills(*, total_deadline: float = 60.0) -> dict:
+    """从 GitHub 更新分支拉取最新 B2B skill 定义 (SKILL.md) 更新到本地 Hermes 目录。
 
     与 install_skills 的区别：
-      - install_skills: 从本地 pip 安装包中复制 skills（新安装时用）
-      - update_skills:  从 GitHub main 分支下载最新 SKILL.md（更新时用）
+      - install_skills: 从本地 pip 安装包/本次检出目录复制 skills（不联网）
+      - update_skills:  从 GitHub 更新分支（默认 stable）下载最新 SKILL.md，带总时限
 
     用法: trade-skills-update（或 python -m trade.post_install update）
 
-    安全措施：
-      - 路径穿越校验（skill 目录名限制 b2b- 前缀 + 小写字母连字符）
-      - 下载内容校验（禁止以 ".." 开头的异常内容）
-      - 最大 1MB 下载限制（防止内存耗尽）
-      - 递增退避重试（网络波动时自动恢复）
+    返回结构化结果:
+      {"updated": int, "skipped": int, "failed": int, "aborted_by_deadline": bool}
     """
+    import time as _time
+
     hermes_home = _get_hermes_home()
     hermes_skills_dir = hermes_home / "skills"
     # 停用 skill 即使用户机器上有残留，也在更新开始时清掉
@@ -527,20 +535,30 @@ def update_skills() -> None:
         )
         sys.exit(1)
 
-    # GitHub raw 文件 URL 前缀
-    RAW_BASE = (
-        "https://raw.githubusercontent.com/chefroger/smart-trade-ai/main/skills"
-    )
+    # GitHub raw 文件 URL 前缀（跟随更新分支，默认 stable）
+    raw_base = skills_raw_base()
 
     updated = 0
     skipped = 0
     failed = 0
+    aborted_by_deadline = False
+    deadline = _time.monotonic() + max(0.0, float(total_deadline))
+    any_succeeded = False
 
     for skill_dir in sorted(package_skills.iterdir()):
         if not skill_dir.is_dir() or not (
             skill_dir.name.startswith("b2b-") or skill_dir.name.startswith("auto-") or skill_dir.name == "chat-memory"
         ):
             continue  # 只处理 b2b-、auto-、chat-memory skill 目录
+
+        # 总时限已到：立即结束，避免逐个技能拖满数十分钟
+        if _time.monotonic() >= deadline:
+            aborted_by_deadline = True
+            print(
+                f"  ⚠ 已达总时限（{total_deadline}s），提前结束技能同步。",
+                file=sys.stderr,
+            )
+            break
 
         skill_name = skill_dir.name
 
@@ -564,7 +582,7 @@ def update_skills() -> None:
             failed += 1
             continue
 
-        raw_url = f"{RAW_BASE}/{skill_name}/SKILL.md"
+        raw_url = f"{raw_base}/{skill_name}/SKILL.md"
         dest_dir = hermes_skills_dir / skill_name
         dest_file = dest_dir / "SKILL.md"
 
@@ -572,10 +590,16 @@ def update_skills() -> None:
         _MAX_TRIES = 3
         _tried = 0
         _last_error = None
+        _timed_out_all = True
 
         while _tried < _MAX_TRIES:
+            if _time.monotonic() >= deadline:
+                aborted_by_deadline = True
+                break
             _tried += 1
             try:
+                remaining = max(1.0, deadline - _time.monotonic())
+                req_timeout = min(15.0, remaining)
                 # 下载 GitHub 上的最新 SKILL.md
                 req = urllib.request.Request(
                     raw_url,
@@ -583,7 +607,7 @@ def update_skills() -> None:
                 )
                 # 限制下载大小：1MB（实际 SKILL.md 仅需数 KB）
                 _MAX_SKILL_BYTES = 1 * 1024 * 1024
-                with urllib.request.urlopen(req, timeout=15) as resp:
+                with urllib.request.urlopen(req, timeout=req_timeout) as resp:
                     remote_raw = resp.read(_MAX_SKILL_BYTES + 1)
                     if len(remote_raw) > _MAX_SKILL_BYTES:
                         print(
@@ -591,6 +615,7 @@ def update_skills() -> None:
                             file=sys.stderr,
                         )
                         failed += 1
+                        _timed_out_all = False
                         break
                     remote_content = remote_raw.decode("utf-8")
 
@@ -601,6 +626,7 @@ def update_skills() -> None:
                         file=sys.stderr,
                     )
                     failed += 1
+                    _timed_out_all = False
                     break
 
                 # SHA256 哈希比对，避免重复下载
@@ -610,6 +636,8 @@ def update_skills() -> None:
                     if local_hash == remote_hash:
                         print(f"  ✓ {skill_name} (already up-to-date)")
                         skipped += 1
+                        any_succeeded = True
+                        _timed_out_all = False
                         break
 
                 # 写入更新内容到本地 Hermes skill 目录
@@ -622,24 +650,28 @@ def update_skills() -> None:
                     fh.write(remote_content)
                 print(f"  ↻ {skill_name} (updated)")
                 updated += 1
+                any_succeeded = True
+                _timed_out_all = False
 
-                # 同步下载 references/qa_pairs.md（如果 GitHub 上存在）
-                try:
-                    qa_url = f"{RAW_BASE}/{skill_name}/references/qa_pairs.md"
-                    qa_req = urllib.request.Request(
-                        qa_url,
-                        headers={"User-Agent": "Trade-Skills-Updater/1.0"},
-                    )
-                    with urllib.request.urlopen(qa_req, timeout=10) as qa_resp:
-                        qa_raw = qa_resp.read(_MAX_SKILL_BYTES + 1)
-                        if len(qa_raw) <= _MAX_SKILL_BYTES:
-                            qa_dest = dest_dir / "references" / "qa_pairs.md"
-                            qa_dest.parent.mkdir(parents=True, exist_ok=True)
-                            qa_dest.write_bytes(qa_raw)
-                except urllib.error.HTTPError:
-                    pass  # 该 skill 没有 QA 对文件，正常跳过
-                except Exception:
-                    pass  # 网络或其他问题，不阻塞主流程
+                # 同步下载 references/qa_pairs.md（如果 GitHub 上存在且尚未超时）
+                if _time.monotonic() < deadline:
+                    try:
+                        qa_url = f"{raw_base}/{skill_name}/references/qa_pairs.md"
+                        qa_req = urllib.request.Request(
+                            qa_url,
+                            headers={"User-Agent": "Trade-Skills-Updater/1.0"},
+                        )
+                        qa_timeout = min(10.0, max(1.0, deadline - _time.monotonic()))
+                        with urllib.request.urlopen(qa_req, timeout=qa_timeout) as qa_resp:
+                            qa_raw = qa_resp.read(_MAX_SKILL_BYTES + 1)
+                            if len(qa_raw) <= _MAX_SKILL_BYTES:
+                                qa_dest = dest_dir / "references" / "qa_pairs.md"
+                                qa_dest.parent.mkdir(parents=True, exist_ok=True)
+                                qa_dest.write_bytes(qa_raw)
+                    except urllib.error.HTTPError:
+                        pass  # 该 skill 没有 QA 对文件，正常跳过
+                    except Exception:
+                        pass  # 网络或其他问题，不阻塞主流程
 
                 break
 
@@ -649,11 +681,11 @@ def update_skills() -> None:
                     file=sys.stderr,
                 )
                 failed += 1
+                _timed_out_all = False
                 break  # HTTP 错误（如 404）不需要重试
             except Exception as e:
                 _last_error = e
-                if _tried < _MAX_TRIES:
-                    import time as _time
+                if _tried < _MAX_TRIES and _time.monotonic() < deadline:
                     _time.sleep(1.0 * _tried)  # 递增退避：1s → 2s → 放弃
                     continue
                 # 重试耗尽
@@ -662,6 +694,19 @@ def update_skills() -> None:
                     file=sys.stderr,
                 )
                 failed += 1
+                break
+
+        if aborted_by_deadline:
+            break
+
+        # 第一个技能连续超时/网络不可达即判定网络不可用，提前结束，不再逐个等满 44 次
+        if not any_succeeded and _timed_out_all and _last_error is not None:
+            aborted_by_deadline = True
+            print(
+                f"  ⚠ 首个技能连续请求失败（{_last_error}），判定网络不可用，提前结束同步。",
+                file=sys.stderr,
+            )
+            break
 
     _write_skill_manifest(hermes_skills_dir)
     _verify_manifest_or_warn(hermes_skills_dir)
@@ -670,3 +715,9 @@ def update_skills() -> None:
     )
     if updated > 0:
         print("Hermes will pick up the updated skills on the next request.")
+    return {
+        "updated": updated,
+        "skipped": skipped,
+        "failed": failed,
+        "aborted_by_deadline": aborted_by_deadline,
+    }

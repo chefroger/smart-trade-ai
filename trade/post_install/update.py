@@ -29,7 +29,7 @@ from pathlib import Path
 from trade.post_install.skills import (
     _get_trade_home,
     install_skills,
-    update_skills,
+    update_skills,  # noqa: F401 — 保留模块级导出以兼容旧单测 monkeypatch
 )
 
 
@@ -880,7 +880,7 @@ def update_trade(
     target_sha: str | None = None
     _REPO_URL = "https://github.com/chefroger/smart-trade-ai.git"
     if not trade_dir.is_dir():
-        _emit("→ Step 1/7: git clone (install directory not found) ...")
+        _emit("→ Step 1/6: git clone (install directory not found) ...")
         _emit(f"  Target: {trade_dir}")
         trade_dir.parent.mkdir(parents=True, exist_ok=True)
         # 首次安装同样钉选：clone 拿到的是 clone 那一刻的分支头，先记下 SHA
@@ -930,7 +930,7 @@ def update_trade(
             }
         _emit(f"  ✓ Repository cloned to {trade_dir}")
     else:
-        _emit(f"→ Step 1/7: git fetch + checkout ({_UPDATE_BRANCH}) ...")
+        _emit(f"→ Step 1/6: git fetch + checkout ({_UPDATE_BRANCH}) ...")
         # 目标提交：前端确认过就用它（显示即所用）；否则临场取更新分支当前头。
         if requested_sha:
             target_sha = requested_sha
@@ -1081,10 +1081,10 @@ def update_trade(
     except Exception:
         pass
 
-    # ── Step 2: install_skills ────────────────────────────────────────────
-    # skills 同步有离线兜底，失败只记警告：代码与依赖都已就绪，
-    # 若把它算作致命失败就会把用户锁在旧代码上，得不偿失
-    _emit("→ Step 2/7: install skills ...")
+    # ── Step 2: 从本次检出安装技能（纯本地复制，不联网） ────────────────────
+    # 升级不再调用远程 update_skills()：Step 1 已经检出目标提交对应的 skills/，
+    # 本地安装即可保证代码与技能版本一致，且避免慢网逐个下载 44 个 SKILL.md 拖垮升级。
+    _emit("→ Step 2/6: 从本次检出安装技能 ...")
     try:
         install_skills()
         _emit("  ✓ Skills installed")
@@ -1099,22 +1099,12 @@ def update_trade(
         _emit(f"  ⚠ {msg}（非致命，继续升级）")
         warnings.append(msg)
 
-    # ── Step 3: update_skills ─────────────────────────────────────────────
-    _emit("→ Step 3/7: update skills ...")
-    try:
-        update_skills()
-        _emit("  ✓ Skills updated")
-    except (SystemExit, Exception) as e:  # 理由同上：这一步同样是非致命
-        msg = f"update_skills failed: {e}"
-        _emit(f"  ⚠ {msg}（非致命，继续升级）")
-        warnings.append(msg)
-
-    # ── Step 4: pip install ───────────────────────────────────────────────
+    # ── Step 3: pip install ───────────────────────────────────────────────
     # 与 install.sh Step 3 保持一致：先按 requirements.txt 装依赖，再用
     # --no-deps 装 Trade 自身。不能不带 --no-deps——Hermes 的 setup.py 已
     # 明确拒绝通过 pip 构建（直接抛 RuntimeError），它由安装脚本单独
     # editable 安装；让 pip 去解析这个依赖会让整次升级失败。
-    _emit("→ Step 4/7: pip install ...")
+    _emit("→ Step 3/6: pip install ...")
     req_file = trade_dir / "requirements.txt"
     if req_file.is_file():
         result = subprocess.run(
@@ -1137,7 +1127,7 @@ def update_trade(
     _install_optional_deps(_emit, warnings)
 
     # ── Step 5: template sync ─────────────────────────────────────────────
-    _emit("→ Step 5/7: template sync ...")
+    _emit("→ Step 4/6: template sync ...")
     try:
         template_src = trade_dir / ".trade-template"
         trade_home = _get_trade_home()
@@ -1151,7 +1141,7 @@ def update_trade(
     # ── Step 6: auto-start ────────────────────────────────────────────────
     # 尊重用户的关闭决定：已有自启项才重新注册；用户手动关掉的，更新不能
     # 又替他打开（审计 P2-20）。首次安装（clone，pre_update_sha=None）照常注册。
-    _emit("→ Step 6/7: auto-start check ...")
+    _emit("→ Step 5/6: auto-start check ...")
     try:
         if pre_update_sha is None or _auto_start_present():
             _ensure_auto_start(trade_dir)
@@ -1163,7 +1153,7 @@ def update_trade(
         warnings.append(f"auto-start setup failed: {e}")
 
     # ── Step 7: database ──────────────────────────────────────────────────
-    _emit("→ Step 7/7: database check ...")
+    _emit("→ Step 6/6: database check ...")
     try:
         from trade.database import init_db
         db_path = init_db()

@@ -589,7 +589,8 @@ class TestUpdateStepSeverity:
         assert result["ok"] is True, f"skills 失败不应阻止重启：{result}"
         # 警告文案带上了异常详情（便于定位），所以按前缀匹配而非精确相等
         assert any(w.startswith("install_skills failed") for w in result["warnings"]), result["warnings"]
-        assert any(w.startswith("update_skills failed") for w in result["warnings"]), result["warnings"]
+        # P1-2：升级不再调用远程 update_skills()，只从本次检出目录本地安装技能
+        assert not any(w.startswith("update_skills failed") for w in result["warnings"]), result["warnings"]
         # 非致命步骤不得污染 errors
         assert result["errors"] == [], f"errors 只应装致命失败：{result['errors']}"
 

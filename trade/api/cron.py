@@ -621,7 +621,7 @@ def api_update_skills(request: Request):
         raise HTTPException(status_code=429, detail="Skills 更新请求过于频繁，请稍后重试。")
 
     from trade.post_install import update_skills as _do_update
-    return _capture_output(_do_update)
+    return _capture_output(lambda: _do_update(total_deadline=60.0))
 
 
 @router.get("/cron/health")
