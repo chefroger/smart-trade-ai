@@ -247,7 +247,7 @@ const I18N = {
         'onb.start_btn':'🚀 开发第一个客户','onb.skip_btn':'跳过引导，直接开始',
         // upgrade/restart button states
         'sys.updating':'更新中...','sys.restarting':'重启中...',
-        'sys.updating_now':'正在拉取最新代码并安装依赖，请稍候（约 1 分钟）…',
+        'sys.updating_now':'正在更新（会显示当前步骤），网络慢时可能需要较长时间，请不要关闭 Trade。',
         'sys.update_done_restart':'✅ 更新完成。请点击"🔄 重启"以应用新版本。',
         'sys.update_done':'✅ 更新完成。请点击"🔄 重启"以应用新版本。',
         'sys.update_fail':'❌ 更新失败: ','sys.update_unknown':'⚠️ 更新结果未知，请检查网络后重试',
@@ -592,7 +592,7 @@ const I18N = {
         'onb.feat3':'24/7 auto lead gen · Scheduled tasks',
         'onb.start_btn':'🚀 Find First Customer','onb.skip_btn':'Skip, start directly',
         'sys.updating':'Updating...','sys.restarting':'Restarting...',
-        'sys.updating_now':'Pulling latest code and installing dependencies, please wait (~1 min)…',
+        'sys.updating_now':'Updating (current step will be shown). This may take a while on slow networks — please do not close Trade.',
         'sys.update_done_restart':'✅ Update complete. Click "🔄 Restart" to apply.',
         'sys.update_done':'✅ Update complete. Click "🔄 Restart" to apply.',
         'sys.update_fail':'❌ Update failed: ','sys.update_unknown':'⚠️ Update result unknown, check network',

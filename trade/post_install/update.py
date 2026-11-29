@@ -770,7 +770,11 @@ def _rollback_checkout(
     return True
 
 
-def update_trade(target_sha_request: str | None = None) -> dict:
+def update_trade(
+    target_sha_request: str | None = None,
+    *,
+    on_message=None,
+) -> dict:
     """一键更新 Foreign Trade Assistant 系统。
 
     `target_sha_request`：前端预览接口返回、用户确认过的目标提交。
@@ -809,9 +813,14 @@ def update_trade(target_sha_request: str | None = None) -> dict:
         }
 
     def _emit(msg: str) -> None:
-        """同时 print 和记录到 messages（保持 CLI 和 API 兼容）。"""
+        """同时 print、记录到 messages，并在提供回调时实时推送进度。"""
         print(msg)
         messages.append(msg)
+        if on_message is not None:
+            try:
+                on_message(msg)
+            except Exception:  # noqa: BLE001 — 进度回调失败不得中断升级
+                pass
 
     # ── Step 0: 架构检测 ─────────────────────────────────────────────────
     from trade.bootstrap import check_native_architecture
@@ -1200,3 +1209,32 @@ def update_trade(target_sha_request: str | None = None) -> dict:
         _emit("\n⚠️  Update completed with errors. No restart scheduled.")
     return {"ok": ok, "version": new_version, "target_sha": target_sha or "",
             "errors": errors, "warnings": warnings, "messages": messages}
+
+
+def cli_update_trade(target_sha_request: str | None = None) -> int:
+    """CLI `trade-update` 入口：与界面后台升级共用同一把跨进程锁。
+
+    拿不到锁时打印持锁方 PID 与开始时间并以退出码 1 退出；升级失败时返回退出码 1。
+    """
+    from trade.post_install.update_job import acquire_update_lock, release_update_lock
+
+    ok_lock, holder = acquire_update_lock(source="cli")
+    if not ok_lock:
+        h_pid = (holder or {}).get("pid", "?")
+        h_at = (holder or {}).get("started_at", "?")
+        h_src = (holder or {}).get("source", "unknown")
+        print(
+            f"❌ 已有升级正在进行（来源={h_src}，PID={h_pid}，开始时间={h_at}），"
+            "请等待其完成后再运行 trade-update。",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+    try:
+        res = update_trade(target_sha_request)
+    finally:
+        release_update_lock()
+
+    if not res.get("ok"):
+        raise SystemExit(1)
+    return 0

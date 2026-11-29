@@ -775,69 +775,194 @@ function _setUpdateInFlight(active) {
     }
 }
 
-async function doTradeUpdate(e) {
+// #region update-job
+let _updatePollTimer = null;
+let _updatePollRestoreBtn = null;
+let _updatePollFailCount = 0;
+
+/**
+ * 拉取一次升级状态（单次 10 秒超时，不设总超时，避免慢网把轮询掐断）。
+ */
+async function _fetchUpdateStatus(fetchFn) {
+    const fn = fetchFn || fetch;
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const tid = ctrl ? setTimeout(() => ctrl.abort(), 10000) : null;
+    try {
+        const headers = {};
+        if (typeof TOKEN !== 'undefined' && TOKEN) {
+            headers['X-Hermes-Session-Token'] = TOKEN;
+        }
+        const r = await fn('/api/trade/system/update-status?_=' + Date.now(), {
+            cache: 'no-store',
+            headers: headers,
+            signal: ctrl ? ctrl.signal : undefined,
+        });
+        if (!r || !r.ok) return null;
+        return await r.json();
+    } catch (_) {
+        return null;
+    } finally {
+        if (tid) clearTimeout(tid);
+    }
+}
+
+/**
+ * 按后端返回的真实状态同步界面（按钮文字、重启按钮显隐、结果提示）。
+ */
+function _applyUpdateStatusUI(status, btn) {
+    if (!status) return;
+    const rb = document.getElementById('system-restart-btn');
+    if (status.state === 'running') {
+        _setUpdateInFlight(true);
+        if (rb) rb.hidden = true;
+        if (btn) {
+            const msgs = status.messages || [];
+            const lastMsg = msgs.length ? String(msgs[msgs.length - 1]).trim() : '';
+            const stepLabel = status.step ? (status.step + (lastMsg ? ' · ' + lastMsg.slice(0, 28) : '')) : '更新中';
+            const span = btn.querySelector('.btn-label') || btn;
+            if (span && span.textContent !== undefined) {
+                btn.title = lastMsg || stepLabel;
+                if (btn.dataset) btn.dataset.updateStep = status.step || '';
+            }
+        }
+        return;
+    }
+
+    // 终态：停止轮询并恢复更新按钮
+    if (_updatePollTimer) {
+        clearTimeout(_updatePollTimer);
+        _updatePollTimer = null;
+    }
+    if (_updatePollRestoreBtn) {
+        try { _updatePollRestoreBtn(); } catch (_) {}
+        _updatePollRestoreBtn = null;
+    }
+    _setUpdateInFlight(false);
+
+    if (status.state === 'succeeded') {
+        if (status.restart_ready && rb) {
+            rb.hidden = false;
+            rb.disabled = false;
+        }
+        const appliedShort = (status.target_sha || _pendingUpdateTarget || '').slice(0, 8);
+        const suffix = appliedShort ? '（目标 ' + appliedShort + '）' : '';
+        toast(t('sys.update_done') + suffix);
+        if (status.warnings && status.warnings.length) {
+            toast('⚠️ 升级完成，但有 ' + status.warnings.length + ' 项警告：' + status.warnings.join('; '),
+                {sticky: true});
+        }
+        return;
+    }
+
+    if (status.state === 'failed') {
+        if (rb) rb.hidden = true;
+        toast(_updateErrorText(status), {sticky: true});
+    }
+}
+
+/**
+ * 启动升级状态轮询（默认每 2 秒一次，不设总超时）。
+ * 单次请求失败不算升级失败；连续失败 3 次提示「暂时连不上本机服务」但继续轮询。
+ */
+function _startUpdatePolling(opts) {
+    const o = opts || {};
+    const intervalMs = typeof o.intervalMs === 'number' ? o.intervalMs : 2000;
+    const btn = o.btn || document.querySelector('#system-update-btn');
+    const fetchFn = o.fetchFn || null;
+    if (_updatePollTimer) {
+        clearTimeout(_updatePollTimer);
+        _updatePollTimer = null;
+    }
+    _updatePollFailCount = 0;
+
+    async function tick() {
+        const status = await _fetchUpdateStatus(fetchFn);
+        if (!status) {
+            _updatePollFailCount += 1;
+            if (_updatePollFailCount === 3) {
+                toast('⚠️ 暂时连不上本机服务，正在重试查询升级状态…');
+            }
+            _updatePollTimer = setTimeout(tick, intervalMs);
+            return;
+        }
+        _updatePollFailCount = 0;
+        _applyUpdateStatusUI(status, btn);
+        if (status.state === 'running') {
+            _updatePollTimer = setTimeout(tick, intervalMs);
+        }
+    }
+
+    // 立即先查一次，随后按间隔轮询
+    return tick();
+}
+
+/**
+ * 页面加载后检查是否已有进行中或已完成待重启的升级任务。
+ */
+async function resumeUpdateStatusIfNeeded(opts) {
+    const o = opts || {};
+    const fetchFn = o.fetchFn || null;
+    const btn = o.btn || document.querySelector('#system-update-btn');
+    const status = await _fetchUpdateStatus(fetchFn);
+    if (!status || status.state === 'idle') return status;
+    if (status.state === 'running') {
+        if (btn && !_updatePollRestoreBtn && typeof _setBtnWait === 'function') {
+            _updatePollRestoreBtn = _setBtnWait(btn, 'UPDATING', '更新中');
+        }
+        _applyUpdateStatusUI(status, btn);
+        _startUpdatePolling({ intervalMs: o.intervalMs, btn: btn, fetchFn: fetchFn });
+    } else if (status.state === 'succeeded' && status.restart_ready) {
+        const rb = document.getElementById('system-restart-btn');
+        if (rb) {
+            rb.hidden = false;
+            rb.disabled = false;
+        }
+    }
+    return status;
+}
+
+async function doTradeUpdate(e, opts) {
+    const o = opts || {};
     // 用 currentTarget 或回退到事件对象，再不行直接查 DOM
     const btn = (e && (e.currentTarget || e.target)) || document.querySelector('#system-update-btn');
     if (!btn) return;
-    if (!(await _confirmTradeUpdate())) return;
-    const restoreBtn = _setBtnWait(btn, 'UPDATING', '更新中');
+    if (!o.skipConfirm && !(await _confirmTradeUpdate())) return;
+    if (!_updatePollRestoreBtn) {
+        _updatePollRestoreBtn = _setBtnWait(btn, 'UPDATING', '更新中');
+    }
+    const restoreBtn = () => {
+        if (_updatePollRestoreBtn) {
+            _updatePollRestoreBtn();
+            _updatePollRestoreBtn = null;
+        }
+    };
     _setUpdateInFlight(true);
     toast(t('sys.updating_now'));
-    var updateFailed = false;
-    var restartScheduled = false;
     try {
         const resp = await api('POST', '/api/trade/system/update',
             {target_sha: _pendingUpdateTarget || null},
             {'X-Confirm-Update': 'yes'});
         if (!resp) {
-            updateFailed = true;
-        } else if (resp.ok) {
-            restartScheduled = !!resp.restart_scheduled;
-            // 更新结果展示实际安装的提交（与确认框里的目标一致）
-            // 只显示用户在确认框里见过的 SHA；预览失败时宁可不显示
-            const appliedShort = (_pendingUpdateTarget || '').slice(0, 8);
-            const suffix = appliedShort ? '（目标 ' + appliedShort + '）' : '';
-            if (restartScheduled) {
-                toast(t('sys.update_done_restart') + suffix);
-            } else {
-                toast(t('sys.update_done') + suffix);
-            }
-            // 非致命步骤（skills 同步等）失败只算警告，不阻止升级，但必须让用户看见
-            if (resp.warnings && resp.warnings.length) {
-                toast('⚠️ 升级完成，但有 ' + resp.warnings.length + ' 项警告：' + resp.warnings.join('; '),
-                    {sticky: true});
-            }
-        } else if (resp.error || (resp.errors && resp.errors.length)) {
-            // 常驻提示：3 秒自动消失的 toast 用户根本看不清（2026-10-29 反馈）
+            restoreBtn();
+            _setUpdateInFlight(false);
+            return;
+        }
+        if (resp.job_id && (resp.ok || resp.already_running)) {
+            await _startUpdatePolling({ intervalMs: o.intervalMs, btn: btn, fetchFn: o.fetchFn });
+            return;
+        }
+        if (resp.error || (resp.errors && resp.errors.length)) {
             toast(_updateErrorText(resp), {sticky: true});
-            updateFailed = true;
         } else {
             toast(t('sys.update_unknown'));
-            updateFailed = true;
         }
-    } catch(e) {
+    } catch (_) {
         toast(t('sys.update_network'));
-        updateFailed = true;
     }
-    if (updateFailed) {
-        restoreBtn();
-        _setUpdateInFlight(false);
-        return;
-    }
-    if (!restartScheduled) {
-        // 后端只更新不重启（audit P1-10）：露出重启按钮，让用户自己点
-        restoreBtn();
-        _setUpdateInFlight(false);
-        _showRestartPrompt();
-        return;
-    }
-    // 存入标记，页面 reload 后检测并显示 toast
-    try { sessionStorage.setItem('_trade_upgrade_done', '1'); } catch(_) {}
+    restoreBtn();
     _setUpdateInFlight(false);
-    _waitForRestartAndReload(() => {
-        restoreBtn();
-    });
 }
+// #endregion update-job
 
 // ── 数据备份 ──
 async function doRestartTrade(e) {

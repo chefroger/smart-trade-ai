@@ -17,6 +17,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     } catch(_) {}
 
+    // 页面刷新或重进时恢复后台升级状态（进行中继续轮询，已完成待重启直接露出重启按钮）
+    if (typeof resumeUpdateStatusIfNeeded === 'function') {
+        resumeUpdateStatusIfNeeded().catch(() => {});
+    }
+
     // 许可证状态检查（等结果再恢复视图：避免试用用户先把付费页渲染出来）。
     // loadLicenseStatus 内部有 2 秒超时，到点走 fail-open，不会无限拖住初始化。
     await loadLicenseStatus();

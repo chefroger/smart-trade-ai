@@ -475,8 +475,28 @@ class TestFailureIsAlwaysLogged:
                 },
                 json={"target_sha": None},
             )
+            assert resp.status_code == 200
+            start_body = resp.json()
+            assert start_body["ok"] is True
+            assert start_body["job_id"]
+            assert start_body["state"] == "running"
 
-        body = resp.json()
+            # 轮询 /system/update-status 直到后台任务到达终态
+            import time as _time
+
+            body = {}
+            for _ in range(50):
+                st = client.get(
+                    "/system/update-status",
+                    headers={"X-Hermes-Session-Token": "test-token"},
+                )
+                assert st.status_code == 200
+                body = st.json()
+                if body.get("state") != "running":
+                    break
+                _time.sleep(0.05)
+
+        assert body["state"] == "failed"
         assert body["ok"] is False
         assert body.get("log_path"), "失败结果没带日志路径"
         assert Path(body["log_path"]).is_file()

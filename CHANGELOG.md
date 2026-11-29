@@ -1,5 +1,9 @@
 # CHANGELOG
 
+## Unreleased
+
+- **系统升级改为后台任务与状态驱动**：`POST /system/update` 立即返回任务 ID 并由前端轮询 `GET /system/update-status` 显示真实步骤，重启按钮仅在 `restart_ready` 为真时出现；新增跨进程落盘锁（`update.lock`）防止终端与界面并发升级；移除「约 1 分钟」误导性耗时文案。
+
 ## v0.9.64 — 2026-11-29
 
 - **修复管理公司弹窗删除失败**：删除非当前选中公司时自动切换会话后再执行删除并切回原公司，避免跨公司 403；401 自动恢复透传 `X-Confirm-Delete` 请求头；统一按字符串比较公司 ID；加固软删除凭据清理对 macOS 目录权限与坏软链 `OSError` 的容错。

@@ -776,10 +776,11 @@ _system_rate_lock = threading.Lock()
 _system_rate_map: dict[str, list[float]] = {}
 _SYS_WINDOW = 60  # 1 分钟窗口
 _SYS_MAX = 5      # 最多 5 次
-# SSE 进度流用更宽松的额度：它是长连接、且界面在重试/重连时会重新连。
+# SSE 进度流与升级状态轮询用更宽松的额度：它们只读状态、不触发 git/pip。
 # 真正消耗资源的是**触发升级的那个 POST**（会起探测线程 + git 子进程），
-# 流本身只读进程内状态 —— 所以两边不该用同一个阈值。
+# 不能让每 2 秒一次的状态轮询把用户锁进 429。
 _SYS_STREAM_MAX = 30
+_SYS_STATUS_MAX = 120
 
 # 升级串行锁：界面上连点两下（或两个标签页）会并发跑 git pull / pip install，
 # 撞 .git/index.lock、把依赖装坏。第二次点击直接告知「正在进行」，不再起第二份。
@@ -850,12 +851,10 @@ def _create_system_router() -> APIRouter:
 
     @router.post("/system/update")
     def api_update_trade(request: Request, payload: _UpdatePayload | None = None):
-        """一键更新 Trade 系统（只拉取 + 装依赖，不自动重启）。
+        """启动后台升级任务并立即返回 job_id（不阻塞 HTTP 请求，不自动重启）。
 
-        **不自动重启**：audit P1-10 的安全替代方案 —— 拉取完成即返回，由用户
-        看到结果后自己点「重启」。这样新代码起不来时旧服务还在，不会把整台
-        机器留在「升级后服务直接下线」的状态。
-        返回 {"ok": bool, "version": str, "errors": list, "restart_scheduled": false}
+        已有升级任务在跑时幂等返回同一个 job_id 与 already_running=True，不再报失败。
+        实际进度与终态通过 GET /system/update-status 轮询获取。
         """
         _tk = request.headers.get("X-Hermes-Session-Token", "")
         if _tk and not _check_system_rate_limit(_tk[:16]):
@@ -873,55 +872,28 @@ def _create_system_router() -> APIRouter:
             )
 
         from trade.post_install import update_trade as _do_update
+        from trade.post_install.update_job import start_update_job
 
-        # 串行化：并发升级会互撞 git 锁 / 把依赖装坏。第二次点击直接返回提示，
-        # 不排队、不重复跑（界面连点是常态，尤其是网络慢的时候）。
-        if not _update_lock.acquire(blocking=False):
-            return {
-                "ok": False,
-                "version": "",
-                "target_sha": "",
-                "error": "更新正在进行中，请等待完成后再试。",
-                "errors": ["update already running"],
-                "warnings": [],
-                "messages": [],
-                "restart_scheduled": False,
-            }
-        try:
-            # 钉到用户在确认框里看到的那个提交（预览接口返回）；缺省时后端临场取 main
-            result = _do_update(payload.target_sha if payload else None)
-        except Exception as e:  # noqa: BLE001 — 绝不能把升级按钮变成 500
-            # 未捕获异常会让前端只看到「请求失败 (500)」，用户只会说「更新失败」。
-            # 转成结构化结果，把真实原因带到界面上。
-            import traceback
+        return start_update_job(
+            payload.target_sha if payload else None,
+            update_fn=_do_update,
+            log_failure_fn=_log_update_failure,
+            in_proc_lock=_update_lock,
+        )
 
-            traceback.print_exc()
-            log_path = _log_update_failure(str(e))
-            result = {
-                "ok": False, "version": "", "target_sha": "",
-                "error": f"更新过程中出现异常：{e}",
-                "errors": [str(e)], "warnings": [], "messages": [],
-                "log_path": log_path,
-            }
-        finally:
-            _update_lock.release()
+    @router.get("/system/update-status")
+    def api_update_status(request: Request):
+        """查询当前或最近一次升级任务的真实状态（不计入 _SYS_MAX 限流）。"""
+        _tk = request.headers.get("X-Hermes-Session-Token", "")
+        if _tk and not _check_system_rate_limit(
+            f"update-status:{_tk[:16]}", max_hits=_SYS_STATUS_MAX
+        ):
+            from fastapi import HTTPException
+            raise HTTPException(status_code=429, detail="状态查询过于频繁，请稍后重试。")
 
-        # 失败一律落盘：客户机远程断开后无法复现时，日志是唯一线索。
-        # 结构化失败（如「无法解析远端 main」）此前**不写日志**，只剩界面上一句话。
-        if not result.get("ok"):
-            detail = " | ".join(
-                str(x) for x in (
-                    result.get("error", ""),
-                    result.get("errors", []),
-                    result.get("warnings", []),
-                ) if x
-            )
-            result["log_path"] = _log_update_failure(f"更新失败：{detail}")
+        from trade.post_install.update_job import get_update_status
 
-        # 只更新不重启：让用户在确认结果后自己点「重启」，避免新代码起不来
-        # 时连旧服务也没了（audit P1-10 允许的替代方案）。
-        result["restart_scheduled"] = False
-        return result
+        return get_update_status(log_failure_fn=_log_update_failure)
 
     @router.post("/system/backup")
     def api_backup_trade(request: Request):
@@ -950,7 +922,9 @@ def _create_system_router() -> APIRouter:
         # 升级线程还在跑时拒绝重启：重启会连带杀掉升级，pip 安装 / 模板同步 /
         # 数据库检查全部中断，前端却只看到「更新请求失败」的误导性提示
         # （2026-11-11 实测：用户在 Step 3/7 点重启，升级没跑完）。
-        if _update_lock.locked():
+        from trade.post_install.update_job import is_update_running
+
+        if _update_lock.locked() or is_update_running():
             from fastapi import HTTPException
             raise HTTPException(
                 status_code=409,

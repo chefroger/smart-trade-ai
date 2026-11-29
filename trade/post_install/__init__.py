@@ -12,12 +12,13 @@ Trade AI Assistant — Post-install 工具包。
 
 from trade.post_install.backup import backup_trade, restore_trade
 from trade.post_install.skills import install_skills, update_skills
-from trade.post_install.update import update_trade
+from trade.post_install.update import cli_update_trade, update_trade
 
 __all__ = [
     "install_skills",
     "update_skills",
     "update_trade",
+    "cli_update_trade",
     "backup_trade",
     "restore_trade",
 ]
@@ -43,7 +44,7 @@ if __name__ == "__main__":
     if args.command == "update":
         update_skills()  # 从 GitHub 更新 skills
     elif args.command == "update-trade":
-        update_trade()  # 一键更新整个 Trade 系统
+        cli_update_trade()  # 一键更新整个 Trade 系统（带跨进程锁）
     elif args.command == "backup":
         backup_trade(args.output)  # 备份 Trade 数据到 tar.gz
     else:

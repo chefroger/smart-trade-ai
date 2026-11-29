@@ -120,7 +120,7 @@ install-trade-skills = "trade.post_install:install_skills"
 # Update B2B skills from GitHub (fetches latest SKILL.md from main branch)
 trade-skills-update = "trade.post_install:update_skills"
 # Update entire Trade system (git pull + pip install + skills + db)
-trade-update = "trade.post_install:update_trade"
+trade-update = "trade.post_install:cli_update_trade"
 # Backup Trade data to tar.gz
 trade-backup = "trade.post_install:backup_trade"
 trade-restore = "trade.post_install:restore_trade"
