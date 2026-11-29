@@ -682,6 +682,80 @@ def _verify_pinned_head(
     return False
 
 
+def _git_process_running_in(repo: Path, *, windows: bool | None = None) -> bool:
+    """检查当前是否有活跃的 git 进程正在操作指定仓库目录（支持注入 windows=）。"""
+    is_win = (os.name == "nt") if windows is None else bool(windows)
+    git_names = {"git.exe", "git"} if is_win else {"git"}
+    try:
+        target = str(repo.resolve()).lower() if is_win else str(repo.resolve())
+    except OSError:
+        target = str(repo).lower() if is_win else str(repo)
+
+    try:
+        import psutil
+    except ImportError:
+        return False
+
+    for proc in psutil.process_iter(["name", "cwd", "cmdline"]):
+        try:
+            info = proc.info or {}
+            name = (info.get("name") or "").lower()
+            if name not in git_names:
+                continue
+            cwd = info.get("cwd") or ""
+            if cwd:
+                norm_cwd = cwd.lower() if is_win else cwd
+                if norm_cwd == target or norm_cwd.startswith(target + os.sep):
+                    return True
+            cmdline = info.get("cmdline") or []
+            joined = " ".join(str(a) for a in cmdline)
+            if is_win:
+                joined = joined.lower()
+            if target in joined:
+                return True
+        except Exception:  # noqa: BLE001 — 进程退出或无权限读取时安全跳过
+            continue
+    return False
+
+
+def _handle_stale_git_index_lock(
+    trade_dir: Path,
+    emit,
+    *,
+    windows: bool | None = None,
+    stale_seconds: float = 120.0,
+) -> str | None:
+    """检查并处理残留的 `.git/index.lock`。
+
+    仅当同时满足「无活跃 git 进程在操作本仓库」且「锁文件超过 stale_seconds 未更新」
+    时才清理并记日志；否则返回错误信息中止升级，避免破坏正在进行的 git 操作。
+    """
+    lock_file = trade_dir / ".git" / "index.lock"
+    if not lock_file.exists():
+        return None
+
+    if _git_process_running_in(trade_dir, windows=windows):
+        return "检测到正在运行的 git 进程占用 .git/index.lock，请等待其完成或关闭相关终端后重试。"
+
+    try:
+        age = time.time() - lock_file.stat().st_mtime
+    except OSError:
+        return None
+
+    if age < stale_seconds:
+        return (
+            "检测到刚创建的 .git/index.lock（2 分钟内），可能有其他正在运行的 git 进程，"
+            "请稍候重试。"
+        )
+
+    try:
+        lock_file.unlink(missing_ok=True)
+        emit(f"  🧹 已清理残留的过期 .git/index.lock（空闲 {int(age)} 秒，无活跃 git 进程）")
+        return None
+    except OSError as exc:
+        return f"无法清理残留的 .git/index.lock：{exc}"
+
+
 def _set_branch_upstream(trade_dir: Path) -> None:
     """将本地更新分支的 upstream 指到 origin/<分支>（仅写本仓库 .git/config，失败忽略）。"""
     _run(
@@ -1063,6 +1137,15 @@ def update_trade(
         _emit(f"  ✓ Repository cloned to {trade_dir}")
     else:
         _emit(f"→ Step 1/6: git fetch + checkout ({_UPDATE_BRANCH}) ...")
+        # 清理上次异常中断残留的过期 .git/index.lock；若有活跃 git 进程则中止
+        lock_err = _handle_stale_git_index_lock(trade_dir, _emit)
+        if lock_err:
+            _emit(f"  ❌ {lock_err}")
+            errors.append(lock_err)
+            return {
+                "ok": False, "version": "", "error": lock_err,
+                "errors": errors, "warnings": warnings, "messages": messages,
+            }
         # 目标提交：前端确认过就用它（显示即所用）；否则临场取更新分支当前头。
         if requested_sha:
             target_sha = requested_sha

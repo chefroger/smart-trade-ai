@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **自动识别并清理过期的 `.git/index.lock`**：升级前检测残留锁文件，仅在确认无活跃 git 进程且超时 2 分钟以上时自动清理，防止上次中断导致后续每次升级报错；终端 `trade-update` 与界面共享同一跨进程锁。
 - **升级后自动设置分支 upstream 并统一升级说明为 `trade-update`**：同步 `stable` 后自动配置本仓库 `origin/stable` 跟踪分支，界面升级说明与 README 改为推荐 `trade-update`（不再引导让 Hermes 执行 `git pull`）。
 - **升级自动暂存改为 `git stash push -u` 且仅实际暂存时才提示**：解决同名未跟踪文件阻塞切换分支的问题，并避免空 stash 误导用户执行 `git stash pop`。
 - **升级回滚前自动安全暂存本地改动**：失败回滚前先执行 `git stash push --include-untracked` 防止工作区冲突导致回滚失败，回滚后不自动 pop 并提示取回命令；若回滚仍失败则按平台输出可照做的恢复命令。
