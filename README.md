@@ -494,19 +494,25 @@ trade doctor
 输出里 `✗` 分两种：标「无法正常使用」的是致命项（必须先修），标「功能不可用」的
 不影响基本使用。加 `--quick` 可跳过所有真实请求（零 token，安装脚本用的就是它）。
 
-### 用 Hermes 更新 Trade（推荐）
+### 用终端命令 `trade-update` 更新 Trade（推荐）
 
-最快的方式是让 AI 帮你更新。打开终端，启动 Hermes，在对话框里输入：
+打开终端直接运行 `trade-update`（与界面「更新系统」按钮共用同一套安全升级流程与跨进程锁，请不要使用 `git pull`）：
 
+```bash
+# macOS / Linux
+~/.trade/venv/bin/trade-update
 ```
-帮我更新trade，并重启trade，地址是https://github.com/chefroger/smart-trade-ai
+
+```powershell
+# Windows PowerShell
+& "$env:LOCALAPPDATA\trade\venv\Scripts\python.exe" -m trade.post_install update-trade
 ```
 
-Hermes 会自动执行 `git pull` → `pip install` → `install-trade-skills` → 数据库检查 → 重启 Trade。遇到报错它会自行排查重试，比手动操作更省心。
+升级会自动完成数据库备份 → 拉取 `stable` → 本地安装技能 → `python -m pip install` → 数据库检查。完成后重启 Trade 即可生效。
 
 ### 更新系统按钮点了没反应
 
-点击左下角「⬆️ 更新系统」按钮后，系统会自动执行 `git pull` + `pip install` + skills 更新。**更新完成后不会自动重启**——你会在界面上看到「✅ 更新完成。请点击"🔄 重启"以应用新版本。」，这时再点左下角「♻️ 重启」按钮生效。
+点击左下角「⬆️ 更新系统」按钮后，后台任务会自动执行代码同步、本地技能安装与依赖更新。**更新完成后不会自动重启**——你会在界面上看到「✅ 更新完成。请点击"🔄 重启"以应用新版本。」，这时再点左下角「♻️ 重启」按钮生效。
 
 重启时新进程先启动并等待旧进程释放端口（最多 10 秒），避免端口冲突。整个过程中页面会短暂不可用，之后自动恢复。
 

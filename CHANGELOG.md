@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **升级后自动设置分支 upstream 并统一升级说明为 `trade-update`**：同步 `stable` 后自动配置本仓库 `origin/stable` 跟踪分支，界面升级说明与 README 改为推荐 `trade-update`（不再引导让 Hermes 执行 `git pull`）。
 - **升级自动暂存改为 `git stash push -u` 且仅实际暂存时才提示**：解决同名未跟踪文件阻塞切换分支的问题，并避免空 stash 误导用户执行 `git stash pop`。
 - **升级回滚前自动安全暂存本地改动**：失败回滚前先执行 `git stash push --include-untracked` 防止工作区冲突导致回滚失败，回滚后不自动 pop 并提示取回命令；若回滚仍失败则按平台输出可照做的恢复命令。
 - **升级超时统一按致命失败处理并回滚**：git / pip 超时不再穿透升级流程导致代码停在新版本或依赖半安装，统一转为带步骤名的超时错误并自动回滚到升级前提交。

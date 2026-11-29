@@ -682,6 +682,22 @@ def _verify_pinned_head(
     return False
 
 
+def _set_branch_upstream(trade_dir: Path) -> None:
+    """将本地更新分支的 upstream 指到 origin/<分支>（仅写本仓库 .git/config，失败忽略）。"""
+    _run(
+        [
+            "git",
+            "branch",
+            f"--set-upstream-to=origin/{_UPDATE_BRANCH}",
+            _UPDATE_BRANCH,
+        ],
+        cwd=trade_dir,
+        timeout=30,
+        step="Step 1 set upstream",
+        kind="git",
+    )
+
+
 def _sync_to_update_branch(trade_dir: Path, target_sha: str) -> subprocess.CompletedProcess:
     """把本地检出切到更新分支并钉在 target_sha 上。
 
@@ -701,7 +717,7 @@ def _sync_to_update_branch(trade_dir: Path, target_sha: str) -> subprocess.Compl
     if fetch.returncode != 0:
         return fetch
     # fetch 成功后再把本地分支对齐到钉选提交（checkout 失败同样交给调用方）
-    return _run(
+    res = _run(
         ["git", "checkout", "-B", _UPDATE_BRANCH, target_sha],
         cwd=trade_dir,
         timeout=120,
@@ -709,6 +725,9 @@ def _sync_to_update_branch(trade_dir: Path, target_sha: str) -> subprocess.Compl
         kind="git",
         reraise_not_found=True,
     )
+    if res.returncode == 0:
+        _set_branch_upstream(trade_dir)
+    return res
 
 
 def _prune_failed_migration_copies(backups_dir: Path, keep: int = 3) -> None:
@@ -1040,6 +1059,7 @@ def update_trade(
                 "error": f"clone 后 HEAD 与钉选提交不一致（期望 {target_sha[:8]}），已删除不完整目录。",
                 "errors": errors, "warnings": warnings, "messages": messages,
             }
+        _set_branch_upstream(trade_dir)
         _emit(f"  ✓ Repository cloned to {trade_dir}")
     else:
         _emit(f"→ Step 1/6: git fetch + checkout ({_UPDATE_BRANCH}) ...")
