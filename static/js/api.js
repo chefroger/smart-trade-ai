@@ -466,19 +466,203 @@ function _setBtnWait(btn, en, zh) {
     return function () { btn.disabled = wasDisabled; btn.innerHTML = prev; };
 }
 
-// ── 今日 token 用量（只提示，不拦截）──
+// ── 今日 token 用量与费用（仅展示，不拦截、不弹警告）──
+// #region usage_line
 /**
- * 刷新侧栏底部的「今日已用 X / 上限」。
+ * 拼装侧栏底部「今日用量与估算金额」纯文本（无副作用、不设 warn/over 样式）。
  *
- * 审计 P1-16 的额度提示，按用户要求**不做拦截**：超过上限只把文字标红，
- * 聊天照常执行。用裸 fetch 而不是 api()：失败时不该弹 toast 打扰聊天。
+ * 约定：
+ * - 不论是否超过 limit，文案都不输出警告/拦截字样；
+ * - cost_cny 为有效数值时追加「 · 约 ¥X.XX」，为 null/undefined 时不显示 ¥。
+ */
+function formatUsageLine(d, trFn) {
+    const tr = typeof trFn === 'function' ? trFn : (typeof t === 'function' ? t : (k) => k);
+    const data = d && typeof d === 'object' ? d : {};
+    const used = Number(data.used) || 0;
+    const limit = Number(data.limit) || 0;
+    const fmt = (n) => Number(n).toLocaleString('en-US');
+    let line = limit > 0
+        ? tr('usage.today').replace('{used}', fmt(used)).replace('{limit}', fmt(limit))
+        : tr('usage.unlimited').replace('{used}', fmt(used));
+    if (data.cost_cny !== null && data.cost_cny !== undefined && data.cost_cny !== '') {
+        const cny = Number(data.cost_cny);
+        if (isFinite(cny)) {
+            line += tr('usage.cost').replace('{cny}', cny.toFixed(2));
+        }
+    }
+    return line;
+}
+// #endregion usage_line
+
+/**
+ * 打开「用量与估算费用」弹层（今日 / 近 7 天 / 近 30 天），仅只读展示。
+ */
+function openUsagePanel() {
+    if (!currentCompanyId) return;
+    const old = document.getElementById('usage-summary-modal');
+    if (old) old.remove();
+
+    const backdrop = document.createElement('div');
+    backdrop.id = 'usage-summary-modal';
+    backdrop.className = 'modal-backdrop';
+    backdrop.addEventListener('click', (ev) => {
+        if (ev.target === backdrop) backdrop.remove();
+    });
+
+    const box = document.createElement('div');
+    box.className = 'modal-box usage-modal-box';
+
+    const head = document.createElement('div');
+    head.className = 'usage-modal-head';
+    const title = document.createElement('h3');
+    title.textContent = t('usage.panel_title');
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'usage-modal-close';
+    closeBtn.textContent = '×';
+    closeBtn.addEventListener('click', () => backdrop.remove());
+    head.appendChild(title);
+    head.appendChild(closeBtn);
+    box.appendChild(head);
+
+    const tabs = document.createElement('div');
+    tabs.className = 'usage-modal-tabs';
+    const periods = [
+        { key: 'today', label: t('usage.tab_today') },
+        { key: '7d', label: t('usage.tab_7d') },
+        { key: '30d', label: t('usage.tab_30d') },
+    ];
+    const body = document.createElement('div');
+    body.className = 'usage-modal-body';
+
+    const foot = document.createElement('div');
+    foot.className = 'usage-modal-foot';
+    foot.textContent = '估算，以 DeepSeek 账单为准';
+
+    const tabBtns = {};
+    async function _loadPeriod(periodKey) {
+        Object.keys(tabBtns).forEach((k) => {
+            tabBtns[k].classList.toggle('active', k === periodKey);
+        });
+        body.textContent = t('usage.loading');
+        try {
+            const opts = _buildApiOpts('GET', null, TOKEN, currentCompanyId);
+            opts.cache = 'no-store';
+            const r = await fetch('/api/trade/usage/summary?period=' + encodeURIComponent(periodKey) + '&_=' + Date.now(), opts);
+            if (!r.ok) {
+                body.textContent = t('usage.empty');
+                return;
+            }
+            const s = await r.json();
+            body.textContent = '';
+            const fmt = (n) => Number(n || 0).toLocaleString('en-US');
+            const hitPct = (Number(s.cache_hit_rate || 0) * 100).toFixed(1) + '%';
+            const costStr = (s.cost_cny !== null && s.cost_cny !== undefined && isFinite(Number(s.cost_cny)))
+                ? ('¥' + Number(s.cost_cny).toFixed(2))
+                : ('$' + Number(s.cost_usd || 0).toFixed(4));
+
+            const grid = document.createElement('div');
+            grid.className = 'usage-modal-grid';
+            [
+                [t('usage.tokens'), fmt(s.total_tokens)],
+                [t('usage.calls'), fmt(s.calls)],
+                [t('usage.hit_rate'), hitPct],
+                [t('usage.est_cost'), costStr],
+            ].forEach(([kLabel, vText]) => {
+                const card = document.createElement('div');
+                card.className = 'usage-stat-card';
+                const kEl = document.createElement('div');
+                kEl.className = 'usage-stat-k';
+                kEl.textContent = kLabel;
+                const vEl = document.createElement('div');
+                vEl.className = 'usage-stat-v';
+                vEl.textContent = vText;
+                card.appendChild(kEl);
+                card.appendChild(vEl);
+                grid.appendChild(card);
+            });
+            body.appendChild(grid);
+
+            const skills = Array.isArray(s.by_skill) ? s.by_skill : [];
+            if (skills.length) {
+                const sub = document.createElement('div');
+                sub.className = 'usage-skill-title';
+                sub.textContent = t('usage.by_skill');
+                body.appendChild(sub);
+
+                const tbl = document.createElement('table');
+                tbl.className = 'usage-skill-table';
+                const tb = document.createElement('tbody');
+                skills.slice(0, 10).forEach((row) => {
+                    const tr = document.createElement('tr');
+                    const tdName = document.createElement('td');
+                    tdName.textContent = String(row.skill || '');
+                    const tdCalls = document.createElement('td');
+                    tdCalls.textContent = fmt(row.calls) + ' 次';
+                    const tdTok = document.createElement('td');
+                    tdTok.textContent = fmt(row.tokens);
+                    const tdCost = document.createElement('td');
+                    tdCost.textContent = (row.cost_cny !== null && row.cost_cny !== undefined && isFinite(Number(row.cost_cny)))
+                        ? ('¥' + Number(row.cost_cny).toFixed(2))
+                        : ('$' + Number(row.cost_usd || 0).toFixed(4));
+                    tr.appendChild(tdName);
+                    tr.appendChild(tdCalls);
+                    tr.appendChild(tdTok);
+                    tr.appendChild(tdCost);
+                    tb.appendChild(tr);
+                });
+                tbl.appendChild(tb);
+                body.appendChild(tbl);
+            } else {
+                const emptyEl = document.createElement('div');
+                emptyEl.className = 'usage-empty';
+                emptyEl.textContent = t('usage.empty');
+                body.appendChild(emptyEl);
+            }
+
+            const unknownN = Number(s.unknown_model_calls || 0);
+            const baseNote = String(s.cost_note || '估算，以 DeepSeek 账单为准');
+            foot.textContent = unknownN > 0
+                ? (baseNote + ' · ' + t('usage.unknown_models').replace('{n}', String(unknownN)))
+                : baseNote;
+        } catch (_) {
+            body.textContent = t('usage.empty');
+        }
+    }
+
+    periods.forEach((p) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'usage-tab-btn';
+        b.textContent = p.label;
+        b.addEventListener('click', () => _loadPeriod(p.key));
+        tabBtns[p.key] = b;
+        tabs.appendChild(b);
+    });
+
+    box.appendChild(tabs);
+    box.appendChild(body);
+    box.appendChild(foot);
+    backdrop.appendChild(box);
+    document.body.appendChild(backdrop);
+    _loadPeriod('today');
+}
+
+/**
+ * 刷新侧栏底部的「今日用量与估算金额」。
+ *
+ * 仅展示，不拦截、不弹警告；用裸 fetch 而不是 api()：失败时静默隐藏。
  */
 async function loadUsageToday() {
     const el = $('usage-today');
     if (!el) return;
     if (!currentCompanyId) { el.hidden = true; return; }
+    if (!el.dataset.usageClickBound) {
+        el.dataset.usageClickBound = '1';
+        el.addEventListener('click', openUsagePanel);
+    }
     try {
-        // 加时间戳 + no-store：额度会变，浏览器缓存旧响应会让升级后仍显示旧阈值
+        // 加时间戳 + no-store：额度与费用实时变化，禁止浏览器缓存旧响应
         const opts = _buildApiOpts('GET', null, TOKEN, currentCompanyId);
         opts.cache = 'no-store';
         const r = await fetch('/api/trade/usage/today?_=' + Date.now(), opts);
@@ -486,17 +670,11 @@ async function loadUsageToday() {
         const d = await r.json();
         const used = Number(d.used) || 0;
         const limit = Number(d.limit) || 0;
-        const fmt = n => Number(n).toLocaleString('en-US');
         el.hidden = false;
+        // 保留原有的今日 token 上限颜色提示（仅提示不拦截）；新增金额展示不加警告样式
         el.classList.toggle('over', !!d.exceeded);
         el.classList.toggle('warn', !d.exceeded && limit > 0 && used >= limit * 0.8);
-        if (d.exceeded) {
-            el.textContent = t('usage.over').replace('{used}', fmt(used)).replace('{limit}', fmt(limit));
-        } else if (limit > 0) {
-            el.textContent = t('usage.today').replace('{used}', fmt(used)).replace('{limit}', fmt(limit));
-        } else {
-            el.textContent = t('usage.unlimited').replace('{used}', fmt(used));
-        }
+        el.textContent = formatUsageLine(d, t);
     } catch(_) {
         el.hidden = true;
     }

@@ -15,6 +15,9 @@ verified_at = "2026-11-27"
 source_url = "https://api-docs.deepseek.com/quick_start/pricing"
 currency = "USD"
 stale_days = 90
+usd_cny_rate = 6.7075
+rate_verified_at = "2026-11-29"
+rate_source = "https://www.chinamoney.com.cn/english/bmkcpr/"
 
 [windows.deepseek]
 # UTC weekday: 0=周一 .. 4=周五（周六=5、周日=6 全天闲时）

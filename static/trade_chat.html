@@ -100,7 +100,7 @@
     <!-- 今日 token 用量提示（审计 P1-16）：只展示，不拦聊天。
          文案与配色由 api.js 的 loadUsageToday() 填。 -->
     <div class="sidebar-bottom">
-    <div id="usage-today" class="usage-today" hidden></div>
+    <div id="usage-today" class="usage-today" role="button" tabindex="0" hidden></div>
     <div class="sidebar-footer">
         <button id="system-update-btn" class="hidden" data-paid data-act="doTradeUpdate" data-event="1" data-tip="更新系统"><span class="i i-20" style="--i:url('/static/icons/lucide-download.svg')"></span></button>
         <button id="system-restart-btn" data-act="doRestartTrade" data-event="1" data-tip="重启" hidden><span class="i i-20" style="--i:url('/static/icons/lucide-refresh-cw.svg')"></span></button>

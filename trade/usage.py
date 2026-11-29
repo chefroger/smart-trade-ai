@@ -623,18 +623,48 @@ def record_agent_usage(
         return 0.0
 
 
+def resolve_usd_cny_rate(config: dict[str, Any] | None = None) -> float | None:
+    """解析 USD→CNY 汇率（优先 TRADE_USD_CNY_RATE，其次 pricing.toml [meta].usd_cny_rate）。
+
+    读不到或显式关闭（0/off/none）时返回 None，绝不用写死的默认数字顶替。
+    """
+    env_raw = os.environ.get("TRADE_USD_CNY_RATE")
+    if env_raw is not None:
+        text = env_raw.strip().lower()
+        if text in ("", "0", "off", "none", "false"):
+            return None
+        try:
+            val = float(text)
+            return val if val > 0 else None
+        except ValueError:
+            return None
+
+    cfg = config if config is not None else load_pricing_config()
+    meta = cfg.get("meta") if isinstance(cfg.get("meta"), dict) else {}
+    raw_rate = meta.get("usd_cny_rate")
+    if raw_rate is None or isinstance(raw_rate, bool):
+        return None
+    try:
+        val = float(raw_rate)
+        return val if val > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
 def summary(
     conn: sqlite3.Connection,
     days: int = 7,
     *,
     company_id: int | None = None,
+    since_ts: float | None = None,
+    config: dict[str, Any] | None = None,
 ) -> dict:
-    """近 N 天汇总：总 token、缓存命中率、估算费用、按 skill / 按模型 / 按天拆分。
+    """近 N 天（或自 since_ts 起）汇总：总 token、缓存命中率、估算费用（USD/CNY）、按 skill / 按模型 / 按天拆分。
 
     传入 company_id 时按公司隔离统计；为 None 时汇总全库（兼容旧调用）。
     """
     ensure_usage_schema(conn)
-    since = time.time() - days * 86400
+    since = float(since_ts) if since_ts is not None else (time.time() - days * 86400)
     where_sql = "ts >= ?"
     params: list[Any] = [since]
     if company_id is not None:
@@ -671,18 +701,31 @@ def summary(
     total_miss = int(total[3])
     hit_rate = round(total_hit / total_prompt, 4) if total_prompt > 0 else 0.0
     unknown_calls = int(total[6] or 0)
+    total_cost_usd_raw = float(total[4])
+    rate = resolve_usd_cny_rate(config)
+
+    def _to_cny(usd_val: float) -> float | None:
+        return round(float(usd_val) * rate, 2) if rate is not None else None
+
     return {
         "days": days,
         "total_tokens": int(total[0] + total[1]),
         "cache_hit_tokens": total_hit,
         "cache_miss_tokens": total_miss,
         "cache_hit_rate": hit_rate,
-        "total_cost_usd": round(float(total[4]), 4),
+        "total_cost_usd": round(total_cost_usd_raw, 4),
+        "total_cost_cny": _to_cny(total_cost_usd_raw),
         "cost_note": "估算，以 DeepSeek 账单为准",
         "calls": int(total[5]),
         "unknown_model_calls": unknown_calls,
         "by_skill": [
-            {"skill": r[0] or "(未分类)", "tokens": int(r[1]), "cost_usd": round(float(r[2]), 4), "calls": int(r[3])}
+            {
+                "skill": r[0] or "(未分类)",
+                "tokens": int(r[1]),
+                "cost_usd": round(float(r[2]), 4),
+                "cost_cny": _to_cny(float(r[2])),
+                "calls": int(r[3]),
+            }
             for r in by_skill
         ],
         "by_model": [
@@ -690,10 +733,32 @@ def summary(
             for r in by_model
         ],
         "by_day": [
-            {"day": r[0], "tokens": int(r[1]), "cost_usd": round(float(r[2]), 4), "calls": int(r[3])}
+            {
+                "day": r[0],
+                "tokens": int(r[1]),
+                "cost_usd": round(float(r[2]), 4),
+                "cost_cny": _to_cny(float(r[2])),
+                "calls": int(r[3]),
+            }
             for r in by_day
         ],
     }
+
+
+def today_summary(
+    conn: sqlite3.Connection,
+    company_id: int,
+    *,
+    config: dict[str, Any] | None = None,
+) -> dict:
+    """按本地日历日（今天 00:00 起）汇总指定公司的用量与费用。"""
+    return summary(
+        conn,
+        days=1,
+        company_id=company_id,
+        since_ts=_day_start_ts(),
+        config=config,
+    )
 
 
 def format_summary_text(s: dict) -> str:

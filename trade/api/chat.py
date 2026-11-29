@@ -809,10 +809,27 @@ def usage_today(response: Response, cid: int = Depends(require_company)):
     """
     response.headers["Cache-Control"] = "no-store"
     used, limit = usage_module.daily_budget_state(cid)
+    cost_cny = None
+    cost_usd = 0.0
+    calls = 0
+    try:
+        conn = get_connection()
+        try:
+            tsum = usage_module.today_summary(conn, company_id=cid)
+            cost_cny = tsum.get("total_cost_cny")
+            cost_usd = float(tsum.get("total_cost_usd") or 0.0)
+            calls = int(tsum.get("calls") or 0)
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 — 费用汇总读取失败不影响原有额度字段
+        pass
     return {
         "used": used,
         "limit": limit,  # 0 = 不限
         "exceeded": bool(limit and used >= limit),
+        "cost_cny": cost_cny,
+        "cost_usd": cost_usd,
+        "calls": calls,
     }
 
 

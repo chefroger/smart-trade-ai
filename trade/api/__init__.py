@@ -35,6 +35,7 @@ from trade.api.suppliers import router as suppliers_router
 from trade.api.templates import router as templates_router
 from trade.api.todos import router as todos_router
 from trade.api.transfer import router as transfer_router
+from trade.api.usage import router as usage_router
 from trade.api.visit_plans import router as visit_plans_router
 
 
@@ -110,6 +111,7 @@ router.include_router(inquiries_router)
 router.include_router(mailboxes_router)
 router.include_router(conversations_router)
 router.include_router(chat_router)
+router.include_router(usage_router)
 router.include_router(memory_router)
 router.include_router(cron_router)
 router.include_router(brief_router)
