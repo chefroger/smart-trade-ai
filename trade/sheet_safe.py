@@ -21,6 +21,7 @@ _SAFE_SIGNED_NUMBER_OR_PHONE_RE = re.compile(r"^[+-]\s*[0-9][0-9\s()\-.,]*$")
 def xlsx_text(value: Any) -> Any:
     """安全处理写入 xlsx 文本单元格的值，防止外部输入被 openpyxl 解析为公式。
 
+    注意：本函数会留下字面撇号，新代码请优先使用 `write_xlsx_text_cell`。
     - 数字（int/float，不含 bool）、日期时间（date/datetime）、None 原样返回；
     - 字符串以 `=` 开头（含前导空白后以 `=` 开头）时，加前导单引号按纯文本写入；
     - 其他字符串原样返回。
