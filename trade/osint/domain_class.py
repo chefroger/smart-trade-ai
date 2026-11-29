@@ -56,6 +56,11 @@ _FALLBACK_DOMAINS: dict[str, tuple[str, ...]] = {
         "mercadolibre.com", "shopee.com", "lazada.com",
         "ozon.ru", "wildberries.ru", "faire.com",
     ),
+    "dual_role_buyer": (
+        "walmart.com",
+        "amazon.com", "amazon.co.uk", "amazon.de", "amazon.co.jp",
+        "ebay.com", "etsy.com",
+    ),
     "trade_data": (
         "importyeti.com", "panjiva.com", "importgenius.com", "volza.com",
         "tendata.cn", "tridge.com", "eximpedia.app", "zauba.com",
@@ -271,6 +276,23 @@ def _matches_domain_suffix(host: str, domain_set: frozenset[str]) -> str | None:
         if suffix in domain_set:
             return suffix
     return None
+
+
+def is_dual_role_domain(
+    host: str,
+    *,
+    builtin_path: Path | None = None,
+    override_path: Path | None = None,
+) -> bool:
+    """判断主机名是否属于「既是平台也可能是大买家自有官网」的双重角色域名清单。"""
+    clean_host = str(host or "").strip().lower().rstrip(".")
+    if not clean_host:
+        return False
+    domains_map, _ = load_domain_lists(
+        builtin_path=builtin_path, override_path=override_path
+    )
+    dual_set = domains_map.get("dual_role_buyer", frozenset())
+    return _matches_domain_suffix(clean_host, dual_set) is not None
 
 
 def _matches_path_prefix(path: str, prefixes: tuple[str, ...]) -> str | None:

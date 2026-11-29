@@ -34,6 +34,14 @@ b2b_marketplace = [
   "ozon.ru", "wildberries.ru", "faire.com",
 ]
 
+# 既是平台、也可能是买家本人的域名：直接背调其邮箱、裸域名或无路径官网首页时
+# 按企业官网处理；带店铺/商品路径的网址仍按平台处理（可通过 [add]/[remove] 覆盖）
+dual_role_buyer = [
+  "walmart.com",
+  "amazon.com", "amazon.co.uk", "amazon.de", "amazon.co.jp",
+  "ebay.com", "etsy.com",
+]
+
 trade_data = [
   "importyeti.com", "panjiva.com", "importgenius.com", "volza.com",
   "tendata.cn", "tridge.com", "eximpedia.app", "zauba.com",

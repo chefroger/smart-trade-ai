@@ -1074,8 +1074,9 @@ def _extract_lookup_domain(target: str, target_type: str, domain_from_email: str
 
     if target_type == "url":
         from urllib.parse import urlparse
-        parsed = urlparse(target)
-        netloc = parsed.netloc.lower().removeprefix("www.")
+        candidate = target if "://" in target else f"https://{target}"
+        parsed = urlparse(candidate)
+        netloc = (parsed.hostname or parsed.netloc).lower().removeprefix("www.")
         return netloc or None
 
     if target_type == "domain":
@@ -1119,6 +1120,11 @@ def _detect_target_type(target: str) -> str:
     if _looks_like_domain(target):
         # 符合标准域名格式（如 example.com / 例子.中国）→ 视为域名
         return "domain"
+    # 无 scheme 但带路径的网址（如 host.com/store/123）：斜杠前是合法域名且不含空白 → 视为 URL
+    if "/" in target and not any(ch.isspace() for ch in target):
+        host_part = target.split("/", 1)[0].strip()
+        if host_part and _looks_like_domain(host_part):
+            return "url"
     # 未知前缀 + 域名（`domain:example.com` / `foo:example.com`）：
     # 冒号后是域名就按域名查，不静默降级成公司名（2026-11-22 修：
     # 之前 domain: 前缀不被识别，域名层被静默跳过，报告还写“目标不含域名”）。
@@ -1173,18 +1179,21 @@ def _resolve_entity_name(domain: str | None, *, fetcher=None) -> str | None:
     return None
 
 
-# 既是零售平台本身也是大型买家的域名：仅当输入为带店铺/商品路径的 URL 时按平台跳过，
-# 直接背调其自有邮箱（buyer@walmart.com）或裸域名（walmart.com）时仍走自有域名层（P2-5）。
-_DUAL_BUYER_PLATFORM_DOMAINS = frozenset({
-    "walmart.com",
-    "amazon.com",
-    "amazon.co.uk",
-    "amazon.de",
-    "amazon.co.jp",
-    "ebay.com",
-    "etsy.com",
-})
 _EMAIL_SKIP_DOMAIN_CATEGORIES = frozenset({"free_mail", "site_builder_subdomain"})
+
+
+def _has_non_root_path(raw_target: str, target_type: str) -> bool:
+    """判断目标字符串是否带有非根路径（忽略 query 与 fragment；邮箱无路径）。"""
+    if target_type == "email":
+        return False
+    text = str(raw_target or "").strip()
+    if not text:
+        return False
+    from urllib.parse import urlparse
+
+    candidate = text if "://" in text else f"https://{text}"
+    parsed = urlparse(candidate)
+    return bool((parsed.path or "").strip("/"))
 
 
 def _classify_platform_domain(
@@ -1193,9 +1202,13 @@ def _classify_platform_domain(
     lookup_domain: str | None,
 ) -> tuple[dict[str, Any] | None, bool, str, str | None]:
     """统一判断目标域名是否属于应跳过自有域名层的公共平台（osint_full_check 与 retry 共用）。"""
+    from trade.osint.domain_class import is_dual_role_domain
+
     if not lookup_domain:
         return None, False, "", None
-    classify_input = target if target_type == "url" else lookup_domain
+    # 带路径的无 scheme 写法（如 host/store/123）也按完整 target 交给分类器解析路径
+    has_path = _has_non_root_path(target, target_type)
+    classify_input = target if (target_type == "url" or has_path) else lookup_domain
     domain_class = classify_domain_or_url(classify_input)
     skip_cats = (
         _EMAIL_SKIP_DOMAIN_CATEGORIES
@@ -1204,9 +1217,10 @@ def _classify_platform_domain(
     )
     if domain_class["category"] not in skip_cats:
         return domain_class, False, "", None
-    # 大型零售买家域名在非 URL（裸域名/邮箱）或无路径 URL 时不跳过自有域名检测
-    norm_dom = lookup_domain.lower().removeprefix("www.")
-    if norm_dom in _DUAL_BUYER_PLATFORM_DOMAINS and target_type != "url":
+    # 双重角色域名（清单在 platform_domains.toml [domains].dual_role_buyer，可用户覆盖）：
+    # 邮箱、裸域名及无路径官网首页（含仅 "/" 与 query/fragment）按企业官网处理；
+    # 仅带实际店铺/商品路径的 URL 按平台跳过。
+    if is_dual_role_domain(lookup_domain) and not has_path:
         return domain_class, False, "", None
     return (
         domain_class,
