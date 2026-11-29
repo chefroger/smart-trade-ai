@@ -1,5 +1,7 @@
 # Smart Trade AI
 
+> 🌐 官网：**[waimaopal.com](https://waimaopal.com/)** · English: [waimaopal.com/en.html](https://waimaopal.com/en.html)
+
 [![Test](https://github.com/chefroger/smart-trade-ai/actions/workflows/test.yml/badge.svg)](https://github.com/chefroger/smart-trade-ai/actions/workflows/test.yml)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 [![Python 3.14](https://img.shields.io/badge/python-3.14-blue)](https://www.python.org/)

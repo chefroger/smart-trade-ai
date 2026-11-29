@@ -13,6 +13,13 @@ layout: default
   .step-title { font-size:1.3rem; font-weight:bold; margin:1.5rem 0 0.5rem; }
 </style>
 
+<!-- 官网迁移横幅（本页为安装教程文档，不加 canonical） -->
+<p style="margin:0;padding:10px 16px;background:#111;color:#fff;text-align:center;font-size:14px">
+  <a href="https://waimaopal.com/" style="color:#fff;font-weight:700;text-decoration:underline;">正式官网已迁到 waimaopal.com，内容更新在那边 →</a>
+  &nbsp;·&nbsp;
+  <a href="https://waimaopal.com/en.html" style="color:#fff;font-weight:700;text-decoration:underline;">Our official site is now waimaopal.com →</a>
+</p>
+
 <!-- Hero -->
 <div style="text-align:center; padding:2rem 1rem 1rem;">
   <h1 style="font-size:2.4rem; margin-bottom:0.2em;">Smart Trade AI</h1>
