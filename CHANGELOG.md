@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **更新 README 手动升级指引与代理提示**：手动升级步骤统一改为先完全退出后台 Trade 进程、备份数据、使用 `git stash push --include-untracked` 与 `python -m pip install --no-user`，并移除所有面向用户的 `git config --global` 全局代理提示。
 - **自动识别并清理过期的 `.git/index.lock`**：升级前检测残留锁文件，仅在确认无活跃 git 进程且超时 2 分钟以上时自动清理，防止上次中断导致后续每次升级报错；终端 `trade-update` 与界面共享同一跨进程锁。
 - **升级后自动设置分支 upstream 并统一升级说明为 `trade-update`**：同步 `stable` 后自动配置本仓库 `origin/stable` 跟踪分支，界面升级说明与 README 改为推荐 `trade-update`（不再引导让 Hermes 执行 `git pull`）。
 - **升级自动暂存改为 `git stash push -u` 且仅实际暂存时才提示**：解决同名未跟踪文件阻塞切换分支的问题，并避免空 stash 误导用户执行 `git stash pop`。

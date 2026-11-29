@@ -174,8 +174,8 @@ hermes setup      # Choose provider, paste API key
 git clone --branch main https://github.com/chefroger/smart-trade-ai.git ~/.trade/foreign-trade-assistant
 cd ~/.trade/foreign-trade-assistant
 python3.14 -m venv ~/.trade/venv
-~/.trade/venv/bin/pip install -r requirements.txt
-~/.trade/venv/bin/pip install -e "." --no-deps
+~/.trade/venv/bin/python -m pip install --no-user -r requirements.txt
+~/.trade/venv/bin/python -m pip install --no-user -e "." --no-deps
 
 # 4. Install skills and launch
 ~/.trade/venv/bin/python -c "from trade.post_install import install_skills; install_skills()"

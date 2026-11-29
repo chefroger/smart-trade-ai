@@ -533,8 +533,8 @@ def _explain_git_error(stderr: str, stdout: str = "") -> str:
             "connection refused" in low or "unable to access" in low:
         return (
             "连不上 GitHub（" + _first_line(text) + "）。"
-            "若浏览器能打开 GitHub，说明 git 没走代理："
-            "git config --global http.proxy http://127.0.0.1:<代理端口>"
+            "若浏览器能打开 GitHub，请在当前终端设置 $env:HTTPS_PROXY / export https_proxy，"
+            "或执行 git -c http.proxy=http://127.0.0.1:<代理端口> fetch"
         )
     if "authentication failed" in low or "could not read username" in low or \
             "permission denied" in low or "invalid username or password" in low:
@@ -574,8 +574,9 @@ def _remote_main_sha_diagnose(remote: str, cwd: Path) -> tuple[str | None, str]:
         return None, "未找到 git 命令 —— 请先安装 Git（winget install Git.Git）后重开 Trade。"
     except subprocess.TimeoutExpired:
         return None, (
-            "读取远端超时（60 秒）。网络能连但太慢时可能是 git 没走代理："
-            "git config --global http.proxy http://127.0.0.1:<代理端口>"
+            "读取远端超时（60 秒）。网络能连但太慢时，请在当前终端设置 "
+            "$env:HTTPS_PROXY / export https_proxy，"
+            "或执行 git -c http.proxy=http://127.0.0.1:<代理端口> fetch"
         )
     except OSError as e:
         return None, f"无法运行 git：{e}"
