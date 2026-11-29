@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **网站诊断类工具增加可配置硬超时与降级回答**：新增 `trade/tool_timeouts.toml`（网页抓取 60s、浏览器 120s、搜索 30s，支持 `TRADE_TOOL_TIMEOUTS` 覆盖）；单个工具超时后自动中断并基于已完成步骤的结果整理 `partial=true` 回复，写明超时步骤与未核实项。
 - **长工具调用每 15 秒推送真实已用时长**：网页抓取、浏览器等慢工具执行期间，后端每 15 秒下发 `tool_progress`（工具名 + 真实已用秒数），等待面板实时展示运行秒数并重置静默提示。
 - **对话断连提示改为本机服务状态诊断**：流式对话异常断开时自动比对 `/api/status` 的 `started_at`，明确区分「本机服务在任务中途重启」「本机连接中断（保留已完成部分结果）」「本机服务无响应」，并附上对应平台的日志目录路径，不再误导为「网络错误 / 检查网络」。
 - **日志留存与升级错误展示增强**：Windows 启动脚本改用 `>>` 追加写日志并支持超 5 MB 自动轮转；macOS `com.trade.assistant.plist` 自动补齐 `StandardOutPath`/`StandardErrorPath` 到 `~/.trade/logs/trade-launchd.log`；每次服务启动写入 `logs/startup.log`（时间/PID/原因）并挂载 `logs/server.log` 轮转日志；升级失败提示优先展示全部 `❌`/`⚠` 关键行及日志路径。

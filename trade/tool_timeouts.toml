@@ -1,0 +1,17 @@
+# 单工具硬超时配置（问题 2-C）
+# 按工具类别配置单次工具调用的最长等待时间（秒）；未命中的工具默认不限。
+# 可用环境变量 TRADE_TOOL_TIMEOUTS 覆盖，例如：
+#   TRADE_TOOL_TIMEOUTS="web_fetch=45,browser_navigate=90,fake_browser=2"
+# 设为 <= 0 表示取消该工具的硬超时限制。
+
+[categories.web_fetch]
+timeout_seconds = 60
+patterns = ["web_fetch", "fetch_url", "web_extract", "scrape", "http_get"]
+
+[categories.browser]
+timeout_seconds = 120
+patterns = ["browser_", "playwright", "selenium", "navigate"]
+
+[categories.search]
+timeout_seconds = 30
+patterns = ["web_search", "tavily", "search_web", "duckduckgo", "serper"]

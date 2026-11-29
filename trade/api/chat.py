@@ -63,6 +63,8 @@ router = APIRouter(tags=["chat"])
 _STREAM_DEADLINE_SECONDS = 1800.0
 # SSE 静默心跳间隔（秒）：超过该时长无事件时发 `: ping` 及在跑工具的 `tool_progress`。
 _HEARTBEAT_INTERVAL_SECONDS = 15.0
+# 单工具硬超时监视轮询间隔（秒）；测试可缩短以加速验证。
+_TOOL_WATCHDOG_POLL_SECONDS = 1.0
 
 # 同步聊天的 Agent 兜底超时（秒）。提为模块常量以便测试缩短。
 _SYNC_TIMEOUT_SECONDS = 600.0
@@ -1500,6 +1502,12 @@ async def trade_chat_stream(
         """
         summary = _summarize_after_tools(reason)
         if summary:
+            # 确保用户明确看到哪一步超时/未完成、哪些结论未核实，不补编内容
+            if reason and reason not in summary:
+                summary = (
+                    f"⚠️ 说明：{reason}，以下内容仅基于已完成步骤的结果整理，"
+                    f"未完成步骤涉及的信息尚未核实。\n\n{summary}"
+                )
             return _finalize(summary, 0.0, partial=True)
         text, conv_id = _save_partial(reason)
         _emit_partial_response(text, conv_id)
@@ -1657,6 +1665,37 @@ async def trade_chat_stream(
                     return None
                 start = time.time()
                 attempt_start = time.monotonic()
+                # 问题 2-C：单工具硬超时监视线程（网页抓取/浏览器/搜索等按配置设上限）
+                from trade.tool_timeouts import resolve_tool_timeout
+
+                tool_timeout_hit: list[tuple[str, float]] = []
+                watchdog_stop = threading.Event()
+
+                def _tool_timeout_watchdog(stop_ev, hit_list, target_agent) -> None:
+                    while not stop_ev.wait(_TOOL_WATCHDOG_POLL_SECONDS):
+                        if cancel_event.is_set():
+                            return
+                        with running_tools_lock:
+                            snap = list(running_tools.values())
+                        now_m = time.monotonic()
+                        for t_name, t_start in snap:
+                            limit_s = resolve_tool_timeout(t_name)
+                            if limit_s is not None and (now_m - t_start) >= limit_s:
+                                hit_list.append((t_name, limit_s))
+                                _log.warning(
+                                    "Tool %s exceeded hard timeout %.1fs; aborting agent",
+                                    t_name, limit_s,
+                                )
+                                _abort_running_agent(target_agent)
+                                return
+
+                watchdog_thread = threading.Thread(
+                    target=_tool_timeout_watchdog,
+                    args=(watchdog_stop, tool_timeout_hit, agent),
+                    name="trade-tool-timeout-watchdog",
+                    daemon=True,
+                )
+                watchdog_thread.start()
                 # 同同步端点：把公司身份绑进本次 agent 调用的上下文。
                 try:
                     with bind_company(
@@ -1675,6 +1714,11 @@ async def trade_chat_stream(
                         else:
                             result = agent.chat(full_query)
                 finally:
+                    watchdog_stop.set()
+                    watchdog_thread.join(timeout=1.0)
+                    if tool_timeout_hit:
+                        with running_tools_lock:
+                            running_tools.clear()
                     # 断连/失败同样记账：本次尝试的 token 已经花掉了（审计 P1-16）
                     usage_module.record_agent_usage(
                         agent,
@@ -1683,6 +1727,18 @@ async def trade_chat_stream(
                         duration_ms=int((time.monotonic() - attempt_start) * 1000),
                     )
                 elapsed = time.time() - start
+
+                # 命中单工具硬超时：基于已完成工具结果降级作答并标记 partial=True
+                if tool_timeout_hit:
+                    hit_name, hit_limit = tool_timeout_hit[0]
+                    reason = f"{hit_name} 超时（{int(hit_limit)} 秒）"
+                    if tools.has_completed():
+                        return _finish_after_tools(reason)
+                    return _finalize(
+                        f"⚠️ {reason}，此前尚无已完成的工具结果，相关结论尚未核实，请缩小范围后重试。",
+                        elapsed,
+                        partial=True,
+                    )
 
                 if not result:
                     # 空响应：本轮已经跑过工具 → 不再整轮重跑（会重复执行工具），
@@ -1712,6 +1768,16 @@ async def trade_chat_stream(
                 _emit_threadsafe("error", {"message": last_error})
                 return None
             except Exception as e:
+                if locals().get("tool_timeout_hit"):
+                    hit_name, hit_limit = tool_timeout_hit[0]
+                    reason = f"{hit_name} 超时（{int(hit_limit)} 秒）"
+                    if tools.has_completed():
+                        return _finish_after_tools(reason)
+                    return _finalize(
+                        f"⚠️ {reason}，此前尚无已完成的工具结果，相关结论尚未核实，请缩小范围后重试。",
+                        0.0,
+                        partial=True,
+                    )
                 last_error = str(e) or f"Agent stream failed (attempt {attempt + 1})"
                 _log.exception("Agent stream failed (attempt %d/%d)", attempt + 1, _MAX_AGENT_RETRIES)
                 if tools.has_completed():
