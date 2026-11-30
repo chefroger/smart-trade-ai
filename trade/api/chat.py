@@ -1823,6 +1823,7 @@ async def trade_chat_stream(
         # 超时后发 error 事件并取消 agent，防止永久挂起
         deadline = time.time() + _STREAM_DEADLINE_SECONDS
         timed_out = {"value": False}
+        terminal_emitted = False
         try:
             while True:
                 remaining = deadline - time.time()
@@ -1874,6 +1875,8 @@ async def trade_chat_stream(
                         })
                     continue
 
+                if ev_type in ("response", "error"):
+                    terminal_emitted = True
                 yield _sse(ev_type, ev_data)
                 if ev_type in ("response", "error"):
                     break
@@ -1883,8 +1886,11 @@ async def trade_chat_stream(
             # 只有 Hermes 的 interrupt() 能让工具侧看到中断位（审计 P1-21）。
             cancel_event.set()
             if not agent_task.done():
-                _abort_running_agent(agent_holder[0] if agent_holder else None)
-                agent_task.cancel()
+                # 已收到终止事件（response/error）说明 Agent 已收尾，只是 to_thread Future
+                # 在当前事件循环 tick 尚未标为 done()，此时不再误触发 _abort_running_agent。
+                if not terminal_emitted:
+                    _abort_running_agent(agent_holder[0] if agent_holder else None)
+                    agent_task.cancel()
                 try:
                     await agent_task
                 except (asyncio.CancelledError, Exception):
