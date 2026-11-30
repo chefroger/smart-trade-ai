@@ -157,17 +157,23 @@ def _open_or_report_existing(lock_path: Path, host: str) -> int:
     return 0
 
 
-def main():
+def main(reason: str = "desktop"):
     # 1. Bootstrap（路径、版本检查、env 加载、skills 同步）
     from trade.bootstrap import setup
     setup()
 
     # 2. 创建 FastAPI app
-    from trade.app import _install_cors, create_app, serve_trade_chat
+    from trade.app import (
+        _configure_server_logging,
+        _get_trade_data_dir,
+        _install_cors,
+        _rotate_oversized_logs,
+        create_app,
+        record_startup,
+        serve_trade_chat,
+    )
 
     host = "127.0.0.1"
-
-    from trade.app import _get_trade_data_dir
 
     lock_path = _get_trade_data_dir() / "tradewin.lock"
     if not _acquire_single_instance(lock_path):
@@ -193,6 +199,14 @@ def main():
     from trade import app as _app_module
 
     _app_module._BOUND_PORT = port
+
+    # 记录桌面版启动日志与轮转 server.log
+    _rotate_oversized_logs()
+    _configure_server_logging()
+    try:
+        record_startup(reason=reason)
+    except OSError:
+        pass
 
     # 3. 启动 uvicorn 在后台线程
     server_thread = threading.Thread(

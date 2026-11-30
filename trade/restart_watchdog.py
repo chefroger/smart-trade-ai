@@ -367,8 +367,11 @@ def main(argv: list[str] | None = None) -> int:
     # 回退后跑的是 pre_sha 的代码，可能还不认识 nonce —— 探活须同时接受
     # 「nonce 匹配」或「启动时间晚于此刻」，否则会把已恢复的服务误判成失败。
     rollback_baseline = time.time()
+    from trade.app import _with_start_reason
+
+    rollback_cmd = _with_start_reason(list(cmd), "rollback")
     try:
-        proc2 = _spawn(cmd, args.workdir, nonce)
+        proc2 = _spawn(rollback_cmd, args.workdir, nonce)
     except Exception as e:  # noqa: BLE001 — 回退进程也起不来时保留 pending
         _log(log_path, f"rollback spawn failed: {e!r}; pending kept")
         return 1

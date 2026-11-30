@@ -502,6 +502,38 @@ def _fix_restart_argv(argv: list[str], *, windows: bool | None = None) -> list[s
     return fixed
 
 
+_ALLOWED_START_REASONS = frozenset({
+    "autostart",
+    "open",
+    "desktop",
+    "restart",
+    "watchdog",
+    "rollback",
+    "launchd",
+    "manual",
+    "unknown",
+})
+
+
+def _with_start_reason(argv: list[str], reason: str) -> list[str]:
+    """在命令行参数列表末尾设置 `--start-reason <reason>`，先移除已有同名参数。"""
+    out: list[str] = []
+    skip_next = False
+    for item in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if item == "--start-reason":
+            skip_next = True
+            continue
+        if item.startswith("--start-reason="):
+            continue
+        out.append(item)
+    safe = reason if reason in _ALLOWED_START_REASONS else "unknown"
+    out.extend(["--start-reason", safe])
+    return out
+
+
 def _perform_restart() -> None:
     """终止当前 Trade 进程并以独立子进程启动新实例。
 
@@ -554,7 +586,9 @@ def _perform_restart() -> None:
     old_pid = os.getpid()  # 直接用自己的 PID，不从文件读（更可靠）
 
     # 记录启动命令，交给 shell 子进程执行
-    _restart_cmd = [_restart_python] + _fix_restart_argv(list(_sys.argv))
+    _fixed_argv = _fix_restart_argv(list(_sys.argv))
+    _restart_cmd = [_restart_python] + _with_start_reason(_fixed_argv, "restart")
+    _watchdog_target_cmd = [_restart_python] + _with_start_reason(_fixed_argv, "watchdog")
     # POSIX 走 sh：用 shlex.quote（repr 对含单引号的参数会生成 sh 无法解析的引法）
     _cmd_str = " ".join(shlex.quote(a) for a in _restart_cmd)
     # Windows 走 cmd，cmd 不认单引号：必须用 list2cmdline 生成双引号命令，
@@ -606,7 +640,7 @@ def _perform_restart() -> None:
                         "--plist-path", str(_plist_file),
                         "--plist-pending-file", str(_plist_pending),
                     ]
-            _watchdog_cmd += ["--", *_restart_cmd]
+            _watchdog_cmd += ["--", *_watchdog_target_cmd]
             _watchdog_kwargs = {
                 "stdout": _sp.DEVNULL, "stderr": _sp.DEVNULL,
                 "stdin": _sp.DEVNULL,
@@ -1377,7 +1411,8 @@ def record_startup(reason: str = "unknown") -> Path:
         ver = _pkg_version("smart-trade-ai")
     except Exception:  # noqa: BLE001
         ver = ""
-    safe_reason = (reason or "unknown").strip().replace("\n", " ") or "unknown"
+    raw_reason = (reason or "unknown").strip().lower()
+    safe_reason = raw_reason if raw_reason in _ALLOWED_START_REASONS else "unknown"
     line = f"started_at={started_at} pid={os.getpid()} reason={safe_reason} version={ver}\n"
     with log_file.open("a", encoding="utf-8") as fh:
         fh.write(line)

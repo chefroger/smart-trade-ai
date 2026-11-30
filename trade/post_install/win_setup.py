@@ -124,7 +124,7 @@ def build_autostart_bat(command: str, log_file: str) -> str:
     """
     return (
         "@echo off\r\n"
-        f"{command} --no-browser >> \"{log_file}\" 2>&1\r\n"
+        f"{command} --no-browser --start-reason autostart >> \"{log_file}\" 2>&1\r\n"
     )
 
 
@@ -132,7 +132,7 @@ def build_open_bat(command: str, log_file: str) -> str:
     """桌面快捷方式用的 .bat：起服务 + 开浏览器，输出追加写日志。"""
     return (
         "@echo off\r\n"
-        f"{command} open >> \"{log_file}\" 2>&1\r\n"
+        f"{command} open --start-reason open >> \"{log_file}\" 2>&1\r\n"
     )
 
 
