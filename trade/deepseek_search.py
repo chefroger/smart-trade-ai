@@ -205,9 +205,13 @@ def deepseek_search_raw(
     *,
     api_key: str | None = None,
     timeout: float = _DEFAULT_SEARCH_TIMEOUT,
+    budget_seconds: float | None = None,
+    clock: Callable[[], float] | None = None,
     http_post: Callable[..., tuple[int, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
-    """调用 DeepSeek /v1/tools/search；超长 query 自动拆分合并并去重。"""
+    """调用 DeepSeek /v1/tools/search；超长 query 自动拆分合并并去重，受总预算约束。"""
+    import time as _time
+
     key = (api_key if api_key is not None else _resolve_env_value("DEEPSEEK_API_KEY")).strip()
     if not key:
         raise DeepSeekSearchError("DEEPSEEK_API_KEY 未配置", status_code=None, should_fallback=True)
@@ -217,26 +221,43 @@ def deepseek_search_raw(
     if not chunks:
         return {"results": [], "queries_sent": 0, "billable_calls": 0}
 
+    now_fn = clock or _time.monotonic
+    if budget_seconds is None:
+        from trade.tool_timeouts import resolve_search_provider_budget
+
+        budget = resolve_search_provider_budget()
+    else:
+        budget = float(budget_seconds)
+    deadline = now_fn() + max(0.0, budget)
+
     post_fn = http_post or _default_http_post
     headers = {"Authorization": f"Bearer {key}"}
 
     merged: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
     billable_calls = 0
+    partial_timeout = False
 
     for chunk in chunks:
+        rem = deadline - now_fn()
+        if rem <= 0:
+            partial_timeout = True
+            break
+        req_timeout = min(timeout, rem)
         try:
             status, data = post_fn(
                 DEEPSEEK_SEARCH_URL,
                 {"query": chunk, "count": clamped},
                 headers,
-                timeout,
+                req_timeout,
             )
-        except TimeoutError as exc:
-            raise DeepSeekSearchError(
-                f"DeepSeek 搜索超时: {exc}", status_code=None, should_fallback=True
-            ) from exc
+        except TimeoutError:
+            partial_timeout = True
+            continue
         except (urllib.error.URLError, OSError) as exc:
+            if "timed out" in str(exc).lower():
+                partial_timeout = True
+                continue
             raise DeepSeekSearchError(
                 f"DeepSeek 搜索网络异常: {exc}", status_code=None, should_fallback=True
             ) from exc
@@ -264,11 +285,18 @@ def deepseek_search_raw(
                     seen_urls.add(dedup_key)
                 merged.append(item)
 
-    return {
+    if partial_timeout and not merged:
+        raise DeepSeekSearchError("DeepSeek 搜索超时", status_code=None, should_fallback=True)
+
+    out: dict[str, Any] = {
         "results": merged[:clamped],
         "queries_sent": len(chunks),
         "billable_calls": billable_calls,
     }
+    if partial_timeout:
+        out["partial"] = True
+        out["note"] = "部分子查询超时未返回"
+    return out
 
 
 def deepseek_fetch_raw(
@@ -360,11 +388,12 @@ def _tavily_direct_search(
     query: str,
     limit: int,
     *,
+    timeout: float = 30.0,
     http_post: Callable[..., tuple[int, dict[str, Any]]] | None = None,
 ) -> dict[str, Any] | None:
     """当已配置 TAVILY_API_KEY 时直调 Tavily /search（支持测试注入 http_post）。"""
     tkey = _resolve_env_value("TAVILY_API_KEY")
-    if not tkey:
+    if not tkey or timeout <= 0:
         return None
     base = (_resolve_env_value("TAVILY_BASE_URL") or "https://api.tavily.com").rstrip("/")
     post_fn = http_post or _default_http_post
@@ -378,7 +407,7 @@ def _tavily_direct_search(
                 "include_images": False,
             },
             {"Authorization": f"Bearer {tkey}", "X-Client-Name": "trade-assistant"},
-            30.0,
+            timeout,
         )
     except Exception as exc:
         logger.warning("Tavily fallback 搜索异常: %s", exc)
@@ -444,9 +473,12 @@ def _fallback_to_tavily_search(
     query: str,
     limit: int,
     *,
+    timeout: float = 30.0,
     http_post: Callable[..., tuple[int, dict[str, Any]]] | None = None,
 ) -> dict[str, Any] | None:
     """优先委托已注册的 Hermes tavily provider，其次直调 Tavily API。"""
+    if timeout <= 0:
+        return None
     # 若注入了测试桩 http_post，直接走 _tavily_direct_search 以便离线单测覆盖
     if http_post is None:
         try:
@@ -461,7 +493,7 @@ def _fallback_to_tavily_search(
                     return res
         except Exception as exc:
             logger.debug("注册表 tavily fallback 未命中: %s", exc)
-    res = _tavily_direct_search(query, limit, http_post=http_post)
+    res = _tavily_direct_search(query, limit, timeout=timeout, http_post=http_post)
     if res and res.get("success"):
         res["provider"] = "tavily"
         res["fallback_from"] = "deepseek"
@@ -505,8 +537,12 @@ class DeepSeekWebSearchImpl:
         self,
         *,
         http_post: Callable[..., tuple[int, dict[str, Any]]] | None = None,
+        budget_seconds: float | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self._http_post = http_post
+        self._budget_seconds = budget_seconds
+        self._clock = clock
 
     @property
     def name(self) -> str:
@@ -535,13 +571,25 @@ class DeepSeekWebSearchImpl:
         return False
 
     def search(self, query: str, limit: int = 5) -> dict[str, Any]:
-        """执行联网搜索；LinkedIn 查询优先走 Tavily，其余走 DeepSeek（失败自动 fallback Tavily）。"""
+        """执行联网搜索；LinkedIn 查询优先走 Tavily，其余走 DeepSeek（受总预算约束）。"""
         import time as _time
 
-        t0 = _time.monotonic()
+        now_fn = self._clock or _time.monotonic
+        if self._budget_seconds is None:
+            from trade.tool_timeouts import resolve_search_provider_budget
+
+            budget = resolve_search_provider_budget()
+        else:
+            budget = float(self._budget_seconds)
+        t0 = now_fn()
+        deadline = t0 + max(0.0, budget)
+
         # LinkedIn dork 优先路由至 Tavily（无 Tavily 时降级回 DeepSeek，保证可用性）
         if _is_linkedin_target(query):
-            tv_res = _fallback_to_tavily_search(query, limit, http_post=self._http_post)
+            rem = deadline - now_fn()
+            tv_res = _fallback_to_tavily_search(
+                query, limit, timeout=rem, http_post=self._http_post
+            )
             if tv_res is not None:
                 tv_res.pop("fallback_from", None)
                 tv_res["routed_by"] = "deepseek"
@@ -552,13 +600,20 @@ class DeepSeekWebSearchImpl:
                         provider="tavily",
                         tool_name="web_search",
                         call_count=1,
-                        duration_ms=int((_time.monotonic() - t0) * 1000),
+                        duration_ms=int((now_fn() - t0) * 1000),
                     )
                 return tv_res
 
         try:
-            raw = deepseek_search_raw(query, limit, http_post=self._http_post)
-            dur_ms = int((_time.monotonic() - t0) * 1000)
+            rem = max(0.0, deadline - now_fn())
+            raw = deepseek_search_raw(
+                query,
+                limit,
+                budget_seconds=rem,
+                clock=now_fn,
+                http_post=self._http_post,
+            )
+            dur_ms = int((now_fn() - t0) * 1000)
             items = raw.get("results") or []
             billable = int(raw.get("billable_calls") or 0)
             if billable > 0:
@@ -579,17 +634,24 @@ class DeepSeekWebSearchImpl:
                 }
                 for idx, r in enumerate(items)
             ]
-            return {
+            out: dict[str, Any] = {
                 "success": True,
                 "provider": "deepseek",
                 "data": {"web": web_items},
             }
+            if raw.get("partial"):
+                out["partial"] = True
+                out["note"] = raw.get("note", "部分子查询超时未返回")
+            return out
         except DeepSeekSearchError as exc:
             logger.warning("DeepSeek search 触发异常（fallback=%s）: %s", exc.should_fallback, exc)
-            if exc.should_fallback:
-                fb = _fallback_to_tavily_search(query, limit, http_post=self._http_post)
+            rem = deadline - now_fn()
+            if exc.should_fallback and rem > 0:
+                fb = _fallback_to_tavily_search(
+                    query, limit, timeout=rem, http_post=self._http_post
+                )
                 if fb is not None:
-                    dur_ms = int((_time.monotonic() - t0) * 1000)
+                    dur_ms = int((now_fn() - t0) * 1000)
                     fb_items = (fb.get("data") or {}).get("web") or []
                     if fb_items:
                         _record_search_usage_safe(

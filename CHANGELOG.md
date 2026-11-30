@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **搜索工具内置 25 秒总预算与 40 秒硬超时兜底**：DeepSeek Search 多段拆分与 Tavily fallback 共享 25 秒总预算（单段超时或耗尽时返回已拿到的部分结果并标 `partial=true`），`[categories.search]` 硬超时调整为 40 秒，避免慢搜索直接砍断整轮对话。
 - **doctor 联网搜索检查以实际生效后端为准**：`check_web_search` 分别展示 Tavily 与 DeepSeek Search 状态；当 Tavily 为当前生效后端且不可用时即使 DeepSeek 可用也报警告，并标注推测后端与 DeepSeek 探针计费说明。
 - **Windows 启动日志前置轮转**：Windows `.bat` 启动脚本改在 `>>` 重定向打开文件前执行超 5 MB 日志轮转，避免文件被 `cmd` 占用导致轮转失败；Python 侧轮转异常改记入 `server.log` 警告，不再静默忽略。
 - **启动原因日志补全**：Windows 启动脚本、服务重启、watchdog、回滚拉起与桌面版 `tradewin` 均补全 `--start-reason` 参数与 `startup.log` 记录，并对 `reason` 做白名单校验防止日志注入。

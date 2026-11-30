@@ -13,5 +13,7 @@ timeout_seconds = 120
 patterns = ["browser_", "playwright", "selenium", "navigate"]
 
 [categories.search]
-timeout_seconds = 30
+# 搜索工具内置 25s 总预算 + 10s 余量，避免多段拆分或 fallback 触发整轮硬中断
+timeout_seconds = 40
+provider_budget_seconds = 25
 patterns = ["web_search", "tavily", "search_web", "duckduckgo", "serper"]

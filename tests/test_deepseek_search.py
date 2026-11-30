@@ -286,6 +286,77 @@ class TestDoctorWebSearch:
         assert "推测" not in res[0].detail
 
 
+class TestSearchBudget:
+    def test_p3_2_partial_timeout_on_3_chunks_returns_1_and_3(self, monkeypatch):
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-test-key")
+        monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+
+        t = [0.0]
+        idx = [0]
+
+        def fake_clock():
+            return t[0]
+
+        def fake_post(url, payload, headers, timeout):
+            idx[0] += 1
+            n = idx[0]
+            if n == 2:
+                t[0] += 1.0
+                raise TimeoutError("chunk 2 timed out")
+            t[0] += 1.0
+            return 200, {
+                "results": [
+                    {"title": f"Hit {n}", "url": f"https://hit{n}.example.com", "summary": f"s{n}"}
+                ]
+            }
+
+        # 构造 3 段 >128 字符查询
+        q = " ".join([f"kw{i:02d}abcdefghij" for i in range(25)])
+        prov = DeepSeekWebSearchImpl(http_post=fake_post, budget_seconds=10.0, clock=fake_clock)
+        res = prov.search(q, limit=10)
+        assert res["success"] is True
+        assert res.get("partial") is True
+        urls = [w["url"] for w in res["data"]["web"]]
+        assert "https://hit1.example.com" in urls
+        assert "https://hit3.example.com" in urls
+
+    def test_p3_2_all_timeout_returns_error_without_fabrication(self, monkeypatch):
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-test-key")
+        monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+
+        def fake_post(url, payload, headers, timeout):
+            raise TimeoutError("all timed out")
+
+        prov = DeepSeekWebSearchImpl(http_post=fake_post, budget_seconds=5.0)
+        res = prov.search("test query", limit=5)
+        assert res["success"] is False
+        assert res["provider"] == "deepseek"
+
+    def test_p3_2_402_fallback_shares_same_budget(self, monkeypatch):
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-test-key")
+        monkeypatch.setenv("TAVILY_API_KEY", "tv-test-key")
+
+        t = [0.0]
+        seen_timeouts = []
+
+        def fake_clock():
+            return t[0]
+
+        def fake_post(url, payload, headers, timeout):
+            seen_timeouts.append((url, timeout))
+            if "deepseek.com" in url:
+                t[0] += 18.0  # 消耗 18s 预算
+                return 402, {"error": {"message": "Insufficient Balance"}}
+            return 200, {"results": [{"title": "TV", "url": "https://tv.com", "content": "ok"}]}
+
+        prov = DeepSeekWebSearchImpl(http_post=fake_post, budget_seconds=25.0, clock=fake_clock)
+        res = prov.search("test query", limit=3)
+        assert res["success"] is True
+        assert res["provider"] == "tavily"
+        # Tavily 拿到的 timeout 只能是剩余预算 7.0s
+        assert seen_timeouts[-1][1] == 7.0
+
+
 # ==== A7：usage_ledger 记账与统计隔离 ========================================
 
 class TestUsageLedgerSearchIsolation:

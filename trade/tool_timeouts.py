@@ -6,9 +6,12 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from functools import lru_cache
 from pathlib import Path
+
+_log = logging.getLogger(__name__)
 
 try:
     import tomllib
@@ -17,6 +20,22 @@ except ImportError:  # pragma: no cover — Python 3.11+ 内置 tomllib
 
 
 _CONFIG_PATH = Path(__file__).resolve().parent / "tool_timeouts.toml"
+
+
+def _enforce_budget_margin(secs: float, budget: float | None, cat_name: str) -> float:
+    """保证硬超时 >= 提供商总预算 + 10s，不足时自动抬高并记录 warning。"""
+    if isinstance(budget, (int, float)) and float(budget) > 0:
+        min_secs = float(budget) + 10.0
+        if secs < min_secs:
+            _log.warning(
+                "tool_timeouts [%s] timeout_seconds=%s < provider_budget_seconds(%s)+10，已自动抬高至 %s",
+                cat_name,
+                secs,
+                budget,
+                min_secs,
+            )
+            return min_secs
+    return secs
 
 
 @lru_cache(maxsize=1)
@@ -32,7 +51,7 @@ def _load_config_rules() -> tuple[tuple[str, float], ...]:
     rules: list[tuple[str, float]] = []
     categories = raw.get("categories")
     if isinstance(categories, dict):
-        for cfg in categories.values():
+        for cat_name, cfg in categories.items():
             if not isinstance(cfg, dict):
                 continue
             secs = cfg.get("timeout_seconds")
@@ -41,10 +60,27 @@ def _load_config_rules() -> tuple[tuple[str, float], ...]:
                 continue
             if not isinstance(patterns, list):
                 continue
+            eff_secs = _enforce_budget_margin(
+                float(secs), cfg.get("provider_budget_seconds"), str(cat_name)
+            )
             for pat in patterns:
                 if isinstance(pat, str) and pat.strip():
-                    rules.append((pat.strip().lower(), float(secs)))
+                    rules.append((pat.strip().lower(), eff_secs))
     return tuple(rules)
+
+
+def resolve_search_provider_budget(default: float = 25.0) -> float:
+    """读取 `[categories.search].provider_budget_seconds`，缺失或异常时返回 default。"""
+    if not _CONFIG_PATH.is_file():
+        return default
+    try:
+        raw = tomllib.loads(_CONFIG_PATH.read_text(encoding="utf-8"))
+        val = ((raw.get("categories") or {}).get("search") or {}).get("provider_budget_seconds")
+        if isinstance(val, (int, float)) and float(val) > 0:
+            return float(val)
+    except Exception:  # noqa: BLE001
+        pass
+    return default
 
 
 def _parse_env_overrides() -> list[tuple[str, float]]:
