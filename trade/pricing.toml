@@ -81,3 +81,21 @@ output = 10.00
 cache_hit = 0.80
 cache_miss = 0.80
 output = 4.00
+
+# ==============================================================================
+# 联网搜索 / 网页抓取工具费率（2026-11-30 核实）
+# ==============================================================================
+[search.deepseek]
+search_usd_per_1k = 0.75
+fetch_usd_per_1k = 0.75
+billing = "per successful request (HTTP 200 + non-empty result)"
+source_url = "https://api-docs.deepseek.com/guides/search/"
+verified_at = "2026-11-30"
+
+[search.tavily]
+usd_per_credit = 0.008          # 按量付费标价；免费档每月 1000 credits 内实际不扣费
+search_basic_credits = 1
+search_advanced_credits = 2
+extract_urls_per_credit = 5
+source_url = "https://docs.tavily.com/documentation/api-credits"
+verified_at = "2026-11-30"

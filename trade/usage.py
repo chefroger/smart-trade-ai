@@ -467,6 +467,89 @@ def record_usage(
         return 0.0
 
 
+def search_unit_price(
+    provider: str,
+    tool: str = "web_search",
+    *,
+    config: dict[str, Any] | None = None,
+    search_depth: str = "basic",
+) -> tuple[float, bool]:
+    """从 pricing.toml 读取搜索/抓取单价（USD/次或 USD/credit），支持环境变量覆盖。
+
+    返回 (unit_price_usd, is_known)。配置缺失或非法时返回 (0.0, False)，不硬编码兜底价。
+    """
+    prov = (provider or "").strip().lower()
+    tool_norm = (tool or "web_search").strip().lower()
+    cfg = config if config is not None else load_pricing_config()
+    search_cfg = cfg.get("search") if isinstance(cfg.get("search"), dict) else {}
+
+    if prov == "deepseek":
+        env_raw = os.environ.get("TRADE_SEARCH_PRICE_DEEPSEEK", "").strip()
+        if env_raw:
+            try:
+                val = float(env_raw)
+                if val >= 0:
+                    return val, True
+            except ValueError:
+                pass
+        ds_cfg = search_cfg.get("deepseek") if isinstance(search_cfg.get("deepseek"), dict) else None
+        if not ds_cfg:
+            return 0.0, False
+        key = "fetch_usd_per_1k" if tool_norm == "web_extract" else "search_usd_per_1k"
+        raw = ds_cfg.get(key)
+        if isinstance(raw, (int, float)) and float(raw) >= 0:
+            return float(raw) / 1000.0, True
+        return 0.0, False
+
+    if prov == "tavily":
+        env_raw = os.environ.get("TRADE_SEARCH_PRICE_TAVILY", "").strip()
+        usd_per_credit: float | None = None
+        if env_raw:
+            try:
+                val = float(env_raw)
+                if val >= 0:
+                    usd_per_credit = val
+            except ValueError:
+                pass
+        tv_cfg = search_cfg.get("tavily") if isinstance(search_cfg.get("tavily"), dict) else None
+        if usd_per_credit is None:
+            if not tv_cfg:
+                return 0.0, False
+            raw = tv_cfg.get("usd_per_credit")
+            if isinstance(raw, (int, float)) and float(raw) >= 0:
+                usd_per_credit = float(raw)
+            else:
+                return 0.0, False
+        if tool_norm == "web_extract":
+            return usd_per_credit, True
+        credits_key = (
+            "search_advanced_credits" if search_depth == "advanced" else "search_basic_credits"
+        )
+        credits_raw = (tv_cfg or {}).get(credits_key, 2 if search_depth == "advanced" else 1)
+        credits = float(credits_raw) if isinstance(credits_raw, (int, float)) else 1.0
+        return usd_per_credit * credits, True
+
+    return 0.0, False
+
+
+def tavily_extract_credits(
+    ok_url_count: int,
+    *,
+    config: dict[str, Any] | None = None,
+) -> int:
+    """按 Tavily Extract 官方口径（每 5 个成功 URL 计 1 credit，向上取整）计算 credit 数。"""
+    import math
+
+    if ok_url_count <= 0:
+        return 0
+    cfg = config if config is not None else load_pricing_config()
+    search_cfg = cfg.get("search") if isinstance(cfg.get("search"), dict) else {}
+    tv_cfg = search_cfg.get("tavily") if isinstance(search_cfg.get("tavily"), dict) else {}
+    per_credit = tv_cfg.get("extract_urls_per_credit", 5)
+    step = int(per_credit) if isinstance(per_credit, (int, float)) and int(per_credit) > 0 else 5
+    return int(math.ceil(ok_url_count / step))
+
+
 def record_search_usage(
     conn: sqlite3.Connection,
     *,
@@ -474,26 +557,39 @@ def record_search_usage(
     tool_name: str,
     company_id: int = 0,
     call_count: int = 1,
-    cost_usd: float = 0.0,
+    cost_usd: float | None = None,
     duration_ms: int = 0,
     ts: float | None = None,
+    extra2: str = "",
+    config: dict[str, Any] | None = None,
 ) -> float:
     """将成功且非空的搜索/抓取工具调用写入 usage_ledger（call_type='search'）。"""
     try:
         ensure_usage_schema(conn)
         now_ts = time.time() if ts is None else float(ts)
         cnt = max(1, int(call_count or 1))
-        cost = max(0.0, float(cost_usd or 0.0))
         dur_ms = max(0, int(duration_ms or 0))
         prov = str(provider or "").strip() or "unknown"
         tool = str(tool_name or "").strip() or "web_search"
+        ex2 = str(extra2 or "").strip()
+
+        if cost_usd is None:
+            unit_price, known = search_unit_price(prov, tool, config=config)
+            if known:
+                cost = max(0.0, unit_price * cnt)
+            else:
+                cost = 0.0
+                ex2 = f"{ex2},price_unknown" if ex2 else "price_unknown"
+        else:
+            cost = max(0.0, float(cost_usd))
+
         conn.execute(
             """INSERT INTO usage_ledger
                (ts, company_id, skill, provider, model,
                 prompt_tokens, completion_tokens,
                 cache_hit_tokens, cache_miss_tokens,
-                price_window, currency, cost_usd, duration_ms, call_type, extra1)
-               VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, '', 'USD', ?, ?, 'search', ?)""",
+                price_window, currency, cost_usd, duration_ms, call_type, extra1, extra2)
+               VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, '', 'USD', ?, ?, 'search', ?, ?)""",
             (
                 now_ts,
                 int(company_id or 0),
@@ -503,6 +599,7 @@ def record_search_usage(
                 cost,
                 dur_ms,
                 f"calls={cnt}",
+                ex2,
             ),
         )
         conn.commit()
@@ -748,11 +845,36 @@ def summary(
     total_miss = int(total[3])
     hit_rate = round(total_hit / total_prompt, 4) if total_prompt > 0 else 0.0
     unknown_calls = int(total[6] or 0)
-    total_cost_usd_raw = float(total[4])
+    chat_cost_usd_raw = float(total[4])
     rate = resolve_usd_cny_rate(config)
+
+    # 搜索/抓取费用单独聚合（不计入对话 calls / total_tokens / by_skill）
+    search_where = "ts >= ? AND COALESCE(call_type, 'chat') = 'search'"
+    if company_id is not None:
+        search_where += " AND company_id = ?"
+    search_rows = conn.execute(
+        f"""SELECT provider, COUNT(*), COALESCE(SUM(cost_usd), 0)
+            FROM usage_ledger WHERE {search_where}
+            GROUP BY provider ORDER BY 3 DESC, 2 DESC""",
+        tuple(params),
+    ).fetchall()
+    search_calls = sum(int(r[1] or 0) for r in search_rows)
+    search_cost_usd_raw = sum(float(r[2] or 0.0) for r in search_rows)
+    combined_cost_usd_raw = chat_cost_usd_raw + search_cost_usd_raw
 
     def _to_cny(usd_val: float) -> float | None:
         return round(float(usd_val) * rate, 2) if rate is not None else None
+
+    search_by_provider = [
+        {
+            "provider": str(r[0] or "unknown"),
+            "calls": int(r[1] or 0),
+            "cost_usd": round(float(r[2] or 0.0), 6),
+            "cost_cny": _to_cny(float(r[2] or 0.0)),
+            "estimated": str(r[0] or "").strip().lower() == "tavily",
+        }
+        for r in search_rows
+    ]
 
     return {
         "days": days,
@@ -760,8 +882,14 @@ def summary(
         "cache_hit_tokens": total_hit,
         "cache_miss_tokens": total_miss,
         "cache_hit_rate": hit_rate,
-        "total_cost_usd": round(total_cost_usd_raw, 4),
-        "total_cost_cny": _to_cny(total_cost_usd_raw),
+        "chat_cost_usd": round(chat_cost_usd_raw, 4),
+        "chat_cost_cny": _to_cny(chat_cost_usd_raw),
+        "search_calls": search_calls,
+        "search_cost_usd": round(search_cost_usd_raw, 4),
+        "search_cost_cny": _to_cny(search_cost_usd_raw),
+        "search_by_provider": search_by_provider,
+        "total_cost_usd": round(combined_cost_usd_raw, 4),
+        "total_cost_cny": _to_cny(combined_cost_usd_raw),
         "cost_note": "估算，以 DeepSeek 账单为准",
         "calls": int(total[5]),
         "unknown_model_calls": unknown_calls,

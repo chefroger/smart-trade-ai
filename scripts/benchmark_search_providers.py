@@ -31,14 +31,15 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from trade.deepseek_search import (  # noqa: E402
-    DEEPSEEK_SEARCH_COST_USD,
     _resolve_env_value,
     deepseek_fetch_raw,
     deepseek_search_raw,
 )
+from trade.usage import search_unit_price  # noqa: E402
 
-# Tavily credit 标价折算（basic=1 credit, advanced=2 credits；按 $0.008/credit 折算）
-_TAVILY_CREDIT_USD = 0.008
+# Tavily credit 标价折算（basic=1 credit, advanced=2 credits；从 pricing.toml 读取）
+_TAVILY_CREDIT_USD = search_unit_price("tavily", "web_extract")[0] or 0.008
+DEEPSEEK_SEARCH_COST_USD = search_unit_price("deepseek", "web_search")[0] or 0.00075
 
 
 def _direct_post_no_proxy(

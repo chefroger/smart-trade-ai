@@ -215,3 +215,86 @@ def test_usage_never_blocks_chat_and_trial_can_view_summary(usage_env, monkeypat
     )
     assert r_chat.status_code == 200
     assert "正常回复" in r_chat.json()["response"]
+
+
+def test_p2_2_search_cost_included_in_summary_and_pricing_config(usage_env, monkeypatch):
+    """P2-2（虚构账本行，仅测试用）：搜索费用纳入总费用，对话口径不变，支持缺失与环境变量覆盖。"""
+    monkeypatch.setenv("TRADE_USD_CNY_RATE", "7.0")
+    conn = db_mod.get_connection()
+    try:
+        # 2 条虚构对话行
+        usage_mod.record_usage(
+            conn,
+            company_id=usage_env["cid_a"],
+            skill="chat",
+            model="deepseek-flash",
+            prompt_tokens=100_000,
+            completion_tokens=10_000,
+        )
+        usage_mod.record_usage(
+            conn,
+            company_id=usage_env["cid_a"],
+            skill="b2b-osint",
+            model="deepseek-flash",
+            prompt_tokens=100_000,
+            completion_tokens=10_000,
+        )
+        # 1 条 DeepSeek 搜索行 + 1 条 Tavily 搜索行
+        usage_mod.record_search_usage(
+            conn,
+            provider="deepseek",
+            tool_name="web_search",
+            company_id=usage_env["cid_a"],
+            call_count=1,
+        )
+        usage_mod.record_search_usage(
+            conn,
+            provider="tavily",
+            tool_name="web_search",
+            company_id=usage_env["cid_a"],
+            call_count=1,
+        )
+    finally:
+        conn.close()
+
+    hdrs = usage_env["headers"](usage_env["cid_a"])
+    resp = usage_env["client"].get("/api/trade/usage/summary?period=today", headers=hdrs)
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "exceeded" not in data
+    assert data["calls"] == 2
+    assert data["total_tokens"] == 220_000
+    assert data["search_calls"] == 2
+    assert abs(data["cost_usd"] - (data["chat_cost_usd"] + data["search_cost_usd"])) <= 2e-4
+    tv_row = next(r for r in data["search_by_provider"] if r["provider"] == "tavily")
+    assert tv_row["estimated"] is True
+
+    # 2) 配置删掉 [search.deepseek] 后：cost_usd=0 且 extra2 写 price_unknown
+    conn = db_mod.get_connection()
+    try:
+        usage_mod.record_search_usage(
+            conn,
+            provider="deepseek",
+            tool_name="web_search",
+            company_id=usage_env["cid_a"],
+            config={"search": {}},
+        )
+        row = conn.execute(
+            "SELECT cost_usd, extra2 FROM usage_ledger "
+            "WHERE company_id = ? AND call_type = 'search' ORDER BY id DESC LIMIT 1",
+            (usage_env["cid_a"],),
+        ).fetchone()
+        assert float(row[0]) == 0.0
+        assert "price_unknown" in str(row[1])
+    finally:
+        conn.close()
+
+    # 3) 环境变量覆盖单价生效
+    monkeypatch.setenv("TRADE_SEARCH_PRICE_DEEPSEEK", "0.002")
+    p_override, known = usage_mod.search_unit_price("deepseek", "web_search")
+    assert known is True
+    assert abs(p_override - 0.002) < 1e-9
+
+    # 4) Tavily Extract：7 个成功 URL 记 2 credits
+    assert usage_mod.tavily_extract_credits(7) == 2
+    assert usage_mod.tavily_extract_credits(5) == 1

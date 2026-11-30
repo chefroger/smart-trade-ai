@@ -13,7 +13,6 @@ import pytest
 from trade import bootstrap, doctor, usage
 from trade.database import init_db
 from trade.deepseek_search import (
-    DEEPSEEK_SEARCH_COST_USD,
     DeepSeekWebSearchImpl,
     clamp_search_count,
     deepseek_search_raw,
@@ -323,7 +322,9 @@ class TestUsageLedgerSearchIsolation:
                 "WHERE call_type = 'search' AND provider = 'deepseek'"
             ).fetchone()
             assert ds_row is not None
-            assert abs(float(ds_row[1]) - DEEPSEEK_SEARCH_COST_USD) < 1e-9
+            expected_price, known = usage.search_unit_price("deepseek", "web_search")
+            assert known is True
+            assert abs(float(ds_row[1]) - expected_price) < 1e-9
 
             after_summary = usage.summary(conn, days=7, company_id=1)
             assert after_summary["calls"] == before_summary["calls"]

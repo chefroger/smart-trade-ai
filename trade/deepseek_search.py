@@ -1,13 +1,14 @@
 """
 Trade AI Assistant — DeepSeek Web Search / Fetch 后端实现与 Hermes Provider 适配。
 
-通过 Hermes 插件接口 ``ctx.register_web_search_provider()`` 注册为 ``deepseek`` 后端，
-工具名（``web_search`` / ``web_extract``）保持不变：
+通过 Hermes 插件接口 ``ctx.register_web_search_provider()`` 在 Trade 进程内注册为 ``deepseek`` 后端，
+工具名（``web_search`` / ``web_extract``）保持不变；未配置 Tavily 等搜索 key 的用户会自动使用
+按次计费的 DeepSeek Search（2026-11-30 Roger 确认的预期行为）：
   - search(): POST https://api.deepseek.com/v1/tools/search
   - extract(): POST https://api.deepseek.com/v1/tools/fetch（单 URL 接口，批量逐一请求）
   - 客户端自动拆分超过 128 字符的 query，并将 count 钳制在 1–50
   - 遇到 402 / 429 / 5xx / 超时时，在 Provider 内部自动 fallback 到 Tavily（若可用）
-  - 仅在 HTTP 200 且结果非空时向 usage_ledger 记账（fail-open，绝不阻断对话）
+  - 仅在 HTTP 200 且结果非空时向 usage_ledger 记账（单价读自 pricing.toml，fail-open）
 """
 
 from __future__ import annotations
@@ -29,8 +30,6 @@ DEEPSEEK_FETCH_URL = "https://api.deepseek.com/v1/tools/fetch"
 DEEPSEEK_QUERY_MAX_LEN = 128
 DEEPSEEK_COUNT_MIN = 1
 DEEPSEEK_COUNT_MAX = 50
-DEEPSEEK_SEARCH_COST_USD = 0.00075  # $0.75 / 1,000 次成功调用（无峰谷价差）
-TAVILY_SEARCH_COST_USD = 0.008      # Tavily 基础搜索 1 credit 折算口径
 
 _FALLBACK_HTTP_CODES = frozenset({402, 429})
 _DEFAULT_SEARCH_TIMEOUT = 20.0
@@ -328,11 +327,11 @@ def _record_search_usage_safe(
     provider: str,
     tool_name: str,
     call_count: int = 1,
-    cost_usd: float,
+    cost_usd: float | None = None,
     duration_ms: int = 0,
     company_id: int | None = None,
 ) -> None:
-    """将成功且非空的搜索/抓取调用记入 usage_ledger（fail-open，绝不抛异常）。"""
+    """将成功且非空的搜索/抓取调用记入 usage_ledger（单价读自 pricing.toml，fail-open）。"""
     if call_count <= 0:
         return
     try:
@@ -553,7 +552,6 @@ class DeepSeekWebSearchImpl:
                         provider="tavily",
                         tool_name="web_search",
                         call_count=1,
-                        cost_usd=TAVILY_SEARCH_COST_USD,
                         duration_ms=int((_time.monotonic() - t0) * 1000),
                     )
                 return tv_res
@@ -568,7 +566,6 @@ class DeepSeekWebSearchImpl:
                     provider="deepseek",
                     tool_name="web_search",
                     call_count=billable,
-                    cost_usd=billable * DEEPSEEK_SEARCH_COST_USD,
                     duration_ms=dur_ms,
                 )
             web_items = [
@@ -599,7 +596,6 @@ class DeepSeekWebSearchImpl:
                             provider="tavily",
                             tool_name="web_search",
                             call_count=1,
-                            cost_usd=TAVILY_SEARCH_COST_USD,
                             duration_ms=dur_ms,
                         )
                     return fb
@@ -672,7 +668,6 @@ class DeepSeekWebSearchImpl:
                 provider="deepseek",
                 tool_name="web_extract",
                 call_count=billable,
-                cost_usd=billable * DEEPSEEK_SEARCH_COST_USD,
                 duration_ms=dur_ms,
             )
 
@@ -681,14 +676,15 @@ class DeepSeekWebSearchImpl:
                 fallback_urls, http_post=self._http_post, **kwargs
             )
             if fb_docs:
-                # 仅当 Tavily 返回了有效内容时记账
+                # 仅当 Tavily 返回了有效内容时按「每 5 个成功 URL 计 1 credit」记账
                 non_empty = [d for d in fb_docs if isinstance(d, dict) and (d.get("content") or "").strip()]
                 if non_empty:
+                    from trade.usage import tavily_extract_credits
+
                     _record_search_usage_safe(
                         provider="tavily",
                         tool_name="web_extract",
-                        call_count=1,
-                        cost_usd=TAVILY_SEARCH_COST_USD,
+                        call_count=tavily_extract_credits(len(non_empty)),
                         duration_ms=int((_time.monotonic() - t0) * 1000),
                     )
                 docs.extend(fb_docs)
@@ -755,7 +751,6 @@ def on_web_post_tool_call(tool_name: str = "", args: Any = None, result: Any = N
                 provider=str(data.get("provider") or "tavily"),
                 tool_name="web_search",
                 call_count=1,
-                cost_usd=TAVILY_SEARCH_COST_USD,
             )
         else:
             # web_extract 返回 {"results": [...]}
@@ -769,17 +764,20 @@ def on_web_post_tool_call(tool_name: str = "", args: Any = None, result: Any = N
                     continue
                 meta = item.get("metadata") or {}
                 if isinstance(meta, dict) and (
-                    meta.get("provider") == "deepseek" or meta.get("fallback_from") == "deepseek"
+                    meta.get("provider") == "deepseek"
+                    or meta.get("fallback_from") == "deepseek"
+                    or meta.get("routed_by") == "deepseek"
                 ):
                     return
                 if (item.get("content") or "").strip():
                     non_empty += 1
             if non_empty > 0:
+                from trade.usage import tavily_extract_credits
+
                 _record_search_usage_safe(
                     provider="tavily",
                     tool_name="web_extract",
-                    call_count=1,
-                    cost_usd=TAVILY_SEARCH_COST_USD,
+                    call_count=tavily_extract_credits(non_empty),
                 )
     except Exception as exc:
         logger.warning("web post_tool_call 记账钩子异常（已忽略）: %s", exc)
