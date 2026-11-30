@@ -117,23 +117,34 @@ def resolve_trade_command(trade_dir: Path, *, executable: str | None = None) -> 
     return f'"{to_batch_path(exe)}" "{to_batch_path(server_py)}"'
 
 
+_LOG_ROTATE_MAX_BYTES = 5 * 1024 * 1024
+
+
+def _build_bat_with_rotation(
+    command_line: str,
+    log_file: str,
+    max_bytes: int = _LOG_ROTATE_MAX_BYTES,
+) -> str:
+    """生成带前置大小轮转的 Windows .bat 脚本（在 >> 重定向占用文件前完成 move）。"""
+    return (
+        "@echo off\r\n"
+        f'for %%F in ("{log_file}") do if %%~zF GTR {max_bytes} '
+        f'move /Y "{log_file}" "{log_file}.1" >nul\r\n'
+        f'{command_line} >> "{log_file}" 2>&1\r\n'
+    )
+
+
 def build_autostart_bat(command: str, log_file: str) -> str:
-    """开机自启用的 .bat：跑服务、不打开浏览器、输出追加重定向到日志（避免重启覆盖崩溃现场）。
+    """开机自启用的 .bat：前置轮转、跑服务、不打开浏览器、输出追加重定向到日志。
 
     `--no-browser` 是必须的 —— 登录时不该弹浏览器；界面由桌面快捷方式负责打开。
     """
-    return (
-        "@echo off\r\n"
-        f"{command} --no-browser --start-reason autostart >> \"{log_file}\" 2>&1\r\n"
-    )
+    return _build_bat_with_rotation(f"{command} --no-browser --start-reason autostart", log_file)
 
 
 def build_open_bat(command: str, log_file: str) -> str:
-    """桌面快捷方式用的 .bat：起服务 + 开浏览器，输出追加写日志。"""
-    return (
-        "@echo off\r\n"
-        f"{command} open --start-reason open >> \"{log_file}\" 2>&1\r\n"
-    )
+    """桌面快捷方式用的 .bat：前置轮转、起服务 + 开浏览器，输出追加写日志。"""
+    return _build_bat_with_rotation(f"{command} open --start-reason open", log_file)
 
 
 def build_hidden_vbs(bat_path: Path) -> str:

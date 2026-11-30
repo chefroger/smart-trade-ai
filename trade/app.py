@@ -1350,6 +1350,9 @@ def serve_trade_chat(app: FastAPI) -> None:
 
 def _rotate_oversized_logs(max_bytes: int = 5 * 1024 * 1024) -> None:
     """启动时轮转超过 max_bytes（默认 5 MB）的启动器日志文件（只保留 1 份 .1）。"""
+    import logging
+
+    _log = logging.getLogger("trade")
     try:
         from trade.post_install.skills import _get_trade_home
 
@@ -1358,11 +1361,14 @@ def _rotate_oversized_logs(max_bytes: int = 5 * 1024 * 1024) -> None:
             return
         for name in ("trade-autostart.log", "trade-open.log", "trade-launchd.log"):
             p = log_dir / name
-            if p.is_file() and p.stat().st_size > max_bytes:
-                backup = p.with_name(name + ".1")
-                os.replace(str(p), str(backup))
-    except OSError:
-        pass
+            try:
+                if p.is_file() and p.stat().st_size > max_bytes:
+                    backup = p.with_name(name + ".1")
+                    os.replace(str(p), str(backup))
+            except OSError as exc:
+                _log.warning("启动日志轮转失败（%s）：%s", p, exc)
+    except OSError as exc:
+        _log.warning("启动日志轮转检查失败：%s", exc)
 
 
 def _configure_server_logging() -> None:
@@ -1437,9 +1443,9 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    # 轮转超大启动日志、挂载 server.log、记录本次启动原因与 PID
-    _rotate_oversized_logs()
+    # 挂载 server.log、轮转超大启动日志、记录本次启动原因与 PID
     _configure_server_logging()
+    _rotate_oversized_logs()
     try:
         record_startup(reason=args.start_reason)
     except OSError:

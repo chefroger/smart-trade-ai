@@ -144,3 +144,45 @@ def test_p2_4_tradewin_records_desktop_startup(tmp_path, monkeypatch):
     log_file = tmp_path / "logs" / "startup.log"
     assert log_file.is_file()
     assert "reason=desktop" in log_file.read_text(encoding="utf-8")
+
+
+def test_p3_4_bat_scripts_rotate_before_redirect():
+    """P3-4：两个 bat 都包含轮转行与 >> 追加，含空格路径也带引号。"""
+    from trade.post_install.win_setup import build_autostart_bat, build_open_bat
+
+    p1 = r"C:\Users\Test User\trade-autostart.log"
+    p2 = r"C:\Users\Test User\trade-open.log"
+    b1 = build_autostart_bat("python.exe server.py", p1)
+    b2 = build_open_bat("python.exe server.py", p2)
+
+    assert f'for %%F in ("{p1}") do if %%~zF GTR 5242880 move /Y "{p1}" "{p1}.1" >nul' in b1
+    assert f' >> "{p1}" 2>&1' in b1
+    assert b1.index("move /Y") < b1.index(">>")
+
+    assert f'for %%F in ("{p2}") do if %%~zF GTR 5242880 move /Y "{p2}" "{p2}.1" >nul' in b2
+    assert f' >> "{p2}" 2>&1' in b2
+    assert b2.index("move /Y") < b2.index(">>")
+
+
+def test_p3_4_rotate_oversized_logs_permission_error_warns(tmp_path, monkeypatch):
+    """P3-4（虚构夹具）：_rotate_oversized_logs 遇到 PermissionError 时写入 server.log 警告，不抛异常。"""
+    from trade import app as app_mod
+
+    monkeypatch.setenv("TRADE_HOME", str(tmp_path))
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    big_log = log_dir / "trade-autostart.log"
+    big_log.write_bytes(b"x" * 128)
+
+    monkeypatch.setattr(
+        app_mod.os,
+        "replace",
+        lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("file in use")),
+    )
+
+    app_mod._configure_server_logging()
+    app_mod._rotate_oversized_logs(max_bytes=64)
+
+    server_log = log_dir / "server.log"
+    assert server_log.is_file()
+    assert "启动日志轮转失败" in server_log.read_text(encoding="utf-8")
