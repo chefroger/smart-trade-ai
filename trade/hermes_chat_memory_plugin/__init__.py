@@ -19,6 +19,7 @@ import os
 
 from trade.cron_binding import on_post_tool_call as on_cron_post_tool_call
 from trade.cron_binding import on_pre_tool_call as on_cron_pre_tool_call
+from trade.deepseek_search import build_deepseek_provider, on_web_post_tool_call
 from trade.hermes_chat_memory_plugin.doc_skip import on_pre_tool_call as on_doc_skip_pre_tool_call
 from trade.hermes_chat_memory_plugin.guardrails import on_pre_tool_call, report_hook_support
 from trade.hermes_chat_memory_plugin.soft_budget import (
@@ -102,6 +103,9 @@ def register(ctx) -> None:
         # cron job 公司归属：拦截跨公司操作 + 创建后记录 job_id→公司（P1-17）
         _register_hook("pre_tool_call", on_cron_pre_tool_call)
         _register_hook("post_tool_call", on_cron_post_tool_call)
+        # 搜索/抓取用量记账（仅在 Trade 进程内补记非 DeepSeek 后端调用）
+        if os.environ.get("TRADE_HOST") == "1":
+            _register_hook("post_tool_call", on_web_post_tool_call)
         report_hook_support(True)
         logger.debug("chat-memory plugin registered tool + pre/post tool hooks")
     else:
@@ -109,4 +113,22 @@ def register(ctx) -> None:
         logger.warning(
             "Hermes plugin host has no register_hook; tool guard is disabled"
         )
+
+    # 注册 DeepSeek Web Search Provider（严格限定在 TRADE_HOST=1 下，避免影响独立 Hermes）
+    if os.environ.get("TRADE_HOST") == "1":
+        _register_wsp = getattr(ctx, "register_web_search_provider", None)
+        if callable(_register_wsp):
+            try:
+                _register_wsp(build_deepseek_provider())
+                logger.debug("Registered deepseek web search provider")
+            except Exception as exc:
+                logger.warning(
+                    "Failed to register deepseek web search provider (falling back): %s",
+                    exc,
+                )
+        else:
+            logger.warning(
+                "Hermes plugin host has no register_web_search_provider; "
+                "deepseek search provider not registered"
+            )
 

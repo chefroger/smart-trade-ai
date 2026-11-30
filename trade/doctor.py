@@ -391,6 +391,112 @@ def _probe_tavily_live(api_key: str) -> tuple[bool, str]:
     return False, "接口有响应但没有返回结果"
 
 
+def _probe_deepseek_live(api_key: str) -> tuple[bool, str]:
+    """发一次最小 DeepSeek Search 请求，确认可用性及余额状态。"""
+    from trade.deepseek_search import DEEPSEEK_SEARCH_URL
+
+    req = urllib.request.Request(
+        DEEPSEEK_SEARCH_URL,
+        data=json.dumps({"query": "test", "count": 1}).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        n = len(payload.get("results") or [])
+        return (True, "搜索可用") if n else (False, "接口有响应但没有返回结果")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 402:
+            return False, "余额不足（HTTP 402），请充值 DeepSeek 或配置 TAVILY_API_KEY"
+        return False, f"HTTP {exc.code}"
+
+
+def _detect_active_web_backend(ds_key: str, tv_key: str) -> str:
+    """识别当前生效的联网搜索后端名称（优先读取 Hermes 注册表，否则按环境回退）。"""
+    try:
+        from agent.web_search_registry import get_active_search_provider
+
+        provider = get_active_search_provider()
+        if provider is not None and getattr(provider, "name", None):
+            return str(provider.name)
+    except Exception:
+        pass
+    try:
+        from tools.web_tools import _get_search_backend
+
+        backend = _get_search_backend()
+        if backend:
+            return str(backend)
+    except Exception:
+        pass
+    if tv_key:
+        return "tavily"
+    if ds_key:
+        return "deepseek"
+    return "未配置"
+
+
+def check_web_search(
+    *,
+    deep: bool = True,
+    ds_prober=None,
+    tavily_prober=None,
+) -> list[CheckResult]:
+    """检查联网搜索双轨（DeepSeek Search + Tavily）状态并显示当前生效后端。
+
+    - deep=False：零网络快检，只核对 Key 配置与当前生效后端；
+    - deep=True：对已配置 Key 的后端发最小实测探针；
+    - 任一后端可用即为 STATUS_OK，不因未配置 Tavily 而单独报降级；
+    - DeepSeek 返回 402 时明确提示余额问题。
+    """
+    from trade.deepseek_search import _resolve_env_value
+
+    ds_key = _resolve_env_value("DEEPSEEK_API_KEY")
+    tv_key = _resolve_env_value("TAVILY_API_KEY")
+    active_backend = _detect_active_web_backend(ds_key, tv_key)
+
+    ds_ok = False
+    tv_ok = False
+
+    if not ds_key:
+        ds_desc = "未配置 DEEPSEEK_API_KEY"
+    elif not deep:
+        ds_ok = True
+        ds_desc = "已配置 Key（快检未发探针）"
+    else:
+        try:
+            probe_ds = ds_prober or _probe_deepseek_live
+            ds_ok, raw_ds = probe_ds(ds_key)
+            ds_desc = _redact_api_key(raw_ds, ds_key)
+        except Exception as exc:
+            ds_desc = f"探测失败：{_redact_api_key(str(exc), ds_key)}"
+
+    if not tv_key:
+        tv_desc = "未配置 TAVILY_API_KEY"
+    elif not deep:
+        tv_ok = True
+        tv_desc = "已配置 Key（快检未发探针）"
+    else:
+        try:
+            probe_tv = tavily_prober or _probe_tavily_live
+            tv_ok, raw_tv = probe_tv(tv_key)
+            tv_desc = _redact_api_key(raw_tv, tv_key)
+        except Exception as exc:
+            tv_desc = f"探测失败：{_redact_api_key(str(exc), tv_key)}"
+
+    overall_ok = ds_ok or tv_ok
+    detail = (
+        f"当前生效后端：{active_backend}；"
+        f"DeepSeek Search：{ds_desc}；"
+        f"Tavily：{tv_desc}"
+    )
+    return [CheckResult("联网搜索", STATUS_OK if overall_ok else STATUS_WARN, detail)]
+
+
 # ── 检查 4：Trade 自身 ────────────────────────────────────────────────────
 
 def check_trade(*, chat_prober=None, db_prober=None) -> list[CheckResult]:
@@ -943,9 +1049,10 @@ def run_doctor(*, deep: bool = True) -> list[CheckResult]:
     results += check_llm_layered(deep=deep)
     if deep:
         results += check_vision()
-        results += check_tavily()
+        results += check_web_search(deep=True)
         results += check_trade()
     else:
+        results += check_web_search(deep=False)
         try:
             names = _agent_tool_names()
             results.append(CheckResult(

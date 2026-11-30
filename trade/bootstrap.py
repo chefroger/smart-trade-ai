@@ -1115,6 +1115,102 @@ def _patch_yaml_nested_bool(
     return "".join(lines)
 
 
+def _patch_yaml_nested_str(
+    text: str,
+    top_key: str,
+    sub_key: str,
+    value: str,
+) -> str:
+    """文本级设置两层标量字符串键（如 web.search_backend: deepseek），保留原注释与格式。"""
+    lines = text.splitlines(keepends=True)
+    top_info = _find_yaml_block(lines, 0, len(lines), top_key, expected_indent=0)
+
+    # 顶层键不存在 → 文件末尾整块追加
+    if top_info is None:
+        sep = "" if (not text or text.endswith("\n")) else "\n"
+        return f"{text}{sep}{top_key}:\n  {sub_key}: {value}\n"
+
+    t_idx, t_end, _t_indent, t_inline = top_info
+    # 顶层键是空行内映射（如 web: {}）→ 展开为块映射
+    if t_inline == "{}":
+        lines[t_idx] = f"{top_key}:\n"
+        lines.insert(t_idx + 1, f"  {sub_key}: {value}\n")
+        return "".join(lines)
+    # 顶层键是其他行内值（非块映射）→ 不冒险改写
+    if t_inline:
+        return text
+
+    sub_info = _find_yaml_block(lines, t_idx + 1, t_end, sub_key)
+    # 二级键不存在 → 在顶层键下方插入
+    if sub_info is None:
+        sub_indent = "  "
+        for j in range(t_idx + 1, t_end):
+            jstrip = lines[j].lstrip()
+            if jstrip and not jstrip.startswith("#"):
+                cand = _indent_of(lines[j])
+                if len(cand) > 0:
+                    sub_indent = cand
+                    break
+        _ensure_trailing_newline(lines, t_idx)
+        lines.insert(t_idx + 1, f"{sub_indent}{sub_key}: {value}\n")
+        return "".join(lines)
+
+    s_idx, _s_end, s_indent, _s_inline = sub_info
+    # 保留该行原有的行尾注释（若有）
+    raw_line = lines[s_idx].rstrip("\r\n")
+    comment = ""
+    colon_pos = raw_line.find(":")
+    if colon_pos != -1:
+        after_colon = raw_line[colon_pos + 1:]
+        hash_pos = after_colon.find(" #")
+        if hash_pos != -1:
+            comment = after_colon[hash_pos:]
+    lines[s_idx] = f"{s_indent}{sub_key}: {value}{comment}\n"
+    return "".join(lines)
+
+
+def ensure_web_search_backend_configured() -> bool:
+    """仅当显式设置 ``TRADE_SEARCH_BACKEND=deepseek`` 时写入 web.search_backend / web.extract_backend。
+
+    阶段 0 默认不写 config.yaml（避免与"不做默认切换"冲突，保持用户全局配置哈希不变）。
+    """
+    backend = os.environ.get("TRADE_SEARCH_BACKEND", "").strip().lower()
+    if backend != "deepseek":
+        return False
+
+    from trade.post_install.skills import _get_hermes_home
+
+    config_path = _get_hermes_home() / "config.yaml"
+    original = _read_yaml_simple(config_path)
+    if not original.strip():
+        return False
+
+    data = _try_load_yaml(original)
+    if not isinstance(data, dict):
+        _warn_corrupt_config_once(config_path)
+        return False
+
+    try:
+        new_text = _patch_yaml_nested_str(original, "web", "search_backend", "deepseek")
+        new_text = _patch_yaml_nested_str(new_text, "web", "extract_backend", "deepseek")
+        if new_text == original:
+            return False
+        verified = _try_load_yaml(new_text)
+        if not (
+            isinstance(verified, dict)
+            and isinstance(verified.get("web"), dict)
+            and verified["web"].get("search_backend") == "deepseek"
+            and verified["web"].get("extract_backend") == "deepseek"
+        ):
+            print("  ⚠️ failed to verify patched Hermes config for web backend, leaving it alone")
+            return False
+        _write_yaml_with_backup(config_path, new_text)
+        return True
+    except Exception as exc:
+        print(f"  ⚠️ failed to configure web search backend: {exc}")
+        return False
+
+
 _CHAT_MEMORY_PLUGIN_KEY = "chat-memory"
 # 没有配置文件时写下的最小骨架（**只**写这一个键，不碰工具集键）
 _FRESH_CONFIG_SKELETON = (
@@ -1597,7 +1693,7 @@ def setup():
         # `ensure_document_deps` 会试 Hermes 的 lazy_deps）。这里逐个兜住：
         # 降级模式唯一不可违反的不变量是**服务必须起得来** —— 任一可选项失败都绝不能
         # 把升级界面挡在门外，那会让用户彻底无从下手。
-        for _optional_step in (sync_b2b_skills, sync_chat_memory_plugin, ensure_chat_memory_plugin_enabled, ensure_background_review_disabled, lambda: verify_tool_guard_ready(announce=True), ensure_document_deps, ensure_desktop_integration):
+        for _optional_step in (sync_b2b_skills, sync_chat_memory_plugin, ensure_chat_memory_plugin_enabled, ensure_background_review_disabled, ensure_web_search_backend_configured, lambda: verify_tool_guard_ready(announce=True), ensure_document_deps, ensure_desktop_integration):
             try:
                 _optional_step()
             except Exception as exc:  # noqa: BLE001 — 见上：降级模式必须走到起服务
@@ -1613,6 +1709,7 @@ def setup():
     sync_chat_memory_plugin()
     ensure_chat_memory_plugin_enabled()
     ensure_background_review_disabled()
+    ensure_web_search_backend_configured()
     verify_tool_guard_ready(announce=True)
     ensure_document_deps()
     ensure_desktop_integration()
