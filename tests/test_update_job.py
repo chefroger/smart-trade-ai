@@ -335,3 +335,71 @@ def test_failed_state_preserved_after_restart(tmp_path, monkeypatch, windows):
     )
     assert s["state"] == "failed"
     assert s["restart_ready"] is False
+
+
+@pytest.mark.parametrize("windows", [True, False])
+def test_p3_3_cli_lock_blocks_restart_and_reports_external_lock(tmp_path, monkeypatch, windows):
+    """P3-3（虚构夹具）：终端升级锁有效时 /system/restart 返回 409，update-status 含 external_lock。"""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from trade import app as app_mod
+
+    monkeypatch.setenv("TRADE_HOME", str(tmp_path))
+    update_job.reset_update_job_state()
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    lock_file = data_dir / "update.lock"
+    lock_file.write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "started_at": "2026-11-30T14:00:00",
+                "started_ts": time.time(),
+                "source": "cli",
+                "job_id": "",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    st = update_job.get_update_status(windows=windows)
+    assert st["external_lock"] == {
+        "source": "cli",
+        "pid": os.getpid(),
+        "started_at": "2026-11-30T14:00:00",
+    }
+
+    fast = FastAPI()
+    fast.include_router(app_mod._create_system_router(), prefix="/api/trade")
+    client = TestClient(fast)
+    monkeypatch.setattr("trade.api.deps._SESSION_TOKEN", "test-p3-3-token")
+    monkeypatch.setattr(app_mod, "_perform_restart", lambda: None)
+
+    resp = client.post(
+        "/api/trade/system/restart",
+        headers={"X-Hermes-Session-Token": "test-p3-3-token"},
+    )
+    assert resp.status_code == 409
+    assert "终端升级" in resp.json()["detail"]
+
+    # PID 已死 → 过期锁被接管并放行重启
+    lock_file.write_text(
+        json.dumps(
+            {
+                "pid": 99999992,
+                "started_at": "2026-11-30T14:00:00",
+                "started_ts": time.time(),
+                "source": "cli",
+                "job_id": "",
+            }
+        ),
+        encoding="utf-8",
+    )
+    st2 = update_job.get_update_status(windows=windows)
+    assert st2["external_lock"] is None
+    resp2 = client.post(
+        "/api/trade/system/restart",
+        headers={"X-Hermes-Session-Token": "test-p3-3-token"},
+    )
+    assert resp2.status_code == 200

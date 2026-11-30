@@ -970,7 +970,7 @@ def _create_system_router() -> APIRouter:
         # 升级线程还在跑时拒绝重启：重启会连带杀掉升级，pip 安装 / 模板同步 /
         # 数据库检查全部中断，前端却只看到「更新请求失败」的误导性提示
         # （2026-11-11 实测：用户在 Step 3/7 点重启，升级没跑完）。
-        from trade.post_install.update_job import is_update_running
+        from trade.post_install.update_job import is_update_running, update_lock_holder
 
         if _update_lock.locked() or is_update_running():
             from fastapi import HTTPException
@@ -978,6 +978,17 @@ def _create_system_router() -> APIRouter:
                 status_code=409,
                 detail="更新正在进行中，请等更新完成后再点重启。",
             )
+        ext_holder = update_lock_holder()
+        if ext_holder is not None:
+            from fastapi import HTTPException
+
+            if ext_holder.get("source") == "cli":
+                h_pid = ext_holder.get("pid", "?")
+                h_at = ext_holder.get("started_at", "?")
+                detail = f"终端升级（PID {h_pid}，开始于 {h_at}）正在进行，请等它结束后再点重启。"
+            else:
+                detail = "更新正在进行中，请等更新完成后再点重启。"
+            raise HTTPException(status_code=409, detail=detail)
 
         _perform_restart()
         return {"ok": True, "message": "重启指令已发送"}

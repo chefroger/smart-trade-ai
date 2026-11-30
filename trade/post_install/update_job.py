@@ -319,6 +319,24 @@ def is_update_running(*, windows: bool | None = None) -> bool:
     return status.get("state") == "running"
 
 
+def update_lock_holder(*, windows: bool | None = None) -> dict[str, Any] | None:
+    """若跨进程升级锁存在且未过期，返回持锁方信息；过期时记录接管日志并清理锁。"""
+    holder = read_update_lock()
+    if holder is None:
+        return None
+    stale, reason = _is_lock_stale(holder, windows=windows)
+    if stale:
+        _append_update_log(
+            f"接管过期锁（{reason}）：原 PID={holder.get('pid')} source={holder.get('source')}"
+        )
+        try:
+            _lock_path().unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+    return holder
+
+
 def _parse_finished_ts(snap: dict[str, Any]) -> float | None:
     """解析升级完成时间戳：优先读取 finished_at_ts，兼容旧版 ISO finished_at 字符串。"""
     raw_ts = snap.get("finished_at_ts")
@@ -427,6 +445,17 @@ def get_update_status(
                     if _mem_trade_home == cur_home:
                         _mem_state = dict(idle)
                 snap = idle
+
+    # 检查是否存在外部（如终端 trade-update）持有的有效升级锁
+    ext_holder = update_lock_holder(windows=windows)
+    if ext_holder and ext_holder.get("source") == "cli":
+        snap["external_lock"] = {
+            "source": "cli",
+            "pid": ext_holder.get("pid"),
+            "started_at": str(ext_holder.get("started_at") or ""),
+        }
+    else:
+        snap["external_lock"] = None
 
     return snap
 
