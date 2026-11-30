@@ -887,6 +887,7 @@ def _create_system_router() -> APIRouter:
             update_fn=_do_update,
             log_failure_fn=_log_update_failure,
             in_proc_lock=_update_lock,
+            server_started_at=_STARTED_AT,
         )
         result["restart_scheduled"] = False
         return result
@@ -903,7 +904,10 @@ def _create_system_router() -> APIRouter:
 
         from trade.post_install.update_job import get_update_status
 
-        return get_update_status(log_failure_fn=_log_update_failure)
+        return get_update_status(
+            log_failure_fn=_log_update_failure,
+            current_started_at=_STARTED_AT,
+        )
 
     @router.post("/system/backup")
     def api_backup_trade(request: Request):
