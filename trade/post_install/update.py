@@ -252,7 +252,13 @@ def _auto_start_present() -> bool:
     return False
 
 
-def _ensure_auto_start(trade_dir: Path) -> None:
+def _ensure_auto_start(
+    trade_dir: Path,
+    *,
+    reload_now: bool = True,
+    windows: bool | None = None,
+    darwin: bool | None = None,
+) -> None:
     """确保 Trade 在操作系统启动时自动运行（幂等操作：已存在则跳过）。
 
     支持的平台：
@@ -260,10 +266,12 @@ def _ensure_auto_start(trade_dir: Path) -> None:
       - macOS:   launchd plist 用户级守护进程
       - Linux:   systemd user unit
     """
-    if os.name == "nt":
+    is_win = (os.name == "nt") if windows is None else windows
+    is_mac = (sys.platform == "darwin") if darwin is None else darwin
+    if is_win:
         _ensure_windows_auto_start(trade_dir)
-    elif sys.platform == "darwin":
-        _ensure_macos_auto_start(trade_dir)
+    elif is_mac:
+        _ensure_macos_auto_start(trade_dir, reload_now=reload_now)
     elif sys.platform == "linux":
         _ensure_linux_auto_start(trade_dir)
 
@@ -281,12 +289,46 @@ def _ensure_windows_auto_start(trade_dir: Path) -> None:
         print(f"  {msg}")
 
 
-def _ensure_macos_auto_start(trade_dir: Path) -> None:
+def _patch_plist_program_args(xml_text: str) -> str:
+    """为老版本 plist 的 ProgramArguments 补入 --start-reason launchd（纯文本局部修补）。"""
+    if "--start-reason" in xml_text:
+        return xml_text
+    marker = "<key>ProgramArguments</key>"
+    idx = xml_text.find(marker)
+    if idx == -1:
+        return xml_text
+    arr_end = xml_text.find("</array>", idx)
+    if arr_end == -1:
+        return xml_text
+    reason_xml = (
+        "            <string>--start-reason</string>\n"
+        "            <string>launchd</string>\n"
+        "        "
+    )
+    return xml_text[:arr_end] + reason_xml + xml_text[arr_end:]
+
+
+def _write_plist_reload_pending(reason: str = "plist_log_paths") -> None:
+    """记录 macOS plist 已修补但延迟重载的标记文件（<TRADE_HOME>/data/plist_reload_pending）。"""
+    data_dir = _get_trade_home() / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    pending_file = data_dir / "plist_reload_pending"
+    payload = json.dumps(
+        {"patched_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "reason": reason},
+        ensure_ascii=False,
+    )
+    tmp = data_dir / f".plist_reload_pending.{os.getpid()}.tmp"
+    tmp.write_text(payload, encoding="utf-8")
+    os.replace(tmp, pending_file)
+
+
+def _ensure_macos_auto_start(trade_dir: Path, *, reload_now: bool = True) -> None:
     """macOS: 创建或修补 launchd plist 用户级守护进程（Label: com.trade.assistant）。
 
     plist 写入 ~/Library/LaunchAgents/，login 时自动加载；必须配置 StandardOutPath /
     StandardErrorPath 到 ~/.trade/logs/trade-launchd.log，避免服务端崩溃日志丢失。
-    若旧 plist 已存在但缺少这两个日志键，自动补齐并重新加载一次。
+    若旧 plist 已存在但缺少这两个日志键，仅在 reload_now=True（服务未运行）时重载；
+    服务运行中（reload_now=False）只原子落盘并写 plist_reload_pending 标记，绝不 bootout 自己。
     """
     home_str = os.environ.get("HOME") or str(Path.home())
     home_path = Path(home_str)
@@ -303,16 +345,23 @@ def _ensure_macos_auto_start(trade_dir: Path) -> None:
         if "StandardOutPath" in existing and "StandardErrorPath" in existing:
             print("  ✓ 开机自启动任务已存在")
             return
-        # 旧 plist 缺少日志路径：在 </dict> 前补上并重载一次
-        patch_block = (
-            "        <key>StandardOutPath</key>\n"
-            f"        <string>{launchd_log}</string>\n"
-            "        <key>StandardErrorPath</key>\n"
-            f"        <string>{launchd_log}</string>\n"
-        )
-        if "</dict>" in existing:
-            patched = existing.replace("</dict>", patch_block + "    </dict>", 1)
-            plist_file.write_text(patched, encoding="utf-8")
+        # 坏 plist（缺少 </dict>）不改文件、不调 launchctl、不抛异常
+        if "</dict>" not in existing:
+            print("  ✓ 开机自启动任务已存在")
+            return
+        # 旧 plist 缺少日志路径：在 </dict> 前补上日志键及 --start-reason launchd
+        patch_lines = []
+        if "StandardOutPath" not in existing:
+            patch_lines.append(f"        <key>StandardOutPath</key>\n        <string>{launchd_log}</string>\n")
+        if "StandardErrorPath" not in existing:
+            patch_lines.append(f"        <key>StandardErrorPath</key>\n        <string>{launchd_log}</string>\n")
+        patched = _patch_plist_program_args(existing)
+        patched = patched.replace("</dict>", "".join(patch_lines) + "    </dict>", 1)
+        # 原子替换 plist 文件
+        tmp_plist = plist_dir / f".com.trade.assistant.{os.getpid()}.plist.tmp"
+        tmp_plist.write_text(patched, encoding="utf-8")
+        os.replace(tmp_plist, plist_file)
+        if reload_now:
             subprocess.run(
                 ["launchctl", "bootout", f"gui/{uid}/com.trade.assistant"],
                 capture_output=True, timeout=30,
@@ -323,7 +372,8 @@ def _ensure_macos_auto_start(trade_dir: Path) -> None:
             )
             print("  ✓ 已为旧版开机自启 plist 补齐日志路径")
         else:
-            print("  ✓ 开机自启动任务已存在")
+            _write_plist_reload_pending("plist_log_paths")
+            print("  ✓ 已为开机自启补齐日志路径（下次登录或点「重启」后生效）")
         return
 
     # trade 命令路径（优先 ~/.local/bin/trade，其次 PATH 中的 trade）
@@ -1014,6 +1064,7 @@ def update_trade(
     target_sha_request: str | None = None,
     *,
     on_message=None,
+    in_service_process: bool = False,
 ) -> dict:
     """一键更新 Foreign Trade Assistant 系统。
 
@@ -1430,7 +1481,16 @@ def update_trade(
     _emit("→ Step 5/6: auto-start check ...")
     try:
         if pre_update_sha is None or _auto_start_present():
-            _ensure_auto_start(trade_dir)
+            reload_now = not in_service_process
+            if reload_now:
+                try:
+                    from trade.app import _launchd_label_if_managed
+
+                    if _launchd_label_if_managed():
+                        reload_now = False
+                except Exception:
+                    pass
+            _ensure_auto_start(trade_dir, reload_now=reload_now)
             _emit("  ✓ Auto-start OK")
         else:
             _emit("  ℹ️ 开机自启已被你关闭，更新不会重新打开（如需启用请手动设置）")

@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## Unreleased
+
+- **macOS 升级不再在运行中的服务进程内执行 `launchctl bootout`**：修补老版本 `com.trade.assistant.plist` 日志路径与启动参数时，服务进程内与运行中的 `trade-update` 只原子写入文件并记录待重载标记，不自杀中断升级流程，改为下次登录或点击「重启」时由独立 watchdog 完成重载。
+
+### 补记（2026-11-30 审计披露）
+
+- `f16c367`（DeepSeek Search/Fetch 双轨与离线 A/B 评测）：含数据库迁移 v10 为 `usage_ledger` 新增 `call_type` 列、doctor 升级为 `check_web_search`、插件注册 DeepSeek 搜索后端、费用汇总排除搜索行（P2-2 将改回合计）。`Touched outside task scope:` `trade/database.py`、`trade/doctor.py`、`trade/usage.py`、`trade/bootstrap.py`、`trade/hermes_chat_memory_plugin/__init__.py`（跨模块接线与账本迁移）。
+- `63b4b87`（CI 修复）：为 `.github/workflows/test.yml` 的 `pip install` 增加 `--only-binary lxml`，规避 `lxml 6.2.1` 无 Windows Python 3.14 预编译 wheel 导致的源码编译失败。`Touched outside task scope: none`。
+- `a401f0f`：补回前 12 个连续提交单独检出时在 `tests/test_audit_p2_batch.py:163` 缺失的测试夹具修复。
+
 ## v0.9.65 — 2026-11-29
 
 - **网站诊断类工具增加可配置硬超时与降级回答**：新增 `trade/tool_timeouts.toml`（网页抓取 60s、浏览器 120s、搜索 30s，支持 `TRADE_TOOL_TIMEOUTS` 覆盖）；单个工具超时后自动中断并基于已完成步骤的结果整理 `partial=true` 回复，写明超时步骤与未核实项。

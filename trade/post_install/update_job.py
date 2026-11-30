@@ -379,19 +379,24 @@ def _call_update_fn(
     target_sha: str | None,
     on_message: Callable[[str], None],
 ) -> dict[str, Any]:
-    """调用 update_trade，兼容不接受 on_message 的 mock 桩函数。"""
+    """调用 update_trade，兼容不接受 on_message / in_service_process 的 mock 桩函数。"""
+    accepts_cb = False
+    accepts_in_svc = False
     try:
         sig = inspect.signature(update_fn)
         params = sig.parameters
-        accepts_cb = "on_message" in params or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-        )
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        accepts_cb = "on_message" in params or has_varkw
+        accepts_in_svc = "in_service_process" in params or has_varkw
     except (TypeError, ValueError):
-        accepts_cb = False
+        pass
 
+    kwargs: dict[str, Any] = {}
     if accepts_cb:
-        return update_fn(target_sha, on_message=on_message)
-    return update_fn(target_sha)
+        kwargs["on_message"] = on_message
+    if accepts_in_svc:
+        kwargs["in_service_process"] = True
+    return update_fn(target_sha, **kwargs)
 
 
 def start_update_job(

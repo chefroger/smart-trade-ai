@@ -598,6 +598,14 @@ def _perform_restart() -> None:
             # KeepAlive 托管时不能再自己 spawn（launchd 会抢先占端口）→ 交给 launchctl
             if _launchd_label:
                 _watchdog_cmd += ["--launchd-label", _launchd_label]
+                _plist_pending = trade_data / "plist_reload_pending"
+                if _plist_pending.is_file():
+                    _plist_file = Path.home() / "Library" / "LaunchAgents" / f"{_launchd_label}.plist"
+                    _watchdog_cmd += [
+                        "--reload-plist",
+                        "--plist-path", str(_plist_file),
+                        "--plist-pending-file", str(_plist_pending),
+                    ]
             _watchdog_cmd += ["--", *_restart_cmd]
             _watchdog_kwargs = {
                 "stdout": _sp.DEVNULL, "stderr": _sp.DEVNULL,
