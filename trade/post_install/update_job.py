@@ -319,10 +319,54 @@ def is_update_running(*, windows: bool | None = None) -> bool:
     return status.get("state") == "running"
 
 
+def update_lock_holder(*, windows: bool | None = None) -> dict[str, Any] | None:
+    """若跨进程升级锁存在且未过期，返回持锁方信息；过期时记录接管日志并清理锁。"""
+    holder = read_update_lock()
+    if holder is None:
+        return None
+    stale, reason = _is_lock_stale(holder, windows=windows)
+    if stale:
+        _append_update_log(
+            f"接管过期锁（{reason}）：原 PID={holder.get('pid')} source={holder.get('source')}"
+        )
+        try:
+            _lock_path().unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+    return holder
+
+
+def _parse_finished_ts(snap: dict[str, Any]) -> float | None:
+    """解析升级完成时间戳：优先读取 finished_at_ts，兼容旧版 ISO finished_at 字符串。"""
+    raw_ts = snap.get("finished_at_ts")
+    if isinstance(raw_ts, (int, float)) and raw_ts > 0:
+        return float(raw_ts)
+    raw_str = str(snap.get("finished_at") or "").strip()
+    if raw_str:
+        try:
+            return time.mktime(time.strptime(raw_str, "%Y-%m-%dT%H:%M:%S"))
+        except ValueError:
+            return None
+    return None
+
+
+def _current_running_version() -> str:
+    """读取当前已安装运行中的 smart-trade-ai 版本号，不可得时返回空串。"""
+    try:
+        from importlib.metadata import version
+
+        return str(version("smart-trade-ai") or "").strip()
+    except Exception:
+        return ""
+
+
 def get_update_status(
     *,
     windows: bool | None = None,
     log_failure_fn: Callable[[str], str] | None = None,
+    current_started_at: float | None = None,
+    current_version: str | None = None,
 ) -> dict[str, Any]:
     """获取当前升级任务状态。
 
@@ -366,6 +410,53 @@ def get_update_status(
                 if _mem_trade_home == cur_home:
                     _mem_state = dict(snap)
 
+    # 重启进入新进程后清理已完成的 succeeded 状态，避免「重启」按钮永久残留
+    if snap.get("state") == "succeeded" and current_started_at is not None:
+        prev_started = snap.get("server_started_at")
+        finished_ts = _parse_finished_ts(snap)
+        restarted = (
+            (prev_started is not None and float(current_started_at) != float(prev_started))
+            or (finished_ts is not None and float(current_started_at) > float(finished_ts))
+        )
+        if restarted:
+            target_ver = str(snap.get("version") or "").strip()
+            running_ver = (
+                str(current_version).strip()
+                if current_version is not None
+                else _current_running_version()
+            )
+            if target_ver and running_ver and target_ver != running_ver:
+                warn_msg = f"重启后版本仍为 {running_ver}，升级可能未生效"
+                warnings = list(snap.get("warnings") or [])
+                if warn_msg not in warnings:
+                    warnings.append(warn_msg)
+                    snap["warnings"] = warnings
+                    _write_state_atomic(snap)
+            else:
+                idle = _idle_state()
+                idle["last_job"] = {
+                    "job_id": str(snap.get("job_id") or ""),
+                    "version": target_ver,
+                    "finished_at": str(snap.get("finished_at") or ""),
+                    "restarted_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                }
+                _write_state_atomic(idle)
+                with _state_lock:
+                    if _mem_trade_home == cur_home:
+                        _mem_state = dict(idle)
+                snap = idle
+
+    # 检查是否存在外部（如终端 trade-update）持有的有效升级锁
+    ext_holder = update_lock_holder(windows=windows)
+    if ext_holder and ext_holder.get("source") == "cli":
+        snap["external_lock"] = {
+            "source": "cli",
+            "pid": ext_holder.get("pid"),
+            "started_at": str(ext_holder.get("started_at") or ""),
+        }
+    else:
+        snap["external_lock"] = None
+
     return snap
 
 
@@ -379,19 +470,24 @@ def _call_update_fn(
     target_sha: str | None,
     on_message: Callable[[str], None],
 ) -> dict[str, Any]:
-    """调用 update_trade，兼容不接受 on_message 的 mock 桩函数。"""
+    """调用 update_trade，兼容不接受 on_message / in_service_process 的 mock 桩函数。"""
+    accepts_cb = False
+    accepts_in_svc = False
     try:
         sig = inspect.signature(update_fn)
         params = sig.parameters
-        accepts_cb = "on_message" in params or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-        )
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        accepts_cb = "on_message" in params or has_varkw
+        accepts_in_svc = "in_service_process" in params or has_varkw
     except (TypeError, ValueError):
-        accepts_cb = False
+        pass
 
+    kwargs: dict[str, Any] = {}
     if accepts_cb:
-        return update_fn(target_sha, on_message=on_message)
-    return update_fn(target_sha)
+        kwargs["on_message"] = on_message
+    if accepts_in_svc:
+        kwargs["in_service_process"] = True
+    return update_fn(target_sha, **kwargs)
 
 
 def start_update_job(
@@ -401,6 +497,7 @@ def start_update_job(
     log_failure_fn: Callable[[str], str] | None = None,
     in_proc_lock: threading.Lock | None = None,
     windows: bool | None = None,
+    server_started_at: float | None = None,
 ) -> dict[str, Any]:
     """启动后台升级任务并立即返回 job_id。
 
@@ -571,6 +668,8 @@ def start_update_job(
                     "version": str(result.get("version") or ""),
                     "target_sha": str(result.get("target_sha") or base.get("target_sha") or ""),
                     "finished_at": finished_at,
+                    "finished_at_ts": time.time(),
+                    "server_started_at": server_started_at,
                     "messages": final_msgs,
                     "error": str(result.get("error") or ""),
                     "errors": list(result.get("errors") or []),

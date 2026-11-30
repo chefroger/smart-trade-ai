@@ -816,6 +816,9 @@ def usage_today(response: Response, cid: int = Depends(require_company)):
     cost_cny = None
     cost_usd = 0.0
     calls = 0
+    search_calls = 0
+    search_cost_usd = 0.0
+    search_cost_cny = None
     try:
         conn = get_connection()
         try:
@@ -823,6 +826,9 @@ def usage_today(response: Response, cid: int = Depends(require_company)):
             cost_cny = tsum.get("total_cost_cny")
             cost_usd = float(tsum.get("total_cost_usd") or 0.0)
             calls = int(tsum.get("calls") or 0)
+            search_calls = int(tsum.get("search_calls") or 0)
+            search_cost_usd = float(tsum.get("search_cost_usd") or 0.0)
+            search_cost_cny = tsum.get("search_cost_cny")
         finally:
             conn.close()
     except Exception:  # noqa: BLE001 — 费用汇总读取失败不影响原有额度字段
@@ -834,6 +840,9 @@ def usage_today(response: Response, cid: int = Depends(require_company)):
         "cost_cny": cost_cny,
         "cost_usd": cost_usd,
         "calls": calls,
+        "search_calls": search_calls,
+        "search_cost_usd": search_cost_usd,
+        "search_cost_cny": search_cost_cny,
     }
 
 

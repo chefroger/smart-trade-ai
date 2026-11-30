@@ -114,7 +114,9 @@ def register(ctx) -> None:
             "Hermes plugin host has no register_hook; tool guard is disabled"
         )
 
-    # 注册 DeepSeek Web Search Provider（严格限定在 TRADE_HOST=1 下，避免影响独立 Hermes）
+    # 注册 DeepSeek Web Search Provider（严格限定在 TRADE_HOST=1 下，避免影响独立 Hermes）。
+    # 未配置 Tavily 等搜索 key 时，Hermes 会自动选用已注册的 DeepSeek Search（按次计费）；
+    # 这是 2026-11-30 Roger 确认的预期行为。
     if os.environ.get("TRADE_HOST") == "1":
         _register_wsp = getattr(ctx, "register_web_search_provider", None)
         if callable(_register_wsp):

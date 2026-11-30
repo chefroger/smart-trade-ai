@@ -208,3 +208,198 @@ def test_running_state_on_disk_with_dead_pid_marks_failed(tmp_path, monkeypatch)
     assert s["restart_ready"] is False
     assert "升级进程已退出" in s["error"]
     assert Path(s["log_path"]).is_file()
+
+
+@pytest.mark.parametrize("windows", [True, False])
+def test_succeeded_state_cleared_after_restart_when_version_matches(tmp_path, monkeypatch, windows):
+    """P2-1（虚构夹具）：重启进入新版本且版本一致时，succeeded 转为 idle 并保留 last_job。"""
+    monkeypatch.setenv("TRADE_HOME", str(tmp_path))
+    update_job.reset_update_job_state()
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    state_file = data_dir / "update_state.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "job_id": "fake-job-ok",
+                "state": "succeeded",
+                "ok": True,
+                "version": "0.9.66",
+                "finished_at": "2026-11-30T10:00:00",
+                "finished_at_ts": 1000.0,
+                "server_started_at": 900.0,
+                "restart_ready": True,
+                "warnings": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    s = update_job.get_update_status(
+        windows=windows, current_started_at=1050.0, current_version="0.9.66"
+    )
+    assert s["state"] == "idle"
+    assert s["restart_ready"] is False
+    assert s["last_job"]["job_id"] == "fake-job-ok"
+    assert s["last_job"]["version"] == "0.9.66"
+    disk = json.loads(state_file.read_text(encoding="utf-8"))
+    assert disk["state"] == "idle"
+
+
+@pytest.mark.parametrize("windows", [True, False])
+def test_succeeded_state_kept_with_warning_when_version_mismatch(tmp_path, monkeypatch, windows):
+    """P2-1（虚构夹具）：重启后版本不一致时，保持 succeeded 并附带版本警告。"""
+    monkeypatch.setenv("TRADE_HOME", str(tmp_path))
+    update_job.reset_update_job_state()
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    (data_dir / "update_state.json").write_text(
+        json.dumps(
+            {
+                "job_id": "fake-job-mismatch",
+                "state": "succeeded",
+                "ok": True,
+                "version": "0.9.66",
+                "finished_at": "2026-11-30T10:00:00",
+                "finished_at_ts": 1000.0,
+                "server_started_at": 900.0,
+                "restart_ready": True,
+                "warnings": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    s = update_job.get_update_status(
+        windows=windows, current_started_at=1050.0, current_version="0.9.65"
+    )
+    assert s["state"] == "succeeded"
+    assert any("0.9.65" in w for w in s["warnings"])
+
+
+@pytest.mark.parametrize("windows", [True, False])
+def test_succeeded_state_kept_in_same_process_before_restart(tmp_path, monkeypatch, windows):
+    """P2-1（虚构夹具）：同一进程内（未重启）仍保持 succeeded 且 restart_ready=True。"""
+    monkeypatch.setenv("TRADE_HOME", str(tmp_path))
+    update_job.reset_update_job_state()
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    (data_dir / "update_state.json").write_text(
+        json.dumps(
+            {
+                "job_id": "fake-job-same",
+                "state": "succeeded",
+                "ok": True,
+                "version": "0.9.66",
+                "finished_at": "2026-11-30T10:00:00",
+                "finished_at_ts": 1000.0,
+                "server_started_at": 900.0,
+                "restart_ready": True,
+                "warnings": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    s = update_job.get_update_status(
+        windows=windows, current_started_at=900.0, current_version="0.9.66"
+    )
+    assert s["state"] == "succeeded"
+    assert s["restart_ready"] is True
+
+
+@pytest.mark.parametrize("windows", [True, False])
+def test_failed_state_preserved_after_restart(tmp_path, monkeypatch, windows):
+    """P2-1（虚构夹具）：failed 状态重启后不清除，restart_ready 保持 False。"""
+    monkeypatch.setenv("TRADE_HOME", str(tmp_path))
+    update_job.reset_update_job_state()
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    (data_dir / "update_state.json").write_text(
+        json.dumps(
+            {
+                "job_id": "fake-job-fail",
+                "state": "failed",
+                "ok": False,
+                "error": "pip failed",
+                "finished_at_ts": 1000.0,
+                "server_started_at": 900.0,
+                "restart_ready": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    s = update_job.get_update_status(
+        windows=windows, current_started_at=1050.0, current_version="0.9.66"
+    )
+    assert s["state"] == "failed"
+    assert s["restart_ready"] is False
+
+
+@pytest.mark.parametrize("windows", [True, False])
+def test_p3_3_cli_lock_blocks_restart_and_reports_external_lock(tmp_path, monkeypatch, windows):
+    """P3-3（虚构夹具）：终端升级锁有效时 /system/restart 返回 409，update-status 含 external_lock。"""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from trade import app as app_mod
+
+    monkeypatch.setenv("TRADE_HOME", str(tmp_path))
+    update_job.reset_update_job_state()
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    lock_file = data_dir / "update.lock"
+    lock_file.write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "started_at": "2026-11-30T14:00:00",
+                "started_ts": time.time(),
+                "source": "cli",
+                "job_id": "",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    st = update_job.get_update_status(windows=windows)
+    assert st["external_lock"] == {
+        "source": "cli",
+        "pid": os.getpid(),
+        "started_at": "2026-11-30T14:00:00",
+    }
+
+    fast = FastAPI()
+    fast.include_router(app_mod._create_system_router(), prefix="/api/trade")
+    client = TestClient(fast)
+    monkeypatch.setattr("trade.api.deps._SESSION_TOKEN", "test-p3-3-token")
+    monkeypatch.setattr(app_mod, "_perform_restart", lambda: None)
+
+    resp = client.post(
+        "/api/trade/system/restart",
+        headers={"X-Hermes-Session-Token": "test-p3-3-token"},
+    )
+    assert resp.status_code == 409
+    assert "终端升级" in resp.json()["detail"]
+
+    # PID 已死 → 过期锁被接管并放行重启
+    lock_file.write_text(
+        json.dumps(
+            {
+                "pid": 99999992,
+                "started_at": "2026-11-30T14:00:00",
+                "started_ts": time.time(),
+                "source": "cli",
+                "job_id": "",
+            }
+        ),
+        encoding="utf-8",
+    )
+    st2 = update_job.get_update_status(windows=windows)
+    assert st2["external_lock"] is None
+    resp2 = client.post(
+        "/api/trade/system/restart",
+        headers={"X-Hermes-Session-Token": "test-p3-3-token"},
+    )
+    assert resp2.status_code == 200

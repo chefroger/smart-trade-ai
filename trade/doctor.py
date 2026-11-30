@@ -415,14 +415,14 @@ def _probe_deepseek_live(api_key: str) -> tuple[bool, str]:
         return False, f"HTTP {exc.code}"
 
 
-def _detect_active_web_backend(ds_key: str, tv_key: str) -> str:
-    """识别当前生效的联网搜索后端名称（优先读取 Hermes 注册表，否则按环境回退）。"""
+def _detect_active_web_backend(ds_key: str, tv_key: str) -> tuple[str, bool]:
+    """识别当前生效的联网搜索后端名称，返回 (backend_name, is_inferred)。"""
     try:
         from agent.web_search_registry import get_active_search_provider
 
         provider = get_active_search_provider()
         if provider is not None and getattr(provider, "name", None):
-            return str(provider.name)
+            return str(provider.name), False
     except Exception:
         pass
     try:
@@ -430,14 +430,14 @@ def _detect_active_web_backend(ds_key: str, tv_key: str) -> str:
 
         backend = _get_search_backend()
         if backend:
-            return str(backend)
+            return str(backend), False
     except Exception:
         pass
     if tv_key:
-        return "tavily"
+        return "tavily", True
     if ds_key:
-        return "deepseek"
-    return "未配置"
+        return "deepseek", True
+    return "未配置", True
 
 
 def check_web_search(
@@ -446,18 +446,18 @@ def check_web_search(
     ds_prober=None,
     tavily_prober=None,
 ) -> list[CheckResult]:
-    """检查联网搜索双轨（DeepSeek Search + Tavily）状态并显示当前生效后端。
+    """检查联网搜索双轨（DeepSeek Search + Tavily）状态并按当前生效后端判定结论。
 
     - deep=False：零网络快检，只核对 Key 配置与当前生效后端；
     - deep=True：对已配置 Key 的后端发最小实测探针；
-    - 任一后端可用即为 STATUS_OK，不因未配置 Tavily 而单独报降级；
+    - 结论以当前实际生效后端为准（Tavily 生效且不可用时即使 DeepSeek 正常也报 WARN）；
     - DeepSeek 返回 402 时明确提示余额问题。
     """
     from trade.deepseek_search import _resolve_env_value
 
     ds_key = _resolve_env_value("DEEPSEEK_API_KEY")
     tv_key = _resolve_env_value("TAVILY_API_KEY")
-    active_backend = _detect_active_web_backend(ds_key, tv_key)
+    active_backend, is_inferred = _detect_active_web_backend(ds_key, tv_key)
 
     ds_ok = False
     tv_ok = False
@@ -474,6 +474,17 @@ def check_web_search(
             ds_desc = _redact_api_key(raw_ds, ds_key)
         except Exception as exc:
             ds_desc = f"探测失败：{_redact_api_key(str(exc), ds_key)}"
+        # 注明本次深度检查发出 1 次计费探针及配置单价
+        try:
+            from trade.usage import search_unit_price
+
+            unit_p, known = search_unit_price("deepseek", "web_search")
+            if known:
+                ds_desc += f"（本次检查发出 1 次计费搜索请求，约 {unit_p:.5f} 美元，单价见 pricing.toml）"
+            else:
+                ds_desc += "（本次检查发出 1 次搜索请求，单价见 pricing.toml）"
+        except Exception:
+            pass
 
     if not tv_key:
         tv_desc = "未配置 TAVILY_API_KEY"
@@ -488,11 +499,25 @@ def check_web_search(
         except Exception as exc:
             tv_desc = f"探测失败：{_redact_api_key(str(exc), tv_key)}"
 
-    overall_ok = ds_ok or tv_ok
+    active_norm = active_backend.strip().lower()
+    hint = ""
+    if active_norm == "tavily":
+        overall_ok = tv_ok
+        if not tv_ok and ds_ok:
+            hint = (
+                "；当前搜索走 Tavily，Tavily 不可用；DeepSeek 可用但未生效"
+                "（当前终端可临时移除 TAVILY_API_KEY 或设 TRADE_SEARCH_BACKEND=deepseek 切用 DeepSeek）"
+            )
+    elif active_norm == "deepseek":
+        overall_ok = ds_ok
+    else:
+        overall_ok = ds_ok or tv_ok
+
+    inferred_tag = "（推测）" if is_inferred else ""
     detail = (
-        f"当前生效后端：{active_backend}；"
+        f"当前生效后端：{active_backend}{inferred_tag}；"
         f"DeepSeek Search：{ds_desc}；"
-        f"Tavily：{tv_desc}"
+        f"Tavily：{tv_desc}{hint}"
     )
     return [CheckResult("联网搜索", STATUS_OK if overall_ok else STATUS_WARN, detail)]
 

@@ -502,6 +502,38 @@ def _fix_restart_argv(argv: list[str], *, windows: bool | None = None) -> list[s
     return fixed
 
 
+_ALLOWED_START_REASONS = frozenset({
+    "autostart",
+    "open",
+    "desktop",
+    "restart",
+    "watchdog",
+    "rollback",
+    "launchd",
+    "manual",
+    "unknown",
+})
+
+
+def _with_start_reason(argv: list[str], reason: str) -> list[str]:
+    """在命令行参数列表末尾设置 `--start-reason <reason>`，先移除已有同名参数。"""
+    out: list[str] = []
+    skip_next = False
+    for item in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if item == "--start-reason":
+            skip_next = True
+            continue
+        if item.startswith("--start-reason="):
+            continue
+        out.append(item)
+    safe = reason if reason in _ALLOWED_START_REASONS else "unknown"
+    out.extend(["--start-reason", safe])
+    return out
+
+
 def _perform_restart() -> None:
     """终止当前 Trade 进程并以独立子进程启动新实例。
 
@@ -554,7 +586,9 @@ def _perform_restart() -> None:
     old_pid = os.getpid()  # 直接用自己的 PID，不从文件读（更可靠）
 
     # 记录启动命令，交给 shell 子进程执行
-    _restart_cmd = [_restart_python] + _fix_restart_argv(list(_sys.argv))
+    _fixed_argv = _fix_restart_argv(list(_sys.argv))
+    _restart_cmd = [_restart_python] + _with_start_reason(_fixed_argv, "restart")
+    _watchdog_target_cmd = [_restart_python] + _with_start_reason(_fixed_argv, "watchdog")
     # POSIX 走 sh：用 shlex.quote（repr 对含单引号的参数会生成 sh 无法解析的引法）
     _cmd_str = " ".join(shlex.quote(a) for a in _restart_cmd)
     # Windows 走 cmd，cmd 不认单引号：必须用 list2cmdline 生成双引号命令，
@@ -598,7 +632,15 @@ def _perform_restart() -> None:
             # KeepAlive 托管时不能再自己 spawn（launchd 会抢先占端口）→ 交给 launchctl
             if _launchd_label:
                 _watchdog_cmd += ["--launchd-label", _launchd_label]
-            _watchdog_cmd += ["--", *_restart_cmd]
+                _plist_pending = trade_data / "plist_reload_pending"
+                if _plist_pending.is_file():
+                    _plist_file = Path.home() / "Library" / "LaunchAgents" / f"{_launchd_label}.plist"
+                    _watchdog_cmd += [
+                        "--reload-plist",
+                        "--plist-path", str(_plist_file),
+                        "--plist-pending-file", str(_plist_pending),
+                    ]
+            _watchdog_cmd += ["--", *_watchdog_target_cmd]
             _watchdog_kwargs = {
                 "stdout": _sp.DEVNULL, "stderr": _sp.DEVNULL,
                 "stdin": _sp.DEVNULL,
@@ -879,6 +921,7 @@ def _create_system_router() -> APIRouter:
             update_fn=_do_update,
             log_failure_fn=_log_update_failure,
             in_proc_lock=_update_lock,
+            server_started_at=_STARTED_AT,
         )
         result["restart_scheduled"] = False
         return result
@@ -895,7 +938,10 @@ def _create_system_router() -> APIRouter:
 
         from trade.post_install.update_job import get_update_status
 
-        return get_update_status(log_failure_fn=_log_update_failure)
+        return get_update_status(
+            log_failure_fn=_log_update_failure,
+            current_started_at=_STARTED_AT,
+        )
 
     @router.post("/system/backup")
     def api_backup_trade(request: Request):
@@ -924,7 +970,7 @@ def _create_system_router() -> APIRouter:
         # 升级线程还在跑时拒绝重启：重启会连带杀掉升级，pip 安装 / 模板同步 /
         # 数据库检查全部中断，前端却只看到「更新请求失败」的误导性提示
         # （2026-11-11 实测：用户在 Step 3/7 点重启，升级没跑完）。
-        from trade.post_install.update_job import is_update_running
+        from trade.post_install.update_job import is_update_running, update_lock_holder
 
         if _update_lock.locked() or is_update_running():
             from fastapi import HTTPException
@@ -932,6 +978,17 @@ def _create_system_router() -> APIRouter:
                 status_code=409,
                 detail="更新正在进行中，请等更新完成后再点重启。",
             )
+        ext_holder = update_lock_holder()
+        if ext_holder is not None:
+            from fastapi import HTTPException
+
+            if ext_holder.get("source") == "cli":
+                h_pid = ext_holder.get("pid", "?")
+                h_at = ext_holder.get("started_at", "?")
+                detail = f"终端升级（PID {h_pid}，开始于 {h_at}）正在进行，请等它结束后再点重启。"
+            else:
+                detail = "更新正在进行中，请等更新完成后再点重启。"
+            raise HTTPException(status_code=409, detail=detail)
 
         _perform_restart()
         return {"ok": True, "message": "重启指令已发送"}
@@ -1304,6 +1361,9 @@ def serve_trade_chat(app: FastAPI) -> None:
 
 def _rotate_oversized_logs(max_bytes: int = 5 * 1024 * 1024) -> None:
     """启动时轮转超过 max_bytes（默认 5 MB）的启动器日志文件（只保留 1 份 .1）。"""
+    import logging
+
+    _log = logging.getLogger("trade")
     try:
         from trade.post_install.skills import _get_trade_home
 
@@ -1312,11 +1372,14 @@ def _rotate_oversized_logs(max_bytes: int = 5 * 1024 * 1024) -> None:
             return
         for name in ("trade-autostart.log", "trade-open.log", "trade-launchd.log"):
             p = log_dir / name
-            if p.is_file() and p.stat().st_size > max_bytes:
-                backup = p.with_name(name + ".1")
-                os.replace(str(p), str(backup))
-    except OSError:
-        pass
+            try:
+                if p.is_file() and p.stat().st_size > max_bytes:
+                    backup = p.with_name(name + ".1")
+                    os.replace(str(p), str(backup))
+            except OSError as exc:
+                _log.warning("启动日志轮转失败（%s）：%s", p, exc)
+    except OSError as exc:
+        _log.warning("启动日志轮转检查失败：%s", exc)
 
 
 def _configure_server_logging() -> None:
@@ -1365,7 +1428,8 @@ def record_startup(reason: str = "unknown") -> Path:
         ver = _pkg_version("smart-trade-ai")
     except Exception:  # noqa: BLE001
         ver = ""
-    safe_reason = (reason or "unknown").strip().replace("\n", " ") or "unknown"
+    raw_reason = (reason or "unknown").strip().lower()
+    safe_reason = raw_reason if raw_reason in _ALLOWED_START_REASONS else "unknown"
     line = f"started_at={started_at} pid={os.getpid()} reason={safe_reason} version={ver}\n"
     with log_file.open("a", encoding="utf-8") as fh:
         fh.write(line)
@@ -1390,9 +1454,9 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    # 轮转超大启动日志、挂载 server.log、记录本次启动原因与 PID
-    _rotate_oversized_logs()
+    # 挂载 server.log、轮转超大启动日志、记录本次启动原因与 PID
     _configure_server_logging()
+    _rotate_oversized_logs()
     try:
         record_startup(reason=args.start_reason)
     except OSError:

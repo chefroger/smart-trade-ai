@@ -98,4 +98,20 @@ describe('update-job 前端后台轮询与状态驱动', () => {
         assert.equal(env.restartBtn.hidden, false);
         assert.ok(env.getFetchCount() >= 3);
     });
+
+    it('P2-1: update-status 返回 idle 且带 last_job 时，重启按钮保持隐藏', async () => {
+        const env = makeEnv(
+            async () => null,
+            [
+                {
+                    job_id: '',
+                    state: 'idle',
+                    restart_ready: false,
+                    last_job: { job_id: 'fake-job-ok', version: '0.9.66', restarted_at: '2026-11-30T10:01:00' },
+                },
+            ],
+        );
+        await env.mod.resumeUpdateStatusIfNeeded({ intervalMs: 5 });
+        assert.equal(env.restartBtn.hidden, true);
+    });
 });

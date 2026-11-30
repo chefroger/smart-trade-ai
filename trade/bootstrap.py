@@ -1170,9 +1170,10 @@ def _patch_yaml_nested_str(
 
 
 def ensure_web_search_backend_configured() -> bool:
-    """仅当显式设置 ``TRADE_SEARCH_BACKEND=deepseek`` 时写入 web.search_backend / web.extract_backend。
+    """`TRADE_SEARCH_BACKEND=deepseek` 时把 web.search_backend / extract_backend 显式钉成 deepseek。
 
-    阶段 0 默认不写 config.yaml（避免与"不做默认切换"冲突，保持用户全局配置哈希不变）。
+    不设时不写 config.yaml，但 provider 已在 Trade 进程内注册：用户没配 Tavily 等搜索 key 时，
+    Hermes 会自动选用 DeepSeek Search（按次计费）。这是 2026-11-30 Roger 确认的预期行为。
     """
     backend = os.environ.get("TRADE_SEARCH_BACKEND", "").strip().lower()
     if backend != "deepseek":

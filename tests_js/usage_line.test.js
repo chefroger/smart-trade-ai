@@ -34,3 +34,12 @@ test('formatUsageLine: cost_cny 为 null 时不显示 ¥ 金额', () => {
     assert.equal(out, '今日 9,999 tokens');
     assert.doesNotMatch(out, /¥/);
 });
+
+test('formatUsageLine: 含搜索费用合并后的合计金额正确且无 warn 样式', () => {
+    const out = formatUsageLine(
+        { used: 5000, limit: 0, cost_cny: 1.25, search_calls: 3, search_cost_cny: 0.05 },
+        tr,
+    );
+    assert.equal(out, '今日 5,000 tokens · 约 ¥1.25');
+    assert.doesNotMatch(out, /warn|over|警告|拦截/i);
+});

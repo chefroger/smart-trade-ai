@@ -178,6 +178,46 @@ def _kickstart(label: str, log_path: Path) -> bool:
     return True
 
 
+def _reload_plist(label: str, plist_path: str, old_pid: int, log_path: Path) -> bool:
+    """重载已修补的 launchd plist：bootout → 等旧进程退出 → bootstrap。"""
+    uid = os.getuid() if hasattr(os, "getuid") else ""
+    target = f"gui/{uid}/{label}"
+    try:
+        r_out = subprocess.run(
+            ["launchctl", "bootout", target],
+            capture_output=True, timeout=30,
+        )
+        _log(log_path, f"launchctl bootout rc={r_out.returncode}")
+    except (OSError, subprocess.SubprocessError) as e:
+        _log(log_path, f"launchctl bootout failed: {e!r}")
+
+    # 等待旧进程退出（最多 10 秒），避免 bootstrap 时端口尚未释放
+    if old_pid > 0 and os.name != "nt":
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(old_pid, 0)
+            except ProcessLookupError:
+                break
+            except OSError:
+                break
+            time.sleep(0.3)
+
+    try:
+        r_in = subprocess.run(
+            ["launchctl", "bootstrap", f"gui/{uid}", plist_path],
+            capture_output=True, timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        _log(log_path, f"launchctl bootstrap failed: {e!r}")
+        return False
+    if r_in.returncode != 0:
+        err = (r_in.stderr or b"").decode("utf-8", "replace").strip()[:300]
+        _log(log_path, f"launchctl bootstrap rc={r_in.returncode}: {err}")
+        return False
+    return True
+
+
 def _clear_pending(pending_file: str) -> None:
     """探活成功后删掉「待重启」现场。"""
     if not pending_file:
@@ -198,10 +238,19 @@ def _run_launchd(args, log_path: Path) -> int:
     label = args.launchd_label
     time.sleep(2)  # 先让 /system/restart 的 HTTP 响应发出去
     started = time.time()
-    if not _kickstart(label, log_path):
-        _log(log_path, "kickstart failed; leaving service as-is")
-        return 1
-    _log(log_path, f"kickstarted {label}")
+    use_reload = bool(getattr(args, "reload_plist", False) and getattr(args, "plist_path", ""))
+    if use_reload:
+        ok = _reload_plist(label, args.plist_path, args.old_pid, log_path)
+        if not ok:
+            _log(log_path, "reload_plist failed; leaving service as-is")
+            return 1
+        _clear_pending(getattr(args, "plist_pending_file", ""))
+        _log(log_path, f"reloaded plist {label}")
+    else:
+        if not _kickstart(label, log_path):
+            _log(log_path, "kickstart failed; leaving service as-is")
+            return 1
+        _log(log_path, f"kickstarted {label}")
     if _wait_healthy(args.port, args.timeout, "", None, min_started_at=started - 5):
         _log(log_path, "launchd-restarted process healthy")
         _clear_pending(args.pending_file)
@@ -258,6 +307,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--old-started-at", type=float, default=0.0)
     # 由 launchd 托管时（macOS KeepAlive 守护）必须交给 launchctl 重启
     p.add_argument("--launchd-label", default="")
+    p.add_argument("--reload-plist", action="store_true")
+    p.add_argument("--plist-path", default="")
+    p.add_argument("--plist-pending-file", default="")
     p.add_argument("--log", required=True)
     p.add_argument("--timeout", type=float, default=90.0)
     p.add_argument("command", nargs=argparse.REMAINDER)
@@ -315,8 +367,11 @@ def main(argv: list[str] | None = None) -> int:
     # 回退后跑的是 pre_sha 的代码，可能还不认识 nonce —— 探活须同时接受
     # 「nonce 匹配」或「启动时间晚于此刻」，否则会把已恢复的服务误判成失败。
     rollback_baseline = time.time()
+    from trade.app import _with_start_reason
+
+    rollback_cmd = _with_start_reason(list(cmd), "rollback")
     try:
-        proc2 = _spawn(cmd, args.workdir, nonce)
+        proc2 = _spawn(rollback_cmd, args.workdir, nonce)
     except Exception as e:  # noqa: BLE001 — 回退进程也起不来时保留 pending
         _log(log_path, f"rollback spawn failed: {e!r}; pending kept")
         return 1

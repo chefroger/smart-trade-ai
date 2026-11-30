@@ -1,13 +1,14 @@
 """
 Trade AI Assistant — DeepSeek Web Search / Fetch 后端实现与 Hermes Provider 适配。
 
-通过 Hermes 插件接口 ``ctx.register_web_search_provider()`` 注册为 ``deepseek`` 后端，
-工具名（``web_search`` / ``web_extract``）保持不变：
+通过 Hermes 插件接口 ``ctx.register_web_search_provider()`` 在 Trade 进程内注册为 ``deepseek`` 后端，
+工具名（``web_search`` / ``web_extract``）保持不变；未配置 Tavily 等搜索 key 的用户会自动使用
+按次计费的 DeepSeek Search（2026-11-30 Roger 确认的预期行为）：
   - search(): POST https://api.deepseek.com/v1/tools/search
   - extract(): POST https://api.deepseek.com/v1/tools/fetch（单 URL 接口，批量逐一请求）
   - 客户端自动拆分超过 128 字符的 query，并将 count 钳制在 1–50
   - 遇到 402 / 429 / 5xx / 超时时，在 Provider 内部自动 fallback 到 Tavily（若可用）
-  - 仅在 HTTP 200 且结果非空时向 usage_ledger 记账（fail-open，绝不阻断对话）
+  - 仅在 HTTP 200 且结果非空时向 usage_ledger 记账（单价读自 pricing.toml，fail-open）
 """
 
 from __future__ import annotations
@@ -29,8 +30,6 @@ DEEPSEEK_FETCH_URL = "https://api.deepseek.com/v1/tools/fetch"
 DEEPSEEK_QUERY_MAX_LEN = 128
 DEEPSEEK_COUNT_MIN = 1
 DEEPSEEK_COUNT_MAX = 50
-DEEPSEEK_SEARCH_COST_USD = 0.00075  # $0.75 / 1,000 次成功调用（无峰谷价差）
-TAVILY_SEARCH_COST_USD = 0.008      # Tavily 基础搜索 1 credit 折算口径
 
 _FALLBACK_HTTP_CODES = frozenset({402, 429})
 _DEFAULT_SEARCH_TIMEOUT = 20.0
@@ -206,9 +205,13 @@ def deepseek_search_raw(
     *,
     api_key: str | None = None,
     timeout: float = _DEFAULT_SEARCH_TIMEOUT,
+    budget_seconds: float | None = None,
+    clock: Callable[[], float] | None = None,
     http_post: Callable[..., tuple[int, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
-    """调用 DeepSeek /v1/tools/search；超长 query 自动拆分合并并去重。"""
+    """调用 DeepSeek /v1/tools/search；超长 query 自动拆分合并并去重，受总预算约束。"""
+    import time as _time
+
     key = (api_key if api_key is not None else _resolve_env_value("DEEPSEEK_API_KEY")).strip()
     if not key:
         raise DeepSeekSearchError("DEEPSEEK_API_KEY 未配置", status_code=None, should_fallback=True)
@@ -218,26 +221,43 @@ def deepseek_search_raw(
     if not chunks:
         return {"results": [], "queries_sent": 0, "billable_calls": 0}
 
+    now_fn = clock or _time.monotonic
+    if budget_seconds is None:
+        from trade.tool_timeouts import resolve_search_provider_budget
+
+        budget = resolve_search_provider_budget()
+    else:
+        budget = float(budget_seconds)
+    deadline = now_fn() + max(0.0, budget)
+
     post_fn = http_post or _default_http_post
     headers = {"Authorization": f"Bearer {key}"}
 
     merged: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
     billable_calls = 0
+    partial_timeout = False
 
     for chunk in chunks:
+        rem = deadline - now_fn()
+        if rem <= 0:
+            partial_timeout = True
+            break
+        req_timeout = min(timeout, rem)
         try:
             status, data = post_fn(
                 DEEPSEEK_SEARCH_URL,
                 {"query": chunk, "count": clamped},
                 headers,
-                timeout,
+                req_timeout,
             )
-        except TimeoutError as exc:
-            raise DeepSeekSearchError(
-                f"DeepSeek 搜索超时: {exc}", status_code=None, should_fallback=True
-            ) from exc
+        except TimeoutError:
+            partial_timeout = True
+            continue
         except (urllib.error.URLError, OSError) as exc:
+            if "timed out" in str(exc).lower():
+                partial_timeout = True
+                continue
             raise DeepSeekSearchError(
                 f"DeepSeek 搜索网络异常: {exc}", status_code=None, should_fallback=True
             ) from exc
@@ -265,11 +285,18 @@ def deepseek_search_raw(
                     seen_urls.add(dedup_key)
                 merged.append(item)
 
-    return {
+    if partial_timeout and not merged:
+        raise DeepSeekSearchError("DeepSeek 搜索超时", status_code=None, should_fallback=True)
+
+    out: dict[str, Any] = {
         "results": merged[:clamped],
         "queries_sent": len(chunks),
         "billable_calls": billable_calls,
     }
+    if partial_timeout:
+        out["partial"] = True
+        out["note"] = "部分子查询超时未返回"
+    return out
 
 
 def deepseek_fetch_raw(
@@ -328,11 +355,11 @@ def _record_search_usage_safe(
     provider: str,
     tool_name: str,
     call_count: int = 1,
-    cost_usd: float,
+    cost_usd: float | None = None,
     duration_ms: int = 0,
     company_id: int | None = None,
 ) -> None:
-    """将成功且非空的搜索/抓取调用记入 usage_ledger（fail-open，绝不抛异常）。"""
+    """将成功且非空的搜索/抓取调用记入 usage_ledger（单价读自 pricing.toml，fail-open）。"""
     if call_count <= 0:
         return
     try:
@@ -361,11 +388,12 @@ def _tavily_direct_search(
     query: str,
     limit: int,
     *,
+    timeout: float = 30.0,
     http_post: Callable[..., tuple[int, dict[str, Any]]] | None = None,
 ) -> dict[str, Any] | None:
     """当已配置 TAVILY_API_KEY 时直调 Tavily /search（支持测试注入 http_post）。"""
     tkey = _resolve_env_value("TAVILY_API_KEY")
-    if not tkey:
+    if not tkey or timeout <= 0:
         return None
     base = (_resolve_env_value("TAVILY_BASE_URL") or "https://api.tavily.com").rstrip("/")
     post_fn = http_post or _default_http_post
@@ -379,7 +407,7 @@ def _tavily_direct_search(
                 "include_images": False,
             },
             {"Authorization": f"Bearer {tkey}", "X-Client-Name": "trade-assistant"},
-            30.0,
+            timeout,
         )
     except Exception as exc:
         logger.warning("Tavily fallback 搜索异常: %s", exc)
@@ -445,9 +473,12 @@ def _fallback_to_tavily_search(
     query: str,
     limit: int,
     *,
+    timeout: float = 30.0,
     http_post: Callable[..., tuple[int, dict[str, Any]]] | None = None,
 ) -> dict[str, Any] | None:
     """优先委托已注册的 Hermes tavily provider，其次直调 Tavily API。"""
+    if timeout <= 0:
+        return None
     # 若注入了测试桩 http_post，直接走 _tavily_direct_search 以便离线单测覆盖
     if http_post is None:
         try:
@@ -462,7 +493,7 @@ def _fallback_to_tavily_search(
                     return res
         except Exception as exc:
             logger.debug("注册表 tavily fallback 未命中: %s", exc)
-    res = _tavily_direct_search(query, limit, http_post=http_post)
+    res = _tavily_direct_search(query, limit, timeout=timeout, http_post=http_post)
     if res and res.get("success"):
         res["provider"] = "tavily"
         res["fallback_from"] = "deepseek"
@@ -506,8 +537,12 @@ class DeepSeekWebSearchImpl:
         self,
         *,
         http_post: Callable[..., tuple[int, dict[str, Any]]] | None = None,
+        budget_seconds: float | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self._http_post = http_post
+        self._budget_seconds = budget_seconds
+        self._clock = clock
 
     @property
     def name(self) -> str:
@@ -536,13 +571,25 @@ class DeepSeekWebSearchImpl:
         return False
 
     def search(self, query: str, limit: int = 5) -> dict[str, Any]:
-        """执行联网搜索；LinkedIn 查询优先走 Tavily，其余走 DeepSeek（失败自动 fallback Tavily）。"""
+        """执行联网搜索；LinkedIn 查询优先走 Tavily，其余走 DeepSeek（受总预算约束）。"""
         import time as _time
 
-        t0 = _time.monotonic()
+        now_fn = self._clock or _time.monotonic
+        if self._budget_seconds is None:
+            from trade.tool_timeouts import resolve_search_provider_budget
+
+            budget = resolve_search_provider_budget()
+        else:
+            budget = float(self._budget_seconds)
+        t0 = now_fn()
+        deadline = t0 + max(0.0, budget)
+
         # LinkedIn dork 优先路由至 Tavily（无 Tavily 时降级回 DeepSeek，保证可用性）
         if _is_linkedin_target(query):
-            tv_res = _fallback_to_tavily_search(query, limit, http_post=self._http_post)
+            rem = deadline - now_fn()
+            tv_res = _fallback_to_tavily_search(
+                query, limit, timeout=rem, http_post=self._http_post
+            )
             if tv_res is not None:
                 tv_res.pop("fallback_from", None)
                 tv_res["routed_by"] = "deepseek"
@@ -553,14 +600,20 @@ class DeepSeekWebSearchImpl:
                         provider="tavily",
                         tool_name="web_search",
                         call_count=1,
-                        cost_usd=TAVILY_SEARCH_COST_USD,
-                        duration_ms=int((_time.monotonic() - t0) * 1000),
+                        duration_ms=int((now_fn() - t0) * 1000),
                     )
                 return tv_res
 
         try:
-            raw = deepseek_search_raw(query, limit, http_post=self._http_post)
-            dur_ms = int((_time.monotonic() - t0) * 1000)
+            rem = max(0.0, deadline - now_fn())
+            raw = deepseek_search_raw(
+                query,
+                limit,
+                budget_seconds=rem,
+                clock=now_fn,
+                http_post=self._http_post,
+            )
+            dur_ms = int((now_fn() - t0) * 1000)
             items = raw.get("results") or []
             billable = int(raw.get("billable_calls") or 0)
             if billable > 0:
@@ -568,7 +621,6 @@ class DeepSeekWebSearchImpl:
                     provider="deepseek",
                     tool_name="web_search",
                     call_count=billable,
-                    cost_usd=billable * DEEPSEEK_SEARCH_COST_USD,
                     duration_ms=dur_ms,
                 )
             web_items = [
@@ -582,24 +634,30 @@ class DeepSeekWebSearchImpl:
                 }
                 for idx, r in enumerate(items)
             ]
-            return {
+            out: dict[str, Any] = {
                 "success": True,
                 "provider": "deepseek",
                 "data": {"web": web_items},
             }
+            if raw.get("partial"):
+                out["partial"] = True
+                out["note"] = raw.get("note", "部分子查询超时未返回")
+            return out
         except DeepSeekSearchError as exc:
             logger.warning("DeepSeek search 触发异常（fallback=%s）: %s", exc.should_fallback, exc)
-            if exc.should_fallback:
-                fb = _fallback_to_tavily_search(query, limit, http_post=self._http_post)
+            rem = deadline - now_fn()
+            if exc.should_fallback and rem > 0:
+                fb = _fallback_to_tavily_search(
+                    query, limit, timeout=rem, http_post=self._http_post
+                )
                 if fb is not None:
-                    dur_ms = int((_time.monotonic() - t0) * 1000)
+                    dur_ms = int((now_fn() - t0) * 1000)
                     fb_items = (fb.get("data") or {}).get("web") or []
                     if fb_items:
                         _record_search_usage_safe(
                             provider="tavily",
                             tool_name="web_search",
                             call_count=1,
-                            cost_usd=TAVILY_SEARCH_COST_USD,
                             duration_ms=dur_ms,
                         )
                     return fb
@@ -672,7 +730,6 @@ class DeepSeekWebSearchImpl:
                 provider="deepseek",
                 tool_name="web_extract",
                 call_count=billable,
-                cost_usd=billable * DEEPSEEK_SEARCH_COST_USD,
                 duration_ms=dur_ms,
             )
 
@@ -681,14 +738,15 @@ class DeepSeekWebSearchImpl:
                 fallback_urls, http_post=self._http_post, **kwargs
             )
             if fb_docs:
-                # 仅当 Tavily 返回了有效内容时记账
+                # 仅当 Tavily 返回了有效内容时按「每 5 个成功 URL 计 1 credit」记账
                 non_empty = [d for d in fb_docs if isinstance(d, dict) and (d.get("content") or "").strip()]
                 if non_empty:
+                    from trade.usage import tavily_extract_credits
+
                     _record_search_usage_safe(
                         provider="tavily",
                         tool_name="web_extract",
-                        call_count=1,
-                        cost_usd=TAVILY_SEARCH_COST_USD,
+                        call_count=tavily_extract_credits(len(non_empty)),
                         duration_ms=int((_time.monotonic() - t0) * 1000),
                     )
                 docs.extend(fb_docs)
@@ -755,7 +813,6 @@ def on_web_post_tool_call(tool_name: str = "", args: Any = None, result: Any = N
                 provider=str(data.get("provider") or "tavily"),
                 tool_name="web_search",
                 call_count=1,
-                cost_usd=TAVILY_SEARCH_COST_USD,
             )
         else:
             # web_extract 返回 {"results": [...]}
@@ -769,17 +826,20 @@ def on_web_post_tool_call(tool_name: str = "", args: Any = None, result: Any = N
                     continue
                 meta = item.get("metadata") or {}
                 if isinstance(meta, dict) and (
-                    meta.get("provider") == "deepseek" or meta.get("fallback_from") == "deepseek"
+                    meta.get("provider") == "deepseek"
+                    or meta.get("fallback_from") == "deepseek"
+                    or meta.get("routed_by") == "deepseek"
                 ):
                     return
                 if (item.get("content") or "").strip():
                     non_empty += 1
             if non_empty > 0:
+                from trade.usage import tavily_extract_credits
+
                 _record_search_usage_safe(
                     provider="tavily",
                     tool_name="web_extract",
-                    call_count=1,
-                    cost_usd=TAVILY_SEARCH_COST_USD,
+                    call_count=tavily_extract_credits(non_empty),
                 )
     except Exception as exc:
         logger.warning("web post_tool_call 记账钩子异常（已忽略）: %s", exc)

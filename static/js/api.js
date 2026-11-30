@@ -620,6 +620,38 @@ function openUsagePanel() {
                 body.appendChild(emptyEl);
             }
 
+            const searchProviders = Array.isArray(s.search_by_provider) ? s.search_by_provider : [];
+            if (searchProviders.length || Number(s.search_calls || 0) > 0) {
+                const sTitle = document.createElement('div');
+                sTitle.className = 'usage-skill-title';
+                sTitle.textContent = t('usage.search_section');
+                body.appendChild(sTitle);
+
+                const sTbl = document.createElement('table');
+                sTbl.className = 'usage-skill-table';
+                const sTb = document.createElement('tbody');
+                searchProviders.forEach((sp) => {
+                    const tr = document.createElement('tr');
+                    const tdProv = document.createElement('td');
+                    const provName = String(sp.provider || '');
+                    tdProv.textContent = sp.estimated
+                        ? (provName + '（' + t('usage.tavily_est_note') + '）')
+                        : provName;
+                    const tdCnt = document.createElement('td');
+                    tdCnt.textContent = fmt(sp.calls) + ' 次';
+                    const tdCost = document.createElement('td');
+                    tdCost.textContent = (sp.cost_cny !== null && sp.cost_cny !== undefined && isFinite(Number(sp.cost_cny)))
+                        ? ('¥' + Number(sp.cost_cny).toFixed(2))
+                        : ('$' + Number(sp.cost_usd || 0).toFixed(4));
+                    tr.appendChild(tdProv);
+                    tr.appendChild(tdCnt);
+                    tr.appendChild(tdCost);
+                    sTb.appendChild(tr);
+                });
+                sTbl.appendChild(sTb);
+                body.appendChild(sTbl);
+            }
+
             const unknownN = Number(s.unknown_model_calls || 0);
             const baseNote = String(s.cost_note || '估算，以 DeepSeek 账单为准');
             foot.textContent = unknownN > 0
@@ -653,7 +685,9 @@ function openUsagePanel() {
  *
  * 仅展示，不拦截、不弹警告；用裸 fetch 而不是 api()：失败时静默隐藏。
  */
+// #region usage_today_poll
 async function loadUsageToday() {
+    if (typeof _companySwitchInFlight !== 'undefined' && _companySwitchInFlight) return;
     const el = $('usage-today');
     if (!el) return;
     if (!currentCompanyId) { el.hidden = true; return; }
@@ -679,6 +713,7 @@ async function loadUsageToday() {
         el.hidden = true;
     }
 }
+// #endregion usage_today_poll
 
 // ── 系统更新 ──
 let _pendingUpdateTarget = '';

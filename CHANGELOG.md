@@ -1,5 +1,23 @@
 # CHANGELOG
 
+## Unreleased
+
+- **删除非当前公司时增加切换失败提示与恢复自愈**：前置切换公司失败时提示并中止删除；恢复原公司失败时提示并重新加载公司列表；删除期间暂停用量与背调轮询请求，避免并发 403 干扰。
+- **终端 `trade-update` 运行时阻止界面重启**：`/system/restart` 新增跨进程锁检查，终端升级进行中返回 409 并提示持锁 PID 与开始时间；`/system/update-status` 附带 `external_lock` 字段供前端感知。
+- **搜索工具内置 25 秒总预算与 40 秒硬超时兜底**：DeepSeek Search 多段拆分与 Tavily fallback 共享 25 秒总预算（单段超时或耗尽时返回已拿到的部分结果并标 `partial=true`），`[categories.search]` 硬超时调整为 40 秒，避免慢搜索直接砍断整轮对话。
+- **doctor 联网搜索检查以实际生效后端为准**：`check_web_search` 分别展示 Tavily 与 DeepSeek Search 状态；当 Tavily 为当前生效后端且不可用时即使 DeepSeek 可用也报警告，并标注推测后端与 DeepSeek 探针计费说明。
+- **Windows 启动日志前置轮转**：Windows `.bat` 启动脚本改在 `>>` 重定向打开文件前执行超 5 MB 日志轮转，避免文件被 `cmd` 占用导致轮转失败；Python 侧轮转异常改记入 `server.log` 警告，不再静默忽略。
+- **启动原因日志补全**：Windows 启动脚本、服务重启、watchdog、回滚拉起与桌面版 `tradewin` 均补全 `--start-reason` 参数与 `startup.log` 记录，并对 `reason` 做白名单校验防止日志注入。
+- **联网搜索默认后端**：未配置 Tavily 等搜索 key 时，Trade 自动使用 DeepSeek Search/Fetch（按次计费：各 0.75 美元 / 1000 次成功请求，失败、空结果不计费；来源 api-docs.deepseek.com/guides/search，查阅于 2026-11-30）。已配置 Tavily 的用户行为不变。界面用量与费用现已包含搜索费用（仅展示，不限制）。单价改由 `trade/pricing.toml` 配置。
+- **升级重启后自动清除已完成的「重启」提示状态**：重启进入新版本并核对版本号一致后，服务端自动将 `update_state.json` 转为 `idle`（保留 `last_job` 记录），不再在每次打开页面时继续露出「重启」按钮；若重启后版本号不一致则保留提示并附带警告。
+- **macOS 升级不再在运行中的服务进程内执行 `launchctl bootout`**：修补老版本 `com.trade.assistant.plist` 日志路径与启动参数时，服务进程内与运行中的 `trade-update` 只原子写入文件并记录待重载标记，不自杀中断升级流程，改为下次登录或点击「重启」时由独立 watchdog 完成重载。
+
+### 补记（2026-11-30 审计披露）
+
+- `f16c367`（DeepSeek Search/Fetch 双轨与离线 A/B 评测）：含数据库迁移 v10 为 `usage_ledger` 新增 `call_type` 列、doctor 升级为 `check_web_search`、插件注册 DeepSeek 搜索后端、费用汇总排除搜索行（P2-2 将改回合计）。`Touched outside task scope:` `trade/database.py`、`trade/doctor.py`、`trade/usage.py`、`trade/bootstrap.py`、`trade/hermes_chat_memory_plugin/__init__.py`（跨模块接线与账本迁移）。
+- `63b4b87`（CI 修复）：为 `.github/workflows/test.yml` 的 `pip install` 增加 `--only-binary lxml`，规避 `lxml 6.2.1` 无 Windows Python 3.14 预编译 wheel 导致的源码编译失败。`Touched outside task scope: none`。
+- `a401f0f`：补回前 12 个连续提交单独检出时在 `tests/test_audit_p2_batch.py:163` 缺失的测试夹具修复。
+
 ## v0.9.65 — 2026-11-29
 
 - **网站诊断类工具增加可配置硬超时与降级回答**：新增 `trade/tool_timeouts.toml`（网页抓取 60s、浏览器 120s、搜索 30s，支持 `TRADE_TOOL_TIMEOUTS` 覆盖）；单个工具超时后自动中断并基于已完成步骤的结果整理 `partial=true` 回复，写明超时步骤与未核实项。
