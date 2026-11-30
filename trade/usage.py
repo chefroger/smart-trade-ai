@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS usage_ledger (
     currency          TEXT    NOT NULL DEFAULT 'USD',
     cost_usd          REAL    NOT NULL DEFAULT 0,
     duration_ms       INTEGER NOT NULL DEFAULT 0,
+    call_type         TEXT    NOT NULL DEFAULT 'chat',
     extra1            TEXT    NOT NULL DEFAULT '',
     extra2            TEXT    NOT NULL DEFAULT '',
     extra3            TEXT    NOT NULL DEFAULT ''
@@ -355,6 +356,7 @@ def ensure_usage_schema(conn: sqlite3.Connection) -> None:
         ("price_window", "TEXT NOT NULL DEFAULT ''"),
         ("currency", "TEXT NOT NULL DEFAULT 'USD'"),
         ("duration_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ("call_type", "TEXT NOT NULL DEFAULT 'chat'"),
     ]
     for col, col_def in additions:
         # 老库缺列时自动补齐
@@ -462,6 +464,51 @@ def record_usage(
         return cost
     except Exception as e:
         logger.warning("用量记录失败: %s", e)
+        return 0.0
+
+
+def record_search_usage(
+    conn: sqlite3.Connection,
+    *,
+    provider: str,
+    tool_name: str,
+    company_id: int = 0,
+    call_count: int = 1,
+    cost_usd: float = 0.0,
+    duration_ms: int = 0,
+    ts: float | None = None,
+) -> float:
+    """将成功且非空的搜索/抓取工具调用写入 usage_ledger（call_type='search'）。"""
+    try:
+        ensure_usage_schema(conn)
+        now_ts = time.time() if ts is None else float(ts)
+        cnt = max(1, int(call_count or 1))
+        cost = max(0.0, float(cost_usd or 0.0))
+        dur_ms = max(0, int(duration_ms or 0))
+        prov = str(provider or "").strip() or "unknown"
+        tool = str(tool_name or "").strip() or "web_search"
+        conn.execute(
+            """INSERT INTO usage_ledger
+               (ts, company_id, skill, provider, model,
+                prompt_tokens, completion_tokens,
+                cache_hit_tokens, cache_miss_tokens,
+                price_window, currency, cost_usd, duration_ms, call_type, extra1)
+               VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, '', 'USD', ?, ?, 'search', ?)""",
+            (
+                now_ts,
+                int(company_id or 0),
+                tool,
+                prov,
+                f"{prov}:{tool}",
+                cost,
+                dur_ms,
+                f"calls={cnt}",
+            ),
+        )
+        conn.commit()
+        return cost
+    except Exception as e:
+        logger.warning("搜索用量记录失败: %s", e)
         return 0.0
 
 
@@ -665,7 +712,7 @@ def summary(
     """
     ensure_usage_schema(conn)
     since = float(since_ts) if since_ts is not None else (time.time() - days * 86400)
-    where_sql = "ts >= ?"
+    where_sql = "ts >= ? AND COALESCE(call_type, 'chat') != 'search'"
     params: list[Any] = [since]
     if company_id is not None:
         where_sql += " AND company_id = ?"
@@ -816,7 +863,7 @@ def skill_history_stats(
         """SELECT prompt_tokens + completion_tokens, duration_ms, cost_usd,
                   price_window, model
            FROM usage_ledger
-           WHERE company_id = ? AND skill = ?
+           WHERE company_id = ? AND skill = ? AND COALESCE(call_type, 'chat') != 'search'
            ORDER BY id DESC
            LIMIT ?""",
         (int(company_id), str(skill or ""), limit),

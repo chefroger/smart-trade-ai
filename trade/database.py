@@ -258,6 +258,7 @@ CREATE TABLE IF NOT EXISTS usage_ledger (
     currency          TEXT    NOT NULL DEFAULT 'USD',
     cost_usd          REAL    NOT NULL DEFAULT 0,
     duration_ms       INTEGER NOT NULL DEFAULT 0,
+    call_type         TEXT    NOT NULL DEFAULT 'chat',
     extra1            TEXT    NOT NULL DEFAULT '',
     extra2            TEXT    NOT NULL DEFAULT '',
     extra3            TEXT    NOT NULL DEFAULT ''
@@ -1215,6 +1216,8 @@ def _apply_pending_migrations(conn: sqlite3.Connection) -> int:
         (8, "usage_ledger_duration_ms", ""),
         # v9：osint_facts 补 status 列（M8 否定事实缓存）
         (9, "osint_facts_status", ""),
+        # v10：usage_ledger 补 call_type 列（区分对话与搜索/抓取工具记账）
+        (10, "usage_ledger_call_type", ""),
     ]
 
     # 获取已应用的版本
@@ -1242,6 +1245,8 @@ def _apply_pending_migrations(conn: sqlite3.Connection) -> int:
             _migrate_usage_ledger_duration_v8(conn)
         elif version == 9:
             _migrate_osint_facts_status_v9(conn)
+        elif version == 10:
+            _migrate_usage_ledger_call_type_v10(conn)
         else:
             conn.executescript(sql)
         conn.execute(
@@ -1432,6 +1437,17 @@ def _migrate_osint_facts_status_v9(conn: sqlite3.Connection) -> None:
     # 表尚未创建或已含 status 列时跳过，保证幂等
     if cols and "status" not in cols:
         conn.execute("ALTER TABLE osint_facts ADD COLUMN status TEXT NOT NULL DEFAULT 'found'")
+
+
+def _migrate_usage_ledger_call_type_v10(conn: sqlite3.Connection) -> None:
+    """迁移 10：usage_ledger 补 call_type 列（区分对话与搜索/抓取记账）。"""
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(usage_ledger)")}
+    except sqlite3.Error:
+        return
+    # 表尚未创建或已含 call_type 列时跳过，保证幂等
+    if cols and "call_type" not in cols:
+        conn.execute("ALTER TABLE usage_ledger ADD COLUMN call_type TEXT NOT NULL DEFAULT 'chat'")
 
 
 def init_db() -> Path:

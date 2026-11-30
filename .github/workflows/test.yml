@@ -56,7 +56,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install pytest pytest-asyncio httpx
           pip install fastapi "uvicorn[standard]" pydantic pyyaml packaging python-multipart
-          pip install pymupdf openpyxl python-docx python-pptx xlrd beautifulsoup4
+          pip install --only-binary lxml pymupdf openpyxl python-docx python-pptx xlrd beautifulsoup4
           pip install cryptography psutil dnspython
           pip install openai==2.24.0 anthropic==0.87.0
           pip install -e . --no-deps
