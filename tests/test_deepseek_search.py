@@ -257,6 +257,34 @@ class TestDoctorWebSearch:
         assert "402" in res[0].detail
         assert "余额" in res[0].detail
 
+    def test_p3_1_tavily_active_and_failing_warns_even_if_deepseek_ok(self, monkeypatch):
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-key")
+        monkeypatch.setenv("TAVILY_API_KEY", "tv-key")
+        monkeypatch.setattr(doctor, "_detect_active_web_backend", lambda _d, _t: ("tavily", True))
+
+        res = doctor.check_web_search(
+            deep=True,
+            ds_prober=lambda _k: (True, "搜索可用"),
+            tavily_prober=lambda _k: (False, "HTTP 432 额度用尽"),
+        )
+        assert res[0].status == doctor.STATUS_WARN
+        assert "Tavily 不可用" in res[0].detail
+        assert "推测" in res[0].detail
+        assert "pricing.toml" in res[0].detail
+
+    def test_p3_1_both_ok_returns_ok(self, monkeypatch):
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-key")
+        monkeypatch.setenv("TAVILY_API_KEY", "tv-key")
+        monkeypatch.setattr(doctor, "_detect_active_web_backend", lambda _d, _t: ("tavily", False))
+
+        res = doctor.check_web_search(
+            deep=True,
+            ds_prober=lambda _k: (True, "搜索可用"),
+            tavily_prober=lambda _k: (True, "搜索可用"),
+        )
+        assert res[0].status == doctor.STATUS_OK
+        assert "推测" not in res[0].detail
+
 
 # ==== A7：usage_ledger 记账与统计隔离 ========================================
 

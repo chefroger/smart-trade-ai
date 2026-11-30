@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **doctor 联网搜索检查以实际生效后端为准**：`check_web_search` 分别展示 Tavily 与 DeepSeek Search 状态；当 Tavily 为当前生效后端且不可用时即使 DeepSeek 可用也报警告，并标注推测后端与 DeepSeek 探针计费说明。
 - **Windows 启动日志前置轮转**：Windows `.bat` 启动脚本改在 `>>` 重定向打开文件前执行超 5 MB 日志轮转，避免文件被 `cmd` 占用导致轮转失败；Python 侧轮转异常改记入 `server.log` 警告，不再静默忽略。
 - **启动原因日志补全**：Windows 启动脚本、服务重启、watchdog、回滚拉起与桌面版 `tradewin` 均补全 `--start-reason` 参数与 `startup.log` 记录，并对 `reason` 做白名单校验防止日志注入。
 - **联网搜索默认后端**：未配置 Tavily 等搜索 key 时，Trade 自动使用 DeepSeek Search/Fetch（按次计费：各 0.75 美元 / 1000 次成功请求，失败、空结果不计费；来源 api-docs.deepseek.com/guides/search，查阅于 2026-11-30）。已配置 Tavily 的用户行为不变。界面用量与费用现已包含搜索费用（仅展示，不限制）。单价改由 `trade/pricing.toml` 配置。
