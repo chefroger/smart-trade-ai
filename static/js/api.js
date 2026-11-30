@@ -685,7 +685,9 @@ function openUsagePanel() {
  *
  * 仅展示，不拦截、不弹警告；用裸 fetch 而不是 api()：失败时静默隐藏。
  */
+// #region usage_today_poll
 async function loadUsageToday() {
+    if (typeof _companySwitchInFlight !== 'undefined' && _companySwitchInFlight) return;
     const el = $('usage-today');
     if (!el) return;
     if (!currentCompanyId) { el.hidden = true; return; }
@@ -711,6 +713,7 @@ async function loadUsageToday() {
         el.hidden = true;
     }
 }
+// #endregion usage_today_poll
 
 // ── 系统更新 ──
 let _pendingUpdateTarget = '';

@@ -1863,6 +1863,7 @@ function _osintStatusText(status) {
 }
 
 async function loadOsintJobs(isPoll) {
+    if (isPoll && typeof _companySwitchInFlight !== 'undefined' && _companySwitchInFlight) return;
     if (!currentCompanyId) return;
     // 切公司（不是轮询）：气泡里的 task 面板属于旧公司，销毁；后端任务仍在跑。
     // 轮询刷新**不能**再 abort 读取器：job_attached 刚挂上面板时，一次并发的
