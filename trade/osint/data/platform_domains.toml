@@ -32,6 +32,16 @@ b2b_marketplace = [
   "ebay.com", "aliexpress.com", "etsy.com", "walmart.com",
   "mercadolibre.com", "shopee.com", "lazada.com",
   "ozon.ru", "wildberries.ru", "faire.com",
+  "taobao.com", "tmall.com", "jd.com", "hc360.com", "china.cn", "b2b.baidu.com",
+]
+
+official_registry = [
+  "gsxt.gov.cn", "creditchina.gov.cn", "chinatax.gov.cn",
+]
+
+trade_show = [
+  "cantonfair.org.cn", "ciie.org", "hktdc.com",
+  "messefrankfurt.com", "reedexpo.com",
 ]
 
 # 既是平台、也可能是买家本人的域名：直接背调其邮箱、裸域名或无路径官网首页时

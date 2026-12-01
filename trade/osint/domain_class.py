@@ -55,6 +55,14 @@ _FALLBACK_DOMAINS: dict[str, tuple[str, ...]] = {
         "ebay.com", "aliexpress.com", "etsy.com", "walmart.com",
         "mercadolibre.com", "shopee.com", "lazada.com",
         "ozon.ru", "wildberries.ru", "faire.com",
+        "taobao.com", "tmall.com", "jd.com", "hc360.com", "china.cn", "b2b.baidu.com",
+    ),
+    "official_registry": (
+        "gsxt.gov.cn", "creditchina.gov.cn", "chinatax.gov.cn",
+    ),
+    "trade_show": (
+        "cantonfair.org.cn", "ciie.org", "hktdc.com",
+        "messefrankfurt.com", "reedexpo.com",
     ),
     "dual_role_buyer": (
         "walmart.com",
@@ -126,6 +134,8 @@ CATEGORY_LABELS: dict[str, str] = {
     "reserved": "保留示例域名",
     "free_mail": "公共邮箱",
     "b2b_marketplace": "B2B 平台",
+    "official_registry": "官方公示",
+    "trade_show": "展会名录",
     "trade_data": "贸易数据站",
     "directory": "企业目录/黄页",
     "research_press": "研究报告/媒体",
@@ -492,6 +502,28 @@ def classify_domain_or_url(
             "inferred_store_name": store,
         }
 
+    # 6.1) 官方公示站（供人工核对，不作为企业官网）
+    matched_official = _matches_domain_suffix(host, domains_map["official_registry"])
+    if matched_official:
+        return {
+            "category": "official_registry",
+            "reason": "官方公示站，供人工核对，不是企业官网",
+            "domain": host,
+            "matched_base": matched_official,
+            "inferred_store_name": None,
+        }
+
+    # 6.2) 展会名录站
+    matched_show = _matches_domain_suffix(host, domains_map["trade_show"])
+    if matched_show:
+        return {
+            "category": "trade_show",
+            "reason": f"{host} 是展会名录网站，不代表目标公司独立官网",
+            "domain": host,
+            "matched_base": matched_show,
+            "inferred_store_name": None,
+        }
+
     # 7) 贸易/海关数据站
     matched_trade = _matches_domain_suffix(host, domains_map["trade_data"])
     if matched_trade:
@@ -575,6 +607,10 @@ def classify_urls_batch(
             collapsed = False
         elif norm_purpose == "supplier" and cat == "b2b_marketplace":
             label = "平台店铺"
+            group = "primary"
+            collapsed = False
+        elif norm_purpose == "supplier" and cat == "trade_show":
+            label = CATEGORY_LABELS["trade_show"]
             group = "primary"
             collapsed = False
         else:
