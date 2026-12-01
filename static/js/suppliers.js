@@ -428,6 +428,60 @@ function _spBuildExtractResultHtml(er) {
         + (failRows ? '<table class="sp-mini"><thead><tr><th>未处理 / 失败文件</th><th>原因</th></tr></thead><tbody>' + failRows + '</tbody></table>' : '');
 }
 
+function _spEffectiveScreening(scr) {
+    const covObj = (scr.coverage && typeof scr.coverage === 'object') ? scr.coverage : {};
+    const available = [];
+    const unavailable = [];
+    Object.keys(covObj).forEach(function (name) {
+        const info = covObj[name] || {};
+        const usable = Number(info.entries || 0) > 0 && !info.degraded;
+        if (usable) available.push(name);
+        else unavailable.push(name);
+    });
+    let derived = 'unavailable';
+    if (Object.keys(covObj).length && available.length === Object.keys(covObj).length) derived = 'ok';
+    else if (available.length > 0) derived = 'partial';
+    const rank = { ok: 0, partial: 1, unavailable: 2 };
+    const stored = (scr.status === 'partial' || scr.status === 'unavailable') ? scr.status : 'ok';
+    const status = rank[stored] > rank[derived] ? stored : derived;
+    return { status: status, available: available, unavailable: unavailable };
+}
+
+function _spScreeningHitsHtml(hits) {
+    return '<div style="margin-top:6px;">' + hits.map(function (h) {
+        const conf = h.confirmation === 'confirmed' ? '精确命中' : '疑似相近';
+        return '<div style="font-size:12px;padding:4px 6px;margin-bottom:4px;border-left:3px solid var(--danger,#c92a2a);background:rgba(201,42,42,.06);">'
+            + '<b>[' + esc(h.list || '') + ']</b> ' + esc(h.matched_value || '')
+            + ' <span class="sp-mut">（' + esc(conf) + '，需人工核对）</span></div>';
+    }).join('') + '</div>';
+}
+
+function _spScreeningConclusionHtml(eff, hits, covKeys) {
+    if (hits.length > 0) {
+        let html = _spScreeningHitsHtml(hits);
+        if (eff.status === 'partial' && eff.unavailable.length) {
+            html += '<div style="font-size:12px;padding:4px 0;">未就绪名单：'
+                + eff.unavailable.map(esc).join('、') + '</div>';
+        }
+        return html;
+    }
+    if (eff.status === 'unavailable') {
+        const listed = eff.unavailable.length
+            ? '（' + eff.unavailable.map(esc).join('、') + '未下载或已失效）'
+            : '';
+        return '<div style="font-size:12px;color:var(--danger,#c92a2a);padding:4px 0;">'
+            + '未能完成筛查：制裁名单暂不可用' + listed
+            + '，本次不构成「无命中」结论，请稍后点「重新筛查」或通过官方渠道人工复核。</div>';
+    }
+    if (eff.status === 'partial') {
+        return '<div style="font-size:12px;padding:4px 0;">在已就绪的名单（'
+            + eff.available.map(esc).join('、') + '）中未发现命中；'
+            + eff.unavailable.map(esc).join('、') + '未就绪，这部分不构成结论。</div>';
+    }
+    const covSummary = covKeys.length ? covKeys.map(esc).join(' / ') : '本地名单';
+    return '<div style="font-size:12px;padding:4px 0;">未发现命中（覆盖：' + covSummary + '）</div>';
+}
+
 function _spBuildScreeningSectionHtml(d) {
     let e2 = {};
     if (d && d.extra2) {
@@ -458,20 +512,8 @@ function _spBuildScreeningSectionHtml(d) {
         : '<span class="sp-mut">无名单覆盖信息</span>';
 
     const hits = Array.isArray(scr.hits) ? scr.hits : [];
-    let bodyHtml = '';
-    if (scr.status === 'unavailable') {
-        bodyHtml = '<div style="font-size:12px;color:var(--danger,#c92a2a);padding:4px 0;">筛查暂不可用，未能完成比对，请稍后重试。</div>';
-    } else if (hits.length > 0) {
-        bodyHtml = '<div style="margin-top:6px;">' + hits.map(function (h) {
-            const conf = h.confirmation === 'confirmed' ? '精确命中' : '疑似相近';
-            return '<div style="font-size:12px;padding:4px 6px;margin-bottom:4px;border-left:3px solid var(--danger,#c92a2a);background:rgba(201,42,42,.06);">'
-                + '<b>[' + esc(h.list || '') + ']</b> ' + esc(h.matched_value || '')
-                + ' <span class="sp-mut">（' + esc(conf) + '，需人工核对）</span></div>';
-        }).join('') + '</div>';
-    } else {
-        const covSummary = covKeys.length ? covKeys.map(esc).join(' / ') : '本地名单';
-        bodyHtml = '<div style="font-size:12px;padding:4px 0;">未发现命中（覆盖：' + covSummary + '）</div>';
-    }
+    const eff = _spEffectiveScreening(scr);
+    const bodyHtml = _spScreeningConclusionHtml(eff, hits, covKeys);
 
     const nameCovHtml = scr.name_coverage
         ? '<div class="sp-mut" style="font-size:11.5px;margin-top:4px;">' + esc(scr.name_coverage) + '</div>'

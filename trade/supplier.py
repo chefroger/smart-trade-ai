@@ -415,6 +415,58 @@ def update_supplier(supplier_id: int, company_id: int, **fields: Any) -> dict | 
         conn.close()
 
 
+_SCREEN_STATUS_RANK = {"ok": 0, "partial": 1, "unavailable": 2}
+
+
+def _list_coverage_usable(info: dict) -> bool:
+    """可用名单：有条目且未降级。空库、过期超过 7 天都不算可用。"""
+    return int(info.get("entries") or 0) > 0 and not bool(info.get("degraded"))
+
+
+def _classify_list_coverage(coverage: dict) -> tuple[str, list[str], list[str]]:
+    """按覆盖把筛查分成 ok / partial / unavailable，并列出可用与未就绪名单。"""
+    available: list[str] = []
+    unavailable: list[str] = []
+    for name, info in coverage.items():
+        if isinstance(info, dict) and _list_coverage_usable(info):
+            available.append(str(name))
+        else:
+            unavailable.append(str(name))
+    if coverage and len(available) == len(coverage):
+        status = "ok"
+    elif available:
+        status = "partial"
+    else:
+        status = "unavailable"
+    return status, available, unavailable
+
+
+def _screening_summary(
+    status: str,
+    available: list[str],
+    unavailable: list[str],
+    *,
+    has_hits: bool,
+) -> str:
+    """结论文案。无命中且名单未就绪时，明确写「不构成结论」，避免被读成无命中。"""
+    if has_hits:
+        if status == "partial" and unavailable:
+            return "未就绪名单：" + "、".join(unavailable)
+        return ""
+    if status == "unavailable":
+        paren = f"（{'、'.join(unavailable)}未下载或已失效）" if unavailable else ""
+        return (
+            f"未能完成筛查：制裁名单暂不可用{paren}，"
+            "本次不构成「无命中」结论，请稍后点「重新筛查」或通过官方渠道人工复核。"
+        )
+    if status == "partial":
+        return (
+            f"在已就绪的名单（{'、'.join(available)}）中未发现命中；"
+            f"{'、'.join(unavailable)}未就绪，这部分不构成结论。"
+        )
+    return ""
+
+
 def screen_supplier(company_id: int, supplier_id: int) -> dict | None:
     """离线制裁与 UFLPA 筛查：仅查本地库，不联网、不拦截、不改状态，结果写入 extra2.screening。"""
     import logging
@@ -487,13 +539,21 @@ def screen_supplier(company_id: int, supplier_id: int) -> dict | None:
             merged_hits.clear()
             coverage_summary = {}
 
+        derived, available_lists, unavailable_lists = _classify_list_coverage(coverage_summary)
+        if _SCREEN_STATUS_RANK.get(derived, 0) > _SCREEN_STATUS_RANK.get(status, 0):
+            status = derived
+        hits = sorted(merged_hits.values(), key=lambda x: x["score"], reverse=True)
         screening: dict[str, Any] = {
             "checked_at": _dt.now().strftime("%Y-%m-%d %H:%M:%S"),
             "status": status,
             "queries": queries,
             "risk_level": best_risk,
-            "hits": sorted(merged_hits.values(), key=lambda x: x["score"], reverse=True),
+            "hits": hits,
             "coverage": coverage_summary,
+            "unavailable_lists": unavailable_lists,
+            "summary": _screening_summary(
+                status, available_lists, unavailable_lists, has_hits=bool(hits),
+            ),
         }
         if not name_en:
             screening["name_coverage"] = "仅中文名，英文名单比对可能漏检"

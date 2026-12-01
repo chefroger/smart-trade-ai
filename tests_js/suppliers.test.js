@@ -389,7 +389,12 @@ test('W6：详情页合规筛查区块展示未发现命中文案（不含通过
         }),
     });
     assert.match(cleanHtml, /合规筛查/);
-    assert.match(cleanHtml, /未发现命中（覆盖：OFAC \/ UFLPA）/);
+    // UFLPA 已降级：按覆盖取更差的 partial，不再写不带限定的「未发现命中（覆盖：…）」
+    assert.match(cleanHtml, /已就绪的名单/);
+    assert.match(cleanHtml, /OFAC/);
+    assert.match(cleanHtml, /UFLPA/);
+    assert.match(cleanHtml, /不构成结论/);
+    assert.doesNotMatch(cleanHtml, /未发现命中（覆盖：/);
     assert.doesNotMatch(cleanHtml, /通过/);
     assert.doesNotMatch(cleanHtml, /安全/);
     assert.match(cleanHtml, /已降级/);
@@ -409,4 +414,81 @@ test('W6：详情页合规筛查区块展示未发现命中文案（不含通过
     assert.match(hitHtml, /\[UFLPA\]/);
     assert.match(hitHtml, /Example Co\./);
     assert.match(hitHtml, /精确命中/);
+    assert.doesNotMatch(hitHtml, /未就绪名单/);
+});
+
+test('F1：筛查区块按 unavailable / partial / ok / 旧数据四档渲染', () => {
+    const ui = loadSuppliersUi();
+    const lists = ['OFAC', 'OFAC_NS', 'CSL', 'UN', 'EU', 'UK', 'UFLPA'];
+    const allDown = {};
+    lists.forEach((name) => {
+        allDown[name] = { entries: 0, fetched_at: null, degraded: true };
+    });
+    const unavailableHtml = ui._spBuildScreeningSectionHtml({
+        extra2: {
+            screening: {
+                checked_at: '2026-12-01 08:00:00',
+                status: 'unavailable',
+                hits: [],
+                unavailable_lists: lists,
+                coverage: allDown,
+            },
+        },
+    });
+    assert.match(unavailableHtml, /未能完成筛查/);
+    assert.match(unavailableHtml, /不构成/);
+    assert.doesNotMatch(unavailableHtml, /未发现命中/);
+    assert.doesNotMatch(unavailableHtml.replace(/或通过官方渠道/g, ''), /通过/);
+    assert.doesNotMatch(unavailableHtml, /安全/);
+    lists.forEach((name) => assert.match(unavailableHtml, new RegExp(name)));
+
+    const partialCov = {};
+    lists.forEach((name) => {
+        partialCov[name] = name === 'UFLPA'
+            ? { entries: 0, fetched_at: null, degraded: true }
+            : { entries: 10, fetched_at: '2026-11-30', degraded: false };
+    });
+    const partialHtml = ui._spBuildScreeningSectionHtml({
+        extra2: {
+            screening: {
+                status: 'partial',
+                hits: [],
+                coverage: partialCov,
+            },
+        },
+    });
+    assert.match(partialHtml, /已就绪的名单/);
+    assert.match(partialHtml, /UFLPA/);
+    assert.match(partialHtml, /不构成结论/);
+
+    const okCov = {};
+    lists.forEach((name) => {
+        okCov[name] = { entries: 10, fetched_at: '2026-11-30', degraded: false };
+    });
+    const okHtml = ui._spBuildScreeningSectionHtml({
+        extra2: { screening: { status: 'ok', hits: [], coverage: okCov } },
+    });
+    assert.match(okHtml, /未发现命中（覆盖：OFAC \/ OFAC_NS \/ CSL \/ UN \/ EU \/ UK \/ UFLPA）/);
+    assert.doesNotMatch(okHtml, /未能完成筛查/);
+
+    const legacyHtml = ui._spBuildScreeningSectionHtml({
+        extra2: { screening: { status: 'ok', hits: [], coverage: allDown } },
+    });
+    assert.match(legacyHtml, /未能完成筛查/);
+    assert.doesNotMatch(legacyHtml, /未发现命中/);
+    assert.doesNotMatch(legacyHtml.replace(/或通过官方渠道/g, ''), /通过/);
+    assert.doesNotMatch(legacyHtml, /安全/);
+
+    const hitPartialHtml = ui._spBuildScreeningSectionHtml({
+        extra2: {
+            screening: {
+                status: 'ok',
+                hits: [{ list: 'OFAC', matched_value: 'Example Co.', confirmation: 'confirmed', score: 1 }],
+                coverage: partialCov,
+            },
+        },
+    });
+    assert.match(hitPartialHtml, /\[OFAC\]/);
+    assert.match(hitPartialHtml, /未就绪名单/);
+    assert.match(hitPartialHtml, /UFLPA/);
 });

@@ -645,6 +645,29 @@ def _parse_extra1_dict(raw: Any) -> dict[str, Any]:
 _CANDIDATE_SUPPLIER_TYPES = frozenset({"工厂", "贸易商", "工贸一体", "未知"})
 
 
+def _screening_notice_text(screening: dict | None) -> str:
+    """命中沿用人工核对文案；名单未就绪时附上未就绪名单，或改用不构成结论的提示。"""
+    if not isinstance(screening, dict):
+        return ""
+    hits = screening.get("hits") or []
+    status = str(screening.get("status") or "")
+    unavailable = [str(item) for item in (screening.get("unavailable_lists") or []) if str(item)]
+    if hits:
+        confirmed_lists = list(dict.fromkeys(
+            str(hit.get("list") or "") for hit in hits if hit.get("confirmation") == "confirmed"
+        ))
+        if confirmed_lists:
+            notice = f"疑似命中 {'、'.join(confirmed_lists)} ，需人工核对后再合作"
+        else:
+            notice = "名称相近，需人工核对"
+        if unavailable and status in {"partial", "unavailable"}:
+            notice += "。未就绪名单：" + "、".join(unavailable)
+        return notice
+    if status in {"partial", "unavailable"}:
+        return str(screening.get("summary") or "")
+    return ""
+
+
 def handle_supplier_candidate_save(args: dict[str, Any], **_kw) -> str:
     """受控写入：将国内找厂线索保存为候选供应商（两档去重 + 来源约束）。"""
     company_id = _bound_company()
@@ -821,17 +844,7 @@ def handle_supplier_candidate_save(args: dict[str, Any], **_kw) -> str:
 
         # W6：只在候选新建成功后执行离线制裁与 UFLPA 筛查（只警告、永不拦截）
         screening = supplier_mod.screen_supplier(company_id, int(created["id"]))
-        screening_notice = ""
-        if isinstance(screening, dict):
-            hits = screening.get("hits") or []
-            if hits:
-                confirmed_lists = list(dict.fromkeys(
-                    str(h.get("list") or "") for h in hits if h.get("confirmation") == "confirmed"
-                ))
-                if confirmed_lists:
-                    screening_notice = f"疑似命中 {'、'.join(confirmed_lists)} ，需人工核对后再合作"
-                else:
-                    screening_notice = "名称相近，需人工核对"
+        screening_notice = _screening_notice_text(screening if isinstance(screening, dict) else None)
 
         res: dict[str, Any] = {
             "created": True,

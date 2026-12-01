@@ -24,7 +24,7 @@ from trade.api import deps as deps_mod
 from trade.api import router as trade_router
 from trade.hermes_chat_memory_plugin import tools as plugin_tools
 from trade.osint.sanctions import store as sanctions_store
-from trade.osint.sanctions.sources import ParsedList, Source
+from trade.osint.sanctions.sources import SOURCES, ParsedList, Source
 
 
 @pytest.fixture
@@ -88,6 +88,37 @@ def _seed_uflpa_entry(entity_name: str = "Example Forced Labor Co., Ltd.") -> No
         conn.close()
 
 
+def _seed_ready_lists(names: set[str] | None = None, entity: str = "Unrelated Healthy Entity Ltd.") -> None:
+    """把指定名单灌成「有条目且未过期」。names 为空则灌全部。"""
+    conn = sanctions_store._connect(write=True)
+    try:
+        sanctions_store.ensure_writable_db(conn)
+        for src in SOURCES:
+            if names is not None and src.name not in names:
+                continue
+            parsed = ParsedList(
+                label=src.label,
+                source_url=src.urls[0],
+                primary=1,
+                aliases=0,
+                rows_total=1,
+                rows=[(entity, "", "entity")],
+            )
+            sanctions_store.save_list(conn, src, parsed)
+        sanctions_store.rebuild_fts(conn)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _save_candidate(cid: int, name: str, name_en: str = "") -> dict:
+    payload: dict = {"name": name}
+    if name_en:
+        payload["name_en"] = name_en
+    with agent_context.bind_company(company_id=cid):
+        return json.loads(plugin_tools.handle_supplier_candidate_save(payload))
+
+
 def test_candidate_save_hits_uflpa_warns_without_blocking(env):
     """W6：命中 UFLPA 时候选入库照常成功、状态仍为「候选」、返回人工核对提示。"""
     _seed_uflpa_entry("Example Forced Labor Co., Ltd.")
@@ -121,7 +152,8 @@ def test_candidate_save_degrades_when_check_sanctions_raises(env, monkeypatch):
     res = json.loads(raw)
     assert res["created"] is True
     assert res["screening"]["status"] == "unavailable"
-    assert "通过" not in raw
+    # F1 文案含「或通过官方渠道」，去掉这句固定用语后仍不得把筛查说成「通过」。
+    assert "通过" not in raw.replace("或通过官方渠道", "")
 
 
 def test_manual_create_csv_and_rename_do_not_trigger_screening(env, monkeypatch):
@@ -169,14 +201,15 @@ def test_screening_is_completely_offline(env, monkeypatch):
             "name_en": "Sample Polysilicon Holdings Ltd.",
         }))
     assert res["created"] is True
-    assert res["screening"]["status"] == "ok"
+    # 只灌了 UFLPA，其余 6 份为空：F1 起这是 partial，不再当成无命中的 ok。
+    assert res["screening"]["status"] == "partial"
 
     r_screen = env["client"].post(
         f"/api/trade/suppliers/{res['supplier_id']}/screen",
         headers=env["headers"](cid),
     )
     assert r_screen.status_code == 200
-    assert r_screen.json()["screening"]["status"] == "ok"
+    assert r_screen.json()["screening"]["status"] == "partial"
 
 
 def test_edit_supplier_payload_preserves_extra2_screening(env, monkeypatch):
@@ -211,3 +244,71 @@ def test_screen_endpoint_blocked_in_trial_mode(env, monkeypatch):
         headers=env["headers"](cid),
     )
     assert resp.status_code == 402
+
+
+def test_screen_all_lists_unavailable_not_reported_as_no_hit(env):
+    """F1：名单库为空时不得报无命中，status=unavailable 且列出 7 份名单。"""
+    cid = env["co"]["id"]
+    res = _save_candidate(cid, "某测试厂", "Test Factory Co., Ltd.")
+    scr = res["screening"]
+    assert res["created"] is True
+    assert res["supplier"]["status"] == "候选"
+    assert scr["status"] == "unavailable"
+    assert sorted(scr["unavailable_lists"]) == sorted(src.name for src in SOURCES)
+    assert len(scr["unavailable_lists"]) == 7
+    notice = res["screening_notice"]
+    assert "不构成" in notice
+    assert "未能完成筛查" in notice
+    assert "未发现命中" not in notice
+    assert "通过" not in notice.replace("或通过官方渠道", "")
+    assert "安全" not in notice
+
+
+def test_screen_partial_lists_reports_partial(env):
+    """F1：只有 UFLPA 不可用时 status=partial，并点名未就绪名单。"""
+    ready = {src.name for src in SOURCES if src.name != "UFLPA"}
+    _seed_ready_lists(ready)
+    cid = env["co"]["id"]
+    res = _save_candidate(cid, "部分名单测试厂", "Partial Lists Factory Ltd.")
+    scr = res["screening"]
+    assert scr["status"] == "partial"
+    assert scr["unavailable_lists"] == ["UFLPA"]
+    notice = res["screening_notice"]
+    assert "UFLPA" in notice
+    assert "不构成" in notice
+    assert scr["hits"] == []
+
+
+def test_screen_all_lists_ready_no_hit_omits_notice(env):
+    """F1：7 份都可用且无命中时 status=ok，不返回 screening_notice。"""
+    _seed_ready_lists()
+    cid = env["co"]["id"]
+    res = _save_candidate(cid, "名单齐全测试厂", "Fully Covered Factory Ltd.")
+    assert res["screening"]["status"] == "ok"
+    assert res["screening"]["unavailable_lists"] == []
+    assert "screening_notice" not in res
+
+
+def test_screen_partial_hit_notice_names_unready_lists(env):
+    """F1：有命中且部分名单未就绪时，notice 保留人工核对并附上未就绪名单。"""
+    ready = {src.name for src in SOURCES if src.name != "UK"}
+    _seed_ready_lists(ready, entity="Unrelated Healthy Entity Ltd.")
+    _seed_uflpa_entry("Example Forced Labor Co., Ltd.")
+    cid = env["co"]["id"]
+    res = _save_candidate(cid, "命中且部分名单厂", "Example Forced Labor Co., Ltd.")
+    assert res["screening"]["status"] == "partial"
+    assert res["screening"]["unavailable_lists"] == ["UK"]
+    assert any(h["confirmation"] == "confirmed" for h in res["screening"]["hits"])
+    notice = res["screening_notice"]
+    assert "人工核对" in notice
+    assert "UK" in notice
+    assert "未就绪" in notice
+
+
+def test_candidate_save_returns_notice_when_unavailable(env):
+    """F1：候选入库在名单不可用时仍建档，并带回「不构成」提示。"""
+    cid = env["co"]["id"]
+    res = _save_candidate(cid, "空库提示测试厂")
+    assert res["created"] is True
+    assert res["screening"]["status"] == "unavailable"
+    assert "不构成" in res["screening_notice"]
