@@ -50,6 +50,7 @@ ALLOWED_HOSTS = frozenset({
     "scsanctions.un.org",
     "webgate.ec.europa.eu",
     "sanctionslist.fcdo.gov.uk",
+    "www.dhs.gov",
 })
 
 # 官方站点的已知跨主机跳转：入口主机 → ((目标**确切主机**, 路径前缀), ...)。
@@ -123,6 +124,10 @@ SOURCES: tuple[Source, ...] = (
     Source(
         "UK", "英国制裁名单", "uk",
         ("https://sanctionslist.fcdo.gov.uk/docs/UK-Sanctions-List.csv",),
+    ),
+    Source(
+        "UFLPA", "美国 DHS UFLPA 实体清单", "uflpa",
+        ("https://www.dhs.gov/uflpa-entity-list",),
     ),
 )
 
@@ -293,6 +298,8 @@ def parse_source(source: Source, payloads: list[bytes]) -> ParsedList:
     if source.kind == "uk":
         with _large_csv_fields():
             return _parse_uk(source, text)
+    if source.kind == "uflpa":
+        return _parse_uflpa(source, text)
     raise ValueError(f"未知名单类型: {source.kind}")
 
 
@@ -515,4 +522,97 @@ def _parse_uk(source: Source, text: str) -> ParsedList:
     return ParsedList(
         label=source.label, source_url=source.urls[0],
         primary=len(rows) - aliases, aliases=aliases, rows_total=rows_total, rows=rows,
+    )
+
+
+def _parse_uflpa(source: Source, text: str) -> ParsedList:
+    """DHS UFLPA HTML 表格解析：提取首列实体主名与括号内别名。"""
+    import html as _html
+    import re as _re
+    from html.parser import HTMLParser
+
+    class _TableParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.in_table = False
+            self.in_tr = False
+            self.in_td = False
+            self.cur_cell: list[str] = []
+            self.cur_row: list[str] = []
+            self.rows: list[list[str]] = []
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            t = tag.lower()
+            if t == "table":
+                self.in_table = True
+            elif t == "tr" and self.in_table:
+                self.in_tr = True
+                self.cur_row = []
+            elif t == "td" and self.in_tr:
+                self.in_td = True
+                self.cur_cell = []
+
+        def handle_endtag(self, tag: str) -> None:
+            t = tag.lower()
+            if t == "td" and self.in_td:
+                self.in_td = False
+                cell_text = _re.sub(r"\s+", " ", _html.unescape("".join(self.cur_cell))).strip()
+                self.cur_row.append(cell_text)
+            elif t == "tr" and self.in_tr:
+                self.in_tr = False
+                if self.cur_row:
+                    self.rows.append(self.cur_row)
+            elif t == "table":
+                self.in_table = False
+
+        def handle_data(self, data: str) -> None:
+            if self.in_td:
+                self.cur_cell.append(data)
+
+    parser = _TableParser()
+    parser.feed(text)
+    parser.close()
+
+    alias_block_re = _re.compile(
+        r"\(\s*(?:also\s+known\s+as|formerly\s+known\s+as|a\.k\.a\.?|f\.k\.a\.?|"
+        r"including[^)]*?aliases?[:：]?)\s*([^)]+)\)",
+        _re.IGNORECASE,
+    )
+
+    rows: list[tuple[str, str, str]] = []
+    primary = 0
+    aliases = 0
+    rows_total = 0
+
+    for cells in parser.rows:
+        raw_name = (cells[0] if cells else "").strip()
+        if not raw_name:
+            continue
+        rows_total += 1
+        alias_list: list[str] = []
+        for m in alias_block_re.finditer(raw_name):
+            chunk = m.group(1).strip()
+            for part in _re.split(r";|\band\b", chunk, flags=_re.IGNORECASE):
+                cleaned = part.strip(" \t\r\n,.;:\"'")
+                if cleaned:
+                    alias_list.append(cleaned)
+
+        main_name = alias_block_re.sub("", raw_name)
+        main_name = _re.sub(r"\s+", " ", main_name).strip()
+        if not main_name:
+            continue
+        rows.append((main_name, "China", "entity"))
+        primary += 1
+        for al in alias_list:
+            if al.casefold() != main_name.casefold():
+                rows.append((al, "China", "entity"))
+                aliases += 1
+
+    return ParsedList(
+        label=source.label,
+        source_url=source.urls[0],
+        primary=primary,
+        aliases=aliases,
+        rows_total=rows_total,
+        rows=rows,
     )

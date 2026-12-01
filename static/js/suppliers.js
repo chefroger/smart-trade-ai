@@ -427,6 +427,64 @@ function _spBuildExtractResultHtml(er) {
         + ' <button type="button" class="sp-lnk" id="sp-go-drafts-btn">前往确认区审核 →</button></div>'
         + (failRows ? '<table class="sp-mini"><thead><tr><th>未处理 / 失败文件</th><th>原因</th></tr></thead><tbody>' + failRows + '</tbody></table>' : '');
 }
+
+function _spBuildScreeningSectionHtml(d) {
+    let e2 = {};
+    if (d && d.extra2) {
+        if (typeof d.extra2 === 'string') {
+            try { e2 = JSON.parse(d.extra2) || {}; } catch (_err) { e2 = {}; }
+        } else if (typeof d.extra2 === 'object') {
+            e2 = d.extra2;
+        }
+    }
+    const scr = e2.screening;
+    const btnHtml = '<button type="button" class="btn" id="sp-rescreen-btn">重新筛查</button>';
+    if (!scr || typeof scr !== 'object') {
+        return '<div class="sp-sec"><div class="sp-sec-h"><span class="t">合规筛查</span>'
+            + '<div class="acts">' + btnHtml + '</div></div>'
+            + '<div class="sp-mut" style="font-size:12px;padding:6px 0;">尚未执行合规筛查</div></div>';
+    }
+    const covObj = (scr.coverage && typeof scr.coverage === 'object') ? scr.coverage : {};
+    const covKeys = Object.keys(covObj);
+    const covHtml = covKeys.length
+        ? covKeys.map(function (k) {
+            const info = covObj[k] || {};
+            const ent = info.entries != null ? String(info.entries) + ' 条' : '0 条';
+            const dt = info.fetched_at ? String(info.fetched_at).slice(0, 10) : '未更新';
+            const style = info.degraded ? 'color:var(--danger,#c92a2a);font-weight:600;' : '';
+            const degTag = info.degraded ? '（已降级）' : '';
+            return '<span style="margin-right:8px;' + style + '">' + esc(k) + '（' + esc(ent) + ' · ' + esc(dt) + esc(degTag) + '）</span>';
+        }).join('')
+        : '<span class="sp-mut">无名单覆盖信息</span>';
+
+    const hits = Array.isArray(scr.hits) ? scr.hits : [];
+    let bodyHtml = '';
+    if (scr.status === 'unavailable') {
+        bodyHtml = '<div style="font-size:12px;color:var(--danger,#c92a2a);padding:4px 0;">筛查暂不可用，未能完成比对，请稍后重试。</div>';
+    } else if (hits.length > 0) {
+        bodyHtml = '<div style="margin-top:6px;">' + hits.map(function (h) {
+            const conf = h.confirmation === 'confirmed' ? '精确命中' : '疑似相近';
+            return '<div style="font-size:12px;padding:4px 6px;margin-bottom:4px;border-left:3px solid var(--danger,#c92a2a);background:rgba(201,42,42,.06);">'
+                + '<b>[' + esc(h.list || '') + ']</b> ' + esc(h.matched_value || '')
+                + ' <span class="sp-mut">（' + esc(conf) + '，需人工核对）</span></div>';
+        }).join('') + '</div>';
+    } else {
+        const covSummary = covKeys.length ? covKeys.map(esc).join(' / ') : '本地名单';
+        bodyHtml = '<div style="font-size:12px;padding:4px 0;">未发现命中（覆盖：' + covSummary + '）</div>';
+    }
+
+    const nameCovHtml = scr.name_coverage
+        ? '<div class="sp-mut" style="font-size:11.5px;margin-top:4px;">' + esc(scr.name_coverage) + '</div>'
+        : '';
+
+    return '<div class="sp-sec"><div class="sp-sec-h"><span class="t">合规筛查</span>'
+        + '<div class="acts">' + btnHtml + '</div></div>'
+        + '<div class="sp-kv">'
+        + '<div class="k">筛查时间</div><div class="v">' + esc(scr.checked_at || '—') + '</div>'
+        + '<div class="k">名单覆盖</div><div class="v">' + covHtml + '</div>'
+        + '</div>'
+        + bodyHtml + nameCovHtml + '</div>';
+}
 // #endregion suppliers-ui
 
 function renderSuppliersViewInto(container) {
@@ -708,6 +766,7 @@ function _spRenderDetail(body, d) {
         + '<div class="k">来源</div><div class="v">' + esc(d.source || '—') + '</div>'
         + '<div class="k">备注</div><div class="v">' + esc(d.note || '—') + '</div>'
         + '</div></div>'
+        + _spBuildScreeningSectionHtml(d)
         + '<div class="sp-sec"><div class="sp-sec-h"><span class="t">联系人（' + esc(String((d.contacts || []).length)) + '）</span>'
         + '<div class="acts"><button type="button" class="btn" id="sp-add-contact-btn">+ 新增联系人</button></div></div>'
         + contactsHtml + '</div>'
@@ -729,6 +788,15 @@ function _spRenderDetail(body, d) {
     });
     body.querySelector('#sp-edit-sup-btn').addEventListener('click', function () { _spOpenSupplierModal(d); });
     body.querySelector('#sp-del-sup-btn').addEventListener('click', function () { _spOpenDeleteSupplierModal(d); });
+    const rescreenBtn = body.querySelector('#sp-rescreen-btn');
+    if (rescreenBtn) {
+        rescreenBtn.addEventListener('click', async function () {
+            rescreenBtn.disabled = true;
+            const res = await api('POST', '/api/trade/suppliers/' + d.id + '/screen');
+            rescreenBtn.disabled = false;
+            if (res) _spOpenDetail(d.id);
+        });
+    }
     body.querySelector('#sp-add-contact-btn').addEventListener('click', function () { _spOpenContactModal(d.id, null); });
     body.querySelector('#sp-add-prod-btn').addEventListener('click', function () { _spOpenProductModal(d.id, null); });
     body.querySelector('#sp-add-quote-btn').addEventListener('click', function () { _spOpenQuoteModal(d.id, null); });

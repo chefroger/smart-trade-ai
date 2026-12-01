@@ -721,3 +721,48 @@ class TestRefreshSafety:
             assert "ACME TRADING" in names
         finally:
             conn.close()
+
+
+class TestUflpaSource:
+    """W6：DHS UFLPA HTML 解析与结构变更降级保留旧数据。"""
+
+    def test_uflpa_parses_primary_and_aliases(self):
+        parsed = _parse(_source("UFLPA", "uflpa", ("uflpa_sample.html",)))
+        names = [row[0] for row in parsed.rows]
+        assert parsed.primary == 2
+        assert parsed.aliases == 2
+        assert "Example Forced Labor Co., Ltd." in names
+        assert "Example Textile Mill" in names
+        assert "EFL Group" in names
+        assert "Sample Polysilicon Holdings Ltd." in names
+
+    def test_uflpa_broken_html_marks_degraded_without_clearing_old_data(self, sanctions_db):
+        from trade.osint.sanctions import loader, store
+
+        src = Source("UFLPA", "美国 DHS UFLPA 实体清单", "uflpa", ("https://www.dhs.gov/uflpa-entity-list",))
+        good = parse_source(src, [(FIX / "uflpa_sample.html").read_bytes()])
+        conn = store._connect(write=True)
+        try:
+            store.ensure_writable_db(conn)
+            store.save_list(conn, src, good)
+            store.rebuild_fts(conn)
+            conn.commit()
+        finally:
+            conn.close()
+
+        # 结构变化导致解析出 0 条时，refresh_all 保留旧数据并记失败
+        broken_parsed = parse_source(src, [b"<html><body><p>changed layout</p></body></html>"])
+        assert broken_parsed.primary == 0
+        res = loader.refresh_all(
+            sources=(src,),
+            fetch=lambda _s: broken_parsed,
+            skip_fresh=False,
+        )
+        assert res["UFLPA"]["ok"] is False
+
+        conn2 = store._connect(write=False)
+        try:
+            row = conn2.execute("SELECT entries FROM lists WHERE name = 'UFLPA'").fetchone()
+            assert row is not None and row["entries"] == 2
+        finally:
+            conn2.close()

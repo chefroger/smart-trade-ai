@@ -415,6 +415,102 @@ def update_supplier(supplier_id: int, company_id: int, **fields: Any) -> dict | 
         conn.close()
 
 
+def screen_supplier(company_id: int, supplier_id: int) -> dict | None:
+    """离线制裁与 UFLPA 筛查：仅查本地库，不联网、不拦截、不改状态，结果写入 extra2.screening。"""
+    import logging
+    from datetime import datetime as _dt
+
+    conn = get_connection()
+    try:
+        sup = _check_supplier_belongs(conn, supplier_id, company_id)
+        if not sup:
+            return None
+
+        name = _norm_text(sup.get("name"))
+        try:
+            e1 = json.loads(sup.get("extra1") or "{}")
+            if not isinstance(e1, dict):
+                e1 = {}
+        except Exception:
+            e1 = {}
+        try:
+            e2 = json.loads(sup.get("extra2") or "{}")
+            if not isinstance(e2, dict):
+                e2 = {}
+        except Exception:
+            e2 = {}
+
+        name_en = _norm_text(e1.get("name_en"))
+        queries = [q for q in dict.fromkeys([name, name_en]) if q]
+
+        risk_rank = {"none": 0, "low": 1, "medium": 2, "high": 3}
+        best_risk = "none"
+        merged_hits: dict[tuple[str, str, str], dict] = {}
+        coverage_summary: dict[str, dict] = {}
+        status = "ok"
+
+        try:
+            from trade.osint.sanctions import check_sanctions
+
+            for q in queries:
+                res = check_sanctions(q)
+                r_level = str(res.get("risk_level") or "none")
+                if risk_rank.get(r_level, 0) > risk_rank.get(best_risk, 0):
+                    best_risk = r_level
+                for h in res.get("hits") or []:
+                    key = (
+                        str(h.get("list") or ""),
+                        str(h.get("matched_value") or ""),
+                        str(h.get("confirmation") or ""),
+                    )
+                    prev = merged_hits.get(key)
+                    score = float(h.get("score") or 0.0)
+                    if prev is None or score > float(prev.get("score") or 0.0):
+                        merged_hits[key] = {
+                            "list": key[0],
+                            "matched_value": key[1],
+                            "confirmation": key[2],
+                            "score": score,
+                        }
+                raw_lists = (res.get("coverage") or {}).get("lists") or {}
+                if raw_lists and not coverage_summary:
+                    for lst_name, info in raw_lists.items():
+                        coverage_summary[lst_name] = {
+                            "entries": int(info.get("entries") or 0),
+                            "fetched_at": info.get("fetched_at"),
+                            "degraded": bool(info.get("degraded")),
+                        }
+        except Exception as exc:  # noqa: BLE001 —— 筛查异常只降级，绝不阻断入库/主流程
+            logging.getLogger(__name__).warning("screen_supplier failed for %s: %s", supplier_id, exc)
+            status = "unavailable"
+            best_risk = "none"
+            merged_hits.clear()
+            coverage_summary = {}
+
+        screening: dict[str, Any] = {
+            "checked_at": _dt.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "status": status,
+            "queries": queries,
+            "risk_level": best_risk,
+            "hits": sorted(merged_hits.values(), key=lambda x: x["score"], reverse=True),
+            "coverage": coverage_summary,
+        }
+        if not name_en:
+            screening["name_coverage"] = "仅中文名，英文名单比对可能漏检"
+
+        # 合并写入 extra2，保留其他已有键
+        e2["screening"] = screening
+        conn.execute(
+            "UPDATE suppliers SET extra2 = ?, updated_at = datetime('now', 'localtime') "
+            "WHERE id = ? AND company_id = ?",
+            (json.dumps(e2, ensure_ascii=False), supplier_id, company_id),
+        )
+        conn.commit()
+        return screening
+    finally:
+        conn.close()
+
+
 def delete_supplier(supplier_id: int, company_id: int) -> bool:
     """删除供应商（外键级联删除联系人、能力、报价）；不存在或跨公司返回 False。"""
     conn = get_connection()

@@ -19,7 +19,7 @@ from pathlib import Path
 # 冒烟目标（S10）：覆盖全部名单。OFAC 与 UN 历史上都 302 到官方 CDN
 # （审计 P0-A 的触发点）；EU / UK / CSL 也要查 —— EU 返回 500 时现有
 # 只测两份的冒烟完全看不出来。
-TARGETS = ("OFAC", "OFAC_NS", "CSL", "UN", "EU", "UK")
+TARGETS = ("OFAC", "OFAC_NS", "CSL", "UN", "EU", "UK", "UFLPA")
 
 
 def main() -> int:

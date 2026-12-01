@@ -482,7 +482,8 @@ SUPPLIER_CANDIDATE_SAVE_SCHEMA = _schema(
     "（status='候选'，source='china-leads'）。"
     "入库前必须先将候选名单给用户确认，用户未明确同意前不得调用。"
     "同公司已有同名供应商时不重复新建，直接返回既有 supplier_id；"
-    "返回 possible_duplicates 时，必须把名单交给用户选择，不得自己带 force_new 重试。"
+    "返回 possible_duplicates 时，必须把名单交给用户选择，不得自己带 force_new 重试；"
+    "若返回 screening_notice，必须把该提示原样转告用户。"
     + _SUPPLIER_INTERNAL_NOTICE,
     {
         "name": _str("供应商全称（必填）"),
@@ -818,13 +819,30 @@ def handle_supplier_candidate_save(args: dict[str, Any], **_kw) -> str:
                 is_primary=1,
             )
 
+        # W6：只在候选新建成功后执行离线制裁与 UFLPA 筛查（只警告、永不拦截）
+        screening = supplier_mod.screen_supplier(company_id, int(created["id"]))
+        screening_notice = ""
+        if isinstance(screening, dict):
+            hits = screening.get("hits") or []
+            if hits:
+                confirmed_lists = list(dict.fromkeys(
+                    str(h.get("list") or "") for h in hits if h.get("confirmation") == "confirmed"
+                ))
+                if confirmed_lists:
+                    screening_notice = f"疑似命中 {'、'.join(confirmed_lists)} ，需人工核对后再合作"
+                else:
+                    screening_notice = "名称相近，需人工核对"
+
         res: dict[str, Any] = {
             "created": True,
             "already_exists": False,
             "supplier_id": created["id"],
             "supplier": created,
             "contact": created_contact,
+            "screening": screening,
         }
+        if screening_notice:
+            res["screening_notice"] = screening_notice
         if contact_skipped_reason:
             res["contact_skipped_reason"] = contact_skipped_reason
         if dropped_evidence_count:

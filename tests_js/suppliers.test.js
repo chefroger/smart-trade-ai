@@ -12,7 +12,7 @@ function loadSuppliersUi() {
     const esc = (s) => String(s || '').replace(/[&<>"']/g, (ch) => escMap[ch]);
     return loadRegion(
         'suppliers-ui',
-        '{ _spBuildDirectoryRowsHtml, _spBuildCompareGroupsHtml, _spFormatSelfProduced, _spFormatPriceCell, _spFormatQuotedAt, _spBuildRfqRowsHtml, _spBuildRfqResponsesHtml, _spFormatRfqStatus, _spBuildPoRowsHtml, _spFormatCutoffBadge, _spBuildConsolidationCardsHtml, _spBuildPoolRowsHtml, _spBuildDeliveryAlertsBriefHtml, _spBuildOrderLinkedPosHtml, _spFormatExtractError, _spBuildExtractResultHtml }',
+        '{ _spBuildDirectoryRowsHtml, _spBuildCompareGroupsHtml, _spBuildScreeningSectionHtml, _spFormatSelfProduced, _spFormatPriceCell, _spFormatQuotedAt, _spBuildRfqRowsHtml, _spBuildRfqResponsesHtml, _spFormatRfqStatus, _spBuildPoRowsHtml, _spFormatCutoffBadge, _spBuildConsolidationCardsHtml, _spBuildPoolRowsHtml, _spBuildDeliveryAlertsBriefHtml, _spBuildOrderLinkedPosHtml, _spFormatExtractError, _spBuildExtractResultHtml }',
         { esc },
     );
 }
@@ -370,4 +370,43 @@ test('工单 #5：AI 抽取复用 TradeWait 长任务等待组件，结束后销
     assert.match(SRC, /TradeWait\.mount\(host,\s*\{[\s\S]*?mode:\s*'task'/, '必须复用 TradeWait(mode=task)');
     assert.match(SRC, /\/api\/trade\/suppliers\/extract\/jobs/, '应通过后台抽取作业接口获取真实进度');
     assert.match(SRC, /_spState\.extractWait\.destroy\(\)/, '结束后必须销毁并移除等待组件');
+});
+
+test('W6：详情页合规筛查区块展示未发现命中文案（不含通过/安全）、命中与降级标红', () => {
+    const ui = loadSuppliersUi();
+    const cleanHtml = ui._spBuildScreeningSectionHtml({
+        id: 1,
+        extra2: JSON.stringify({
+            screening: {
+                checked_at: '2026-12-01 08:00:00',
+                status: 'ok',
+                hits: [],
+                coverage: {
+                    OFAC: { entries: 100, fetched_at: '2026-11-30', degraded: false },
+                    UFLPA: { entries: 0, fetched_at: null, degraded: true },
+                },
+            },
+        }),
+    });
+    assert.match(cleanHtml, /合规筛查/);
+    assert.match(cleanHtml, /未发现命中（覆盖：OFAC \/ UFLPA）/);
+    assert.doesNotMatch(cleanHtml, /通过/);
+    assert.doesNotMatch(cleanHtml, /安全/);
+    assert.match(cleanHtml, /已降级/);
+    assert.match(cleanHtml, /sp-rescreen-btn/);
+
+    const hitHtml = ui._spBuildScreeningSectionHtml({
+        id: 2,
+        extra2: {
+            screening: {
+                checked_at: '2026-12-01 08:00:00',
+                status: 'ok',
+                hits: [{ list: 'UFLPA', matched_value: 'Example Co.', confirmation: 'confirmed', score: 1.0 }],
+                coverage: { UFLPA: { entries: 50, fetched_at: '2026-11-30', degraded: false } },
+            },
+        },
+    });
+    assert.match(hitHtml, /\[UFLPA\]/);
+    assert.match(hitHtml, /Example Co\./);
+    assert.match(hitHtml, /精确命中/);
 });

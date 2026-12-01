@@ -269,6 +269,18 @@ def create_supplier_api(
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@router.post("/suppliers/{supplier_id}/screen")
+def screen_supplier_api(
+    supplier_id: int,
+    cid: int = Depends(require_company),
+):
+    """手动重新执行离线制裁与 UFLPA 筛查（不自动触发，不联网）。"""
+    res = supplier_mod.screen_supplier(cid, supplier_id)
+    if res is None:
+        raise HTTPException(status_code=404, detail="供应商不存在")
+    return {"screening": res}
+
+
 @router.get("/suppliers/template")
 def download_supplier_template():
     """下载供应商 CSV 导入模板。"""
