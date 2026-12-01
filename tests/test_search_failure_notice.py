@@ -21,8 +21,9 @@ def test_classify_tool_outcome_cases():
     assert classify_tool_outcome("web_search", json.dumps({"success": True, "partial": True, "results": []})) == "partial"
     # Tavily 兜底成功（带 fallback_from）→ 算 ok，不提示
     assert classify_tool_outcome("web_search", json.dumps({"fallback_from": "deepseek", "results": [{"url": "https://b.com"}]})) == "ok"
-    # web_extract 部分条目带 error → partial
+    # web_extract 部分条目带 error → partial；全部条目带 error → failed
     assert classify_tool_outcome("web_extract", json.dumps({"results": [{"url": "https://a.com"}, {"url": "https://b.com", "error": "403"}]})) == "partial"
+    assert classify_tool_outcome("web_extract", json.dumps({"results": [{"url": "https://b.com", "error": "403"}]})) == "failed"
     # 空结果 → failed
     assert classify_tool_outcome("web_search", "") == "failed"
     assert classify_tool_outcome("web_search", None) == "failed"
@@ -46,10 +47,21 @@ def test_ensure_search_failure_notice_behavior():
     t_fail.on_complete("web_search", {"query": "q3"}, json.dumps({"success": True, "partial": True}))
     t_fail.on_complete("web_extract", {"url": "u1"}, json.dumps({"success": False, "error": "timeout"}))
     out = _ensure_search_failure_notice("结论如下", t_fail)
-    assert out.startswith("【联网搜索】本轮 web_search 失败 1/3 次、部分超时 1 次；web_extract 失败 1/1 次。")
+    assert out.startswith("【联网搜索】本轮 web_search 失败 1/3 次、部分超时 1 次；web_extract 失败 1/1 次、部分失败 0 次。")
     assert out.endswith("\n\n结论如下")
     for forbidden in ("费用", "额度", "上限"):
         assert forbidden not in out
+
+    # 仅 web_extract 部分失败时，文案必须体现部分失败次数而非全 0
+    t_we_partial = CompletedToolTracker()
+    t_we_partial.on_complete("web_search", {"query": "q1"}, json.dumps({"success": True}))
+    t_we_partial.on_complete(
+        "web_extract",
+        {"urls": ["u1", "u2"]},
+        json.dumps({"results": [{"url": "u1"}, {"url": "u2", "error": "403"}]}),
+    )
+    out_partial = _ensure_search_failure_notice("正文", t_we_partial)
+    assert "web_extract 失败 0/1 次、部分失败 1 次" in out_partial
 
 
 def test_hard_timeout_call_not_double_counted():

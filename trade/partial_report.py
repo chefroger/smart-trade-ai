@@ -116,7 +116,12 @@ def classify_tool_outcome(name: str, result: Any) -> str:
         if parsed.get("partial") is True:
             return "partial"
         if tool_name == "web_extract" and isinstance(parsed.get("results"), list):
-            if any(isinstance(item, dict) and item.get("error") for item in parsed["results"]):
+            items = [item for item in parsed["results"] if isinstance(item, dict)]
+            err_count = sum(1 for item in items if item.get("error"))
+            # 全部条目都报错时判为 failed；仅部分条目报错判为 partial
+            if items and err_count == len(items):
+                return "failed"
+            if err_count > 0:
                 return "partial"
         return "ok"
 

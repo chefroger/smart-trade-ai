@@ -137,7 +137,7 @@ include = ["trade", "trade.*"]
 
 # Include skills as package data so post_install can read them
 [tool.setuptools.package-data]
-trade = ["py.typed", "pricing.toml"]
+trade = ["py.typed", "pricing.toml", "data/*.toml"]
 "trade.osint" = ["data/*.toml"]
 # chat-memory 插件的 manifest 是数据文件，必须显式声明 —— 否则 wheel 里缺 plugin.yaml，
 # 而 sync_chat_memory_plugin() 是靠"整个目录的文件 hash 集合是否相等"判断要不要重写的，

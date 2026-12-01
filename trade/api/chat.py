@@ -344,7 +344,8 @@ def _ensure_search_failure_notice(response: str, tools: CompletedToolTracker) ->
         return response
     notice = (
         f"【联网搜索】本轮 web_search 失败 {ws_failed}/{int(ws.get('calls') or 0)} 次、"
-        f"部分超时 {ws_partial} 次；web_extract 失败 {we_failed}/{int(we.get('calls') or 0)} 次。"
+        f"部分超时 {ws_partial} 次；web_extract 失败 {we_failed}/{int(we.get('calls') or 0)} 次、"
+        f"部分失败 {we_partial} 次。"
         "以下结论可能缺少网上来源，请以带链接的条目为准。"
     )
     return f"{notice}\n\n{response}" if response else notice

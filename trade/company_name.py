@@ -11,6 +11,7 @@ import os
 import re
 import tomllib
 import unicodedata
+from functools import lru_cache
 from pathlib import Path
 
 _BUILTIN_DATA_PATH = Path(__file__).resolve().parent / "data" / "company_name_norm.toml"
@@ -63,13 +64,31 @@ def _clean_str_list(raw: object, fallback: tuple[str, ...]) -> tuple[str, ...]:
     return cleaned if cleaned else fallback
 
 
-def load_norm_rules(
-    *,
-    builtin_path: Path | None = None,
-    override_path: Path | None = None,
-) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
-    """加载 (en_suffixes, zh_suffixes, admin_chars)，异常自动回退内置默认。"""
-    base_raw = _load_toml_safe(builtin_path or _BUILTIN_DATA_PATH)
+def _file_sig(path: Path | None) -> tuple[str, int, int]:
+    """返回文件缓存键 (路径, mtime_ns, size)；不存在时为 (-1, -1)。"""
+    # 无路径时返回空签名
+    if path is None:
+        return ("", -1, -1)
+    try:
+        st = path.stat()
+        return (str(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (str(path), -1, -1)
+
+
+@lru_cache(maxsize=32)
+def _load_compiled_rules_cached(
+    builtin_sig: tuple[str, int, int],
+    override_sig: tuple[str, int, int],
+) -> tuple[
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[re.Pattern[str], ...],
+    re.Pattern[str] | None,
+]:
+    """按文件签名缓存归一化规则与预编译正则，避免循环去重重复读盘与编译。"""
+    base_raw = _load_toml_safe(Path(builtin_sig[0])) if builtin_sig[0] else None
     base_norm = (base_raw or {}).get("norm") if isinstance(base_raw, dict) else None
 
     en_suf = _clean_str_list(
@@ -86,8 +105,7 @@ def load_norm_rules(
     )
 
     # 叠加用户覆盖文件（[norm] 整段或单键覆盖；损坏时静默回退）
-    user_path = override_path if override_path is not None else _user_override_path()
-    user_raw = _load_toml_safe(user_path) if user_path is not None else None
+    user_raw = _load_toml_safe(Path(override_sig[0])) if override_sig[0] else None
     if isinstance(user_raw, dict) and isinstance(user_raw.get("norm"), dict):
         u_norm = user_raw["norm"]
         if "en_suffixes" in u_norm:
@@ -97,9 +115,43 @@ def load_norm_rules(
         if "admin_chars" in u_norm:
             admin_chars = _clean_str_list(u_norm.get("admin_chars"), admin_chars)
 
-    # 按长度降序排列后缀，确保长后缀优先匹配
+    # 按长度降序排列后缀，确保长后缀优先匹配并预编译正则
     en_sorted = tuple(sorted(en_suf, key=len, reverse=True))
     zh_sorted = tuple(sorted(zh_suf, key=len, reverse=True))
+    en_patterns = tuple(
+        re.compile(rf"(?:[\s,]+|\b){re.escape(suf)}[\s,.]*$")
+        for suf in en_sorted
+    )
+    admin_re = None
+    if admin_chars:
+        chars_cls = "".join(re.escape(c) for c in admin_chars)
+        admin_re = re.compile(
+            rf"^([\u4e00-\u9fff]{{2,4}}?)[{chars_cls}](?=[\u4e00-\u9fff a-z0-9])"
+        )
+    return en_sorted, zh_sorted, admin_chars, en_patterns, admin_re
+
+
+def _load_compiled_rules(
+    *,
+    builtin_path: Path | None = None,
+    override_path: Path | None = None,
+):
+    """计算配置文件签名并命中规则缓存。"""
+    b_path = builtin_path or _BUILTIN_DATA_PATH
+    u_path = override_path if override_path is not None else _user_override_path()
+    return _load_compiled_rules_cached(_file_sig(b_path), _file_sig(u_path))
+
+
+def load_norm_rules(
+    *,
+    builtin_path: Path | None = None,
+    override_path: Path | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """加载 (en_suffixes, zh_suffixes, admin_chars)，异常自动回退内置默认。"""
+    en_sorted, zh_sorted, admin_chars, _en_patterns, _admin_re = _load_compiled_rules(
+        builtin_path=builtin_path,
+        override_path=override_path,
+    )
     return en_sorted, zh_sorted, admin_chars
 
 
@@ -125,12 +177,12 @@ def normalize_company_key(
     text = _TRAILING_PARENS_RE.sub("", text).strip()
     text = text.casefold()
 
-    en_suf, zh_suf, admin_chars = load_norm_rules(
+    _en_suf, zh_suf, _admin_chars, en_patterns, admin_re = _load_compiled_rules(
         builtin_path=builtin_path,
         override_path=override_path,
     )
 
-    # 3) 循环剥离末尾法定形式后缀（英文按词边界/逗号空白，中文直接匹配末尾）
+    # 3) 循环剥离末尾法定形式后缀（英文按预编译词边界正则，中文直接匹配末尾）
     changed = True
     while changed and text:
         changed = False
@@ -141,8 +193,7 @@ def normalize_company_key(
                 break
         if changed:
             continue
-        for suf in en_suf:
-            pat = re.compile(rf"(?:[\s,]+|\b){re.escape(suf)}[\s,.]*$")
+        for pat in en_patterns:
             new_text = pat.sub("", text).strip(" ,.")
             if new_text and new_text != text:
                 text = new_text
@@ -150,12 +201,7 @@ def normalize_company_key(
                 break
 
     # 4) 去掉开头地名后紧跟的单个行政区划用字（如「宁波市XX」→「宁波XX」）
-    if admin_chars:
-        chars_cls = "".join(re.escape(c) for c in admin_chars)
-        text = re.sub(
-            rf"^([\u4e00-\u9fff]{{2,4}}?)[{chars_cls}](?=[\u4e00-\u9fff a-z0-9])",
-            r"\1",
-            text,
-        )
+    if admin_re is not None:
+        text = admin_re.sub(r"\1", text)
 
     return re.sub(r"\s+", " ", text).strip()

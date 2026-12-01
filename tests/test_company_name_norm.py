@@ -36,3 +36,13 @@ def test_corrupt_user_override_falls_back(tmp_path):
     bad_toml = tmp_path / "company_name_norm.toml"
     bad_toml.write_text("[[[ invalid toml", encoding="utf-8")
     assert normalize_company_key("宁波市顺达陶瓷有限公司", override_path=bad_toml) == "宁波顺达陶瓷"
+
+
+def test_override_cache_invalidates_on_file_update(tmp_path):
+    override = tmp_path / "company_name_norm.toml"
+    override.write_text('[norm]\nzh_suffixes = ["有限公司"]\n', encoding="utf-8")
+    assert normalize_company_key("顺达精密制造厂", override_path=override) == "顺达精密制造厂"
+
+    # 更新覆盖规则后，缓存签名变化应立即生效
+    override.write_text('[norm]\nzh_suffixes = ["有限公司", "制造厂"]\n', encoding="utf-8")
+    assert normalize_company_key("顺达精密制造厂", override_path=override) == "顺达精密"

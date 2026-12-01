@@ -792,6 +792,7 @@ def test_w4_china_leads_competitor_triggers(query):
         ("同行社媒分析", "b2b-china-leads", "b2b-social-media"),
         ("海关数据", "b2b-china-leads", "b2b-customs-data"),
         ("OEM 合同怎么签", "b2b-china-leads", None),
+        ("我们在美国市场有哪些对手", "b2b-china-leads", None),
     ],
 )
 def test_w4_negative_examples_not_hijacked_by_china_leads(query, forbidden_skill, expected_skill):
