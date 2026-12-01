@@ -359,6 +359,37 @@ def test_retry_after_screening_failure_reports_already_exists(env, monkeypatch):
     assert names.count("重试去重测试厂") == 1
 
 
+def test_uflpa_nested_alias_candidate_save_confirmed(env):
+    """F4：嵌套括号拆出的主名和别名，候选入库都要 confirmed。"""
+    from trade.osint.sanctions.sources import parse_source
+
+    fix = Path(__file__).resolve().parent / "fixtures" / "osint" / "sanctions" / "uflpa_sample.html"
+    src = Source(
+        "UFLPA", "美国 DHS UFLPA 实体清单", "uflpa",
+        ("https://www.dhs.gov/uflpa-entity-list",),
+    )
+    parsed = parse_source(src, [fix.read_bytes()])
+    conn = sanctions_store._connect(write=True)
+    try:
+        sanctions_store.ensure_writable_db(conn)
+        sanctions_store.save_list(conn, src, parsed)
+        sanctions_store.rebuild_fts(conn)
+        conn.commit()
+    finally:
+        conn.close()
+
+    cid = env["co"]["id"]
+    main = "Fictional Silicon Industry (Shanshan) Co., Ltd"
+    alias = "Fictional Hesheng Silicon Industry (Shanshan) Co."
+    saved = _save_candidate(cid, "虚构硅业测试厂", main)
+    assert any(
+        hit.get("confirmation") == "confirmed" and hit.get("matched_value") == main
+        for hit in saved["screening"]["hits"]
+    )
+    saved_alias = _save_candidate(cid, "虚构硅业别名厂", alias)
+    assert any(hit.get("confirmation") == "confirmed" for hit in saved_alias["screening"]["hits"])
+
+
 def test_create_supplier_failure_still_reports_save_error(env, monkeypatch):
     """F3：建档本身失败时仍返回「保存候选供应商失败」。"""
     cid = env["co"]["id"]

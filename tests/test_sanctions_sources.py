@@ -729,8 +729,8 @@ class TestUflpaSource:
     def test_uflpa_parses_primary_and_aliases(self):
         parsed = _parse(_source("UFLPA", "uflpa", ("uflpa_sample.html",)))
         names = [row[0] for row in parsed.rows]
-        assert parsed.primary == 2
-        assert parsed.aliases == 2
+        assert parsed.primary == 6
+        assert parsed.aliases == 9
         assert "Example Forced Labor Co., Ltd." in names
         assert "Example Textile Mill" in names
         assert "EFL Group" in names
@@ -763,6 +763,66 @@ class TestUflpaSource:
         conn2 = store._connect(write=False)
         try:
             row = conn2.execute("SELECT entries FROM lists WHERE name = 'UFLPA'").fetchone()
-            assert row is not None and row["entries"] == 2
+            assert row is not None and row["entries"] == 6
         finally:
             conn2.close()
+
+    def test_uflpa_and_n_aliases_parsed(self):
+        """F4：and one/two/N aliases 拆成独立别名，主名不再残留 alias。"""
+        parsed = _parse(_source("UFLPA", "uflpa", ("uflpa_sample.html",)))
+        names = [row[0] for row in parsed.rows]
+        assert "Fictional Hair Accessories Co. Ltd." in names
+        assert "Fictional Hotan Hair" in names
+        assert "Fictional Hollin Hair" in names
+        assert "Fictional Apparel Co., Ltd" in names
+        assert "Fictional TEDA Garment" in names
+        assert "Fictional TB North" in names
+        assert "Fictional TB South" in names
+        for name in names:
+            assert "alias" not in name.casefold()
+
+    def test_uflpa_nested_paren_alias_parsed(self):
+        """F4：一层嵌套括号里的别名要拆出来，主名去掉 and subsidiaries。"""
+        parsed = _parse(_source("UFLPA", "uflpa", ("uflpa_sample.html",)))
+        names = [row[0] for row in parsed.rows]
+        main = "Fictional Silicon Industry (Shanshan) Co., Ltd"
+        alias = "Fictional Hesheng Silicon Industry (Shanshan) Co."
+        stored = next(name for name in names if name.startswith("Fictional Silicon"))
+        assert stored == main
+        assert alias in names
+        assert "subsidiaries" not in stored.casefold()
+        assert "alias" not in stored.casefold()
+
+    def test_uflpa_does_not_split_on_bare_and(self):
+        """F4：实体名里的 and 不是分隔符，只按分号拆。"""
+        parsed = _parse(_source("UFLPA", "uflpa", ("uflpa_sample.html",)))
+        names = [row[0] for row in parsed.rows]
+        assert "Fictional Trade and Business Co." in names
+        assert "Fictional Trade and Business Mill" in names
+        assert "Fictional Trade" not in names
+        assert "Business Mill" not in names
+
+    def test_uflpa_country_left_blank(self, sanctions_db):
+        """F4：页面没给国家就留空；查询另传 country 时仍要命中。"""
+        from trade.osint.sanctions import check_sanctions, store
+
+        src = Source("UFLPA", "美国 DHS UFLPA 实体清单", "uflpa", ("https://www.dhs.gov/uflpa-entity-list",))
+        parsed = parse_source(src, [(FIX / "uflpa_sample.html").read_bytes()])
+        assert parsed.rows
+        assert all(row[1] == "" for row in parsed.rows)
+        conn = store._connect(write=True)
+        try:
+            store.ensure_writable_db(conn)
+            store.save_list(conn, src, parsed)
+            store.rebuild_fts(conn)
+            conn.commit()
+        finally:
+            conn.close()
+
+        main = check_sanctions("Fictional Silicon Industry (Shanshan) Co., Ltd", country="CN")
+        alias = check_sanctions("Fictional Hesheng Silicon Industry (Shanshan) Co.", country="US")
+        assert any(hit.get("confirmation") == "confirmed" for hit in main["hits"])
+        assert any(
+            hit.get("confirmation") == "confirmed" and hit.get("list") == "UFLPA"
+            for hit in alias["hits"]
+        )

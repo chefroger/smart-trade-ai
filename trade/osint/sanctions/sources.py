@@ -573,11 +573,50 @@ def _parse_uflpa(source: Source, text: str) -> ParsedList:
     parser.feed(text)
     parser.close()
 
-    alias_block_re = _re.compile(
-        r"\(\s*(?:also\s+known\s+as|formerly\s+known\s+as|a\.k\.a\.?|f\.k\.a\.?|"
-        r"including[^)]*?aliases?[:：]?)\s*([^)]+)\)",
+    # 别名引导语。including / and N aliases 允许英文数词或数字；括号内容另做配对扫描。
+    alias_intro_re = _re.compile(
+        r"^\s*(?:"
+        r"also\s+known\s+as|formerly\s+known\s+as|a\.k\.a\.?|f\.k\.a\.?|"
+        r"including\b.*?\balias(?:es)?|"
+        r"and\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|"
+        r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|"
+        r"nineteen|twenty)\s+alias(?:es)?"
+        r")\s*[:：]?\s*",
         _re.IGNORECASE,
     )
+    subsidiary_re = _re.compile(r"\s+and\s+(?:its\s+)?subsidiaries\s*$", _re.IGNORECASE)
+
+    def _paren_blocks(text: str) -> list[tuple[int, int, str]]:
+        """顶层括号区间，允许内部再套一层。"""
+        blocks: list[tuple[int, int, str]] = []
+        i = 0
+        while i < len(text):
+            if text[i] != "(":
+                i += 1
+                continue
+            depth = 1
+            j = i + 1
+            while j < len(text) and depth:
+                if text[j] == "(":
+                    depth += 1
+                elif text[j] == ")":
+                    depth -= 1
+                j += 1
+            if depth == 0:
+                blocks.append((i, j, text[i + 1:j - 1]))
+                i = j
+            else:
+                i += 1
+        return blocks
+
+    def _split_aliases(chunk: str) -> list[str]:
+        """只按分号拆。裸 and 留在实体名里（Trade and Business）。"""
+        found: list[str] = []
+        for part in _re.split(r";\s*and\b|;", chunk, flags=_re.IGNORECASE):
+            cleaned = part.strip(" \t\r\n,;:\"'")
+            if cleaned:
+                found.append(cleaned)
+        return found
 
     rows: list[tuple[str, str, str]] = []
     primary = 0
@@ -590,22 +629,26 @@ def _parse_uflpa(source: Source, text: str) -> ParsedList:
             continue
         rows_total += 1
         alias_list: list[str] = []
-        for m in alias_block_re.finditer(raw_name):
-            chunk = m.group(1).strip()
-            for part in _re.split(r";|\band\b", chunk, flags=_re.IGNORECASE):
-                cleaned = part.strip(" \t\r\n,.;:\"'")
-                if cleaned:
-                    alias_list.append(cleaned)
+        alias_spans: list[tuple[int, int]] = []
+        for start, end, inner in _paren_blocks(raw_name):
+            intro = alias_intro_re.match(inner)
+            if intro is None:
+                continue
+            alias_spans.append((start, end))
+            alias_list.extend(_split_aliases(inner[intro.end():]))
 
-        main_name = alias_block_re.sub("", raw_name)
-        main_name = _re.sub(r"\s+", " ", main_name).strip()
+        main_name = raw_name
+        for start, end in reversed(alias_spans):
+            main_name = main_name[:start] + main_name[end:]
+        main_name = subsidiary_re.sub("", _re.sub(r"\s+", " ", main_name)).strip(" ,;")
         if not main_name:
             continue
-        rows.append((main_name, "China", "entity"))
+        # 这张表没有国家列，不推测填写。
+        rows.append((main_name, "", "entity"))
         primary += 1
         for al in alias_list:
             if al.casefold() != main_name.casefold():
-                rows.append((al, "China", "entity"))
+                rows.append((al, "", "entity"))
                 aliases += 1
 
     return ParsedList(
