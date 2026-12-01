@@ -645,6 +645,14 @@ def _parse_extra1_dict(raw: Any) -> dict[str, Any]:
 _CANDIDATE_SUPPLIER_TYPES = frozenset({"工厂", "贸易商", "工贸一体", "未知"})
 
 
+def _brief_exc(exc: BaseException) -> str:
+    """异常信息压成一行，避免把堆栈塞进给用户的提示。"""
+    text = " ".join(str(exc).split()) or exc.__class__.__name__
+    if len(text) > 80:
+        return text[:80] + "…"
+    return text
+
+
 def _screening_notice_text(screening: dict | None) -> str:
     """命中沿用人工核对文案；名单未就绪时附上未就绪名单，或改用不构成结论的提示。"""
     if not isinstance(screening, dict):
@@ -843,8 +851,26 @@ def handle_supplier_candidate_save(args: dict[str, Any], **_kw) -> str:
             )
 
         # W6：只在候选新建成功后执行离线制裁与 UFLPA 筛查（只警告、永不拦截）
-        screening = supplier_mod.screen_supplier(company_id, int(created["id"]))
-        screening_notice = _screening_notice_text(screening if isinstance(screening, dict) else None)
+        # 供应商已经写入；筛查或写回 extra2 失败时不得再报「保存失败」。
+        screening_saved = True
+        try:
+            screening = supplier_mod.screen_supplier(company_id, int(created["id"]))
+            screening_notice = _screening_notice_text(
+                screening if isinstance(screening, dict) else None
+            )
+        except Exception as exc:  # noqa: BLE001 —— 入库已成功，筛查失败只降级
+            from datetime import datetime as _dt
+
+            _log.warning("supplier_candidate_save screening failed: %s", exc)
+            screening_saved = False
+            screening = {
+                "status": "unavailable",
+                "error": "筛查结果未能保存",
+                "checked_at": _dt.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            screening_notice = (
+                f"供应商已保存；合规筛查未完成（{_brief_exc(exc)}），请到详情页点「重新筛查」"
+            )
 
         res: dict[str, Any] = {
             "created": True,
@@ -856,6 +882,8 @@ def handle_supplier_candidate_save(args: dict[str, Any], **_kw) -> str:
         }
         if screening_notice:
             res["screening_notice"] = screening_notice
+        if not screening_saved:
+            res["screening_saved"] = False
         if contact_skipped_reason:
             res["contact_skipped_reason"] = contact_skipped_reason
         if dropped_evidence_count:

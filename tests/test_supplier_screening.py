@@ -312,3 +312,63 @@ def test_candidate_save_returns_notice_when_unavailable(env):
     assert res["created"] is True
     assert res["screening"]["status"] == "unavailable"
     assert "不构成" in res["screening_notice"]
+
+
+def test_candidate_saved_even_if_screening_write_fails(env, monkeypatch):
+    """F3：筛查写入失败时供应商已入库，不得报「保存候选供应商失败」。"""
+    cid = env["co"]["id"]
+
+    def _boom(*_a, **_kw):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(supplier_mod, "screen_supplier", _boom)
+    with agent_context.bind_company(company_id=cid):
+        raw = plugin_tools.handle_supplier_candidate_save({"name": "写入失败测试厂"})
+    res = json.loads(raw)
+    assert "error" not in res
+    assert "保存候选供应商失败" not in raw
+    assert res["created"] is True
+    assert res["supplier_id"]
+    assert res["supplier"]["status"] == "候选"
+    assert res["screening"]["status"] == "unavailable"
+    assert res["screening"]["error"] == "筛查结果未能保存"
+    assert res["screening_saved"] is False
+    notice = res["screening_notice"]
+    assert "已保存" in notice
+    assert "重新筛查" in notice
+    names = [s["name"] for s in supplier_mod.list_suppliers(cid)]
+    assert names.count("写入失败测试厂") == 1
+
+
+def test_retry_after_screening_failure_reports_already_exists(env, monkeypatch):
+    """F3：筛查失败后用同样参数再保存，返回 already_exists，库里仍只有 1 条。"""
+    cid = env["co"]["id"]
+
+    def _boom(*_a, **_kw):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(supplier_mod, "screen_supplier", _boom)
+    with agent_context.bind_company(company_id=cid):
+        first = json.loads(plugin_tools.handle_supplier_candidate_save({"name": "重试去重测试厂"}))
+        second = json.loads(plugin_tools.handle_supplier_candidate_save({"name": "重试去重测试厂"}))
+    assert first["created"] is True
+    assert first["screening_saved"] is False
+    assert second["already_exists"] is True
+    assert second["created"] is False
+    names = [s["name"] for s in supplier_mod.list_suppliers(cid)]
+    assert names.count("重试去重测试厂") == 1
+
+
+def test_create_supplier_failure_still_reports_save_error(env, monkeypatch):
+    """F3：建档本身失败时仍返回「保存候选供应商失败」。"""
+    cid = env["co"]["id"]
+
+    def _boom(*_a, **_kw):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(supplier_mod, "create_supplier", _boom)
+    with agent_context.bind_company(company_id=cid):
+        raw = plugin_tools.handle_supplier_candidate_save({"name": "建档失败厂"})
+    res = json.loads(raw)
+    assert "保存候选供应商失败" in res["error"]
+    assert supplier_mod.list_suppliers(cid) == []

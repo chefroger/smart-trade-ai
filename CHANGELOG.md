@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **候选入库在合规筛查写库失败时仍提示已保存**：供应商档案已经写入后，若筛查结果没能保存，对话改为提示「已保存、筛查未完成、请重新筛查」，不再报「保存候选供应商失败」。
 - **合规筛查在名单未就绪时不再显示「未发现命中」**：名单全部不可用记为 `unavailable`、部分可用记为 `partial`，并列出未就绪名单；详情页与对话提示写明本次不构成无命中结论。
 - **联网搜索失败或部分超时在回答开头明确提示**：新增 `classify_tool_outcome` 与 `CompletedToolTracker.search_stats`，当本轮 `web_search` / `web_extract` 出现失败或部分超时时在回答开头标注失败/超时次数（Tavily 兜底成功与工具硬超时中止不误报/不重复计数）。
 - **候选供应商入库自动执行离线制裁与 UFLPA 筛查**：制裁名单新增 DHS UFLPA 实体清单（`trade/osint/sanctions/sources.py`）；`supplier_candidate_save` 成功建档后离线查本地名单库并写入 `extra2.screening`，命中时仅返回 `screening_notice` 人工核对提示、不拦截也不改状态；供应商详情页新增「合规筛查」区块与手动「重新筛查」按钮（`POST /api/trade/suppliers/{id}/screen`）。
