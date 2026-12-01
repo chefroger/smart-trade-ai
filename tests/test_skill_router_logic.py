@@ -745,6 +745,22 @@ def test_o26_check_point_company_name_is_not_stripped():
 @pytest.mark.parametrize(
     "query",
     [
+        "美国市场有哪些对手",
+        "欧洲有哪些对手在卖瑜伽垫",
+        "亚马逊上有哪些对手",
+    ],
+)
+def test_w4_overseas_competitor_not_routed_to_china_leads(query):
+    """F2：没有国内限定的「有哪些对手」不得派给国内找厂技能。"""
+    from trade.skill_router import match_skill
+
+    matched = match_skill(query)
+    assert matched is None or matched["name"] != "b2b-china-leads"
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
         "帮我找国内的竞品",
         "帮我挖一下同行",
         "国内有哪些对手在出口LED灯",

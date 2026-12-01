@@ -1608,7 +1608,7 @@ STOP RULE（防止无效搜索）:
             "竞品厂家", "竞品厂商", "竞品工厂",
             "同类厂家", "同类厂商", "同行厂家", "同行厂商", "竞争对手厂家",
             "国内竞品", "国内的竞品", "国内同行", "国内的同行",
-            "国内对手", "国内的对手", "挖同行", "挖一下同行", "找同行", "同行工厂", "有哪些对手",
+            "国内对手", "国内的对手", "国内有哪些对手", "挖同行", "挖一下同行", "找同行", "同行工厂",
             # English
             "china leads", "domestic leads", "find chinese suppliers",
             "chinese manufacturers", "china sourcing", "china suppliers",

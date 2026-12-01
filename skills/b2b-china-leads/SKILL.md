@@ -78,7 +78,7 @@ triggers:
   - 挖一下同行
   - 找同行
   - 同行工厂
-  - 有哪些对手
+  - 国内有哪些对手
   # English
   - china leads
   - domestic leads

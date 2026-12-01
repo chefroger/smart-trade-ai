@@ -7,7 +7,7 @@
 - **联网搜索失败或部分超时在回答开头明确提示**：新增 `classify_tool_outcome` 与 `CompletedToolTracker.search_stats`，当本轮 `web_search` / `web_extract` 出现失败或部分超时时在回答开头标注失败/超时次数（Tavily 兜底成功与工具硬超时中止不误报/不重复计数）。
 - **候选供应商入库自动执行离线制裁与 UFLPA 筛查**：制裁名单新增 DHS UFLPA 实体清单（`trade/osint/sanctions/sources.py`）；`supplier_candidate_save` 成功建档后离线查本地名单库并写入 `extra2.screening`，命中时仅返回 `screening_notice` 人工核对提示、不拦截也不改状态；供应商详情页新增「合规筛查」区块与手动「重新筛查」按钮（`POST /api/trade/suppliers/{id}/screen`）。
 - **优化挖竞品与市场分析技能提示词**：将 `b2b-china-leads` 挖竞品第 3 步改为人工量级检索与 ImportYeti 当前页/链接说明（明确查不到企业级出口记录属常态，`b2b-customs-data` 仅在已知公司名查美国进口痕迹时加载）；产业带表迁至 `skills/b2b-china-leads/references/industry_clusters.toml`；删去 `competitors.md` 存档建议、「每月复查竞品动态」及 `b2b-market-analysis` 中的「月销量估算」；同步 `injection_prompt`、正文与 `skill_registry`。
-- **对话识别更多找国内竞品的说法**：`b2b-china-leads` 补充「国内竞品 / 国内同行 / 国内对手 / 挖同行 / 找同行 / 同行工厂」等限定触发词，不扩裸词以免抢占竞品分析等技能。
+- **对话识别更多找国内竞品的说法**：`b2b-china-leads` 补充「国内竞品」「国内的竞品」「国内同行」「国内的同行」「国内对手」「国内的对手」「国内有哪些对手」「挖同行」「挖一下同行」「找同行」「同行工厂」。不收录单独的「有哪些对手」，避免「美国市场有哪些对手」这类海外问题被派到国内找厂。
 - **`platform_domains.toml` 新增官方公示站、展会站与国内平台分类**：新增 `official_registry`（如 `gsxt.gov.cn`）与 `trade_show`（如 `cantonfair.org.cn`）两类域名分类，并将 `taobao.com`、`tmall.com`、`jd.com`、`hc360.com`、`china.cn`、`b2b.baidu.com` 纳入 `b2b_marketplace`；找供应商时展会站留在主表，官方公示站折叠至「其他来源」。
 - **候选供应商入库加强去重与来源约束**：新增 `normalize_company_key`（基于 `trade/data/company_name_norm.toml` 可覆盖规则，统一全半角、去尾括号、法定后缀与首地名行政区划字）；`supplier_candidate_save` 支持两档判重（`already_exists` / `possible_duplicates` + `force_new`）、保存 `supplier_type` / `type_evidence` / `queried_at` / `name_en` / `contact.email`，并在缺少 `http(s)` `source_url` 时跳过写入联系方式（供应商照常建档）。
 - **比价按「单位 + 币种」分组并排除黑名单/暂停供应商**：比价聚合改为按 `(单位, 币种)` 分组展示（不做汇率换算），黑名单与暂停供应商沉底且不计入最低价统计；询价单拒绝加入黑名单供应商；比价表新增状态列并在最低价文案中标注币种。
