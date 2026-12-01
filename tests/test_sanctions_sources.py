@@ -721,3 +721,108 @@ class TestRefreshSafety:
             assert "ACME TRADING" in names
         finally:
             conn.close()
+
+
+class TestUflpaSource:
+    """W6：DHS UFLPA HTML 解析与结构变更降级保留旧数据。"""
+
+    def test_uflpa_parses_primary_and_aliases(self):
+        parsed = _parse(_source("UFLPA", "uflpa", ("uflpa_sample.html",)))
+        names = [row[0] for row in parsed.rows]
+        assert parsed.primary == 6
+        assert parsed.aliases == 9
+        assert "Example Forced Labor Co., Ltd." in names
+        assert "Example Textile Mill" in names
+        assert "EFL Group" in names
+        assert "Sample Polysilicon Holdings Ltd." in names
+
+    def test_uflpa_broken_html_marks_degraded_without_clearing_old_data(self, sanctions_db):
+        from trade.osint.sanctions import loader, store
+
+        src = Source("UFLPA", "美国 DHS UFLPA 实体清单", "uflpa", ("https://www.dhs.gov/uflpa-entity-list",))
+        good = parse_source(src, [(FIX / "uflpa_sample.html").read_bytes()])
+        conn = store._connect(write=True)
+        try:
+            store.ensure_writable_db(conn)
+            store.save_list(conn, src, good)
+            store.rebuild_fts(conn)
+            conn.commit()
+        finally:
+            conn.close()
+
+        # 结构变化导致解析出 0 条时，refresh_all 保留旧数据并记失败
+        broken_parsed = parse_source(src, [b"<html><body><p>changed layout</p></body></html>"])
+        assert broken_parsed.primary == 0
+        res = loader.refresh_all(
+            sources=(src,),
+            fetch=lambda _s: broken_parsed,
+            skip_fresh=False,
+        )
+        assert res["UFLPA"]["ok"] is False
+
+        conn2 = store._connect(write=False)
+        try:
+            row = conn2.execute("SELECT entries FROM lists WHERE name = 'UFLPA'").fetchone()
+            assert row is not None and row["entries"] == 6
+        finally:
+            conn2.close()
+
+    def test_uflpa_and_n_aliases_parsed(self):
+        """F4：and one/two/N aliases 拆成独立别名，主名不再残留 alias。"""
+        parsed = _parse(_source("UFLPA", "uflpa", ("uflpa_sample.html",)))
+        names = [row[0] for row in parsed.rows]
+        assert "Fictional Hair Accessories Co. Ltd." in names
+        assert "Fictional Hotan Hair" in names
+        assert "Fictional Hollin Hair" in names
+        assert "Fictional Apparel Co., Ltd" in names
+        assert "Fictional TEDA Garment" in names
+        assert "Fictional TB North" in names
+        assert "Fictional TB South" in names
+        for name in names:
+            assert "alias" not in name.casefold()
+
+    def test_uflpa_nested_paren_alias_parsed(self):
+        """F4：一层嵌套括号里的别名要拆出来，主名去掉 and subsidiaries。"""
+        parsed = _parse(_source("UFLPA", "uflpa", ("uflpa_sample.html",)))
+        names = [row[0] for row in parsed.rows]
+        main = "Fictional Silicon Industry (Shanshan) Co., Ltd"
+        alias = "Fictional Hesheng Silicon Industry (Shanshan) Co."
+        stored = next(name for name in names if name.startswith("Fictional Silicon"))
+        assert stored == main
+        assert alias in names
+        assert "subsidiaries" not in stored.casefold()
+        assert "alias" not in stored.casefold()
+
+    def test_uflpa_does_not_split_on_bare_and(self):
+        """F4：实体名里的 and 不是分隔符，只按分号拆。"""
+        parsed = _parse(_source("UFLPA", "uflpa", ("uflpa_sample.html",)))
+        names = [row[0] for row in parsed.rows]
+        assert "Fictional Trade and Business Co." in names
+        assert "Fictional Trade and Business Mill" in names
+        assert "Fictional Trade" not in names
+        assert "Business Mill" not in names
+
+    def test_uflpa_country_left_blank(self, sanctions_db):
+        """F4：页面没给国家就留空；查询另传 country 时仍要命中。"""
+        from trade.osint.sanctions import check_sanctions, store
+
+        src = Source("UFLPA", "美国 DHS UFLPA 实体清单", "uflpa", ("https://www.dhs.gov/uflpa-entity-list",))
+        parsed = parse_source(src, [(FIX / "uflpa_sample.html").read_bytes()])
+        assert parsed.rows
+        assert all(row[1] == "" for row in parsed.rows)
+        conn = store._connect(write=True)
+        try:
+            store.ensure_writable_db(conn)
+            store.save_list(conn, src, parsed)
+            store.rebuild_fts(conn)
+            conn.commit()
+        finally:
+            conn.close()
+
+        main = check_sanctions("Fictional Silicon Industry (Shanshan) Co., Ltd", country="CN")
+        alias = check_sanctions("Fictional Hesheng Silicon Industry (Shanshan) Co.", country="US")
+        assert any(hit.get("confirmation") == "confirmed" for hit in main["hits"])
+        assert any(
+            hit.get("confirmation") == "confirmed" and hit.get("list") == "UFLPA"
+            for hit in alias["hits"]
+        )

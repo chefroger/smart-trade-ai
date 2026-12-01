@@ -302,3 +302,44 @@ def test_classify_urls_batch_handles_invalid_purpose_gracefully():
     res = classify_urls_batch(["https://abc.en.alibaba.com/"], purpose="unknown")
     assert res["purpose"] == "customer"
     assert res["other_count"] == 1
+
+
+@pytest.mark.parametrize(
+    ("url", "expected_cat"),
+    [
+        ("https://www.gsxt.gov.cn/", "official_registry"),
+        ("https://www.cantonfair.org.cn/", "trade_show"),
+        ("https://item.jd.com/1000123.html", "b2b_marketplace"),
+        ("https://shop123.taobao.com/", "b2b_marketplace"),
+        ("https://b2b.baidu.com/s?q=led", "b2b_marketplace"),
+        ("https://www.baidu.com/", "normal"),
+        ("https://abc-factory.com/", "normal"),
+    ],
+)
+def test_w3_official_registry_trade_show_and_domestic_platforms(url: str, expected_cat: str):
+    """W3：官方公示站、展会站与国内电商/B2B 平台不再被判为企业官网。"""
+    assert classify_domain_or_url(url)["category"] == expected_cat
+
+
+def test_w3_trade_show_and_official_registry_grouping():
+    """W3：purpose=supplier 时 trade_show 进 primary、official_registry 进 other_sources；customer 时均进 other_sources。"""
+    urls = ["https://www.cantonfair.org.cn/", "https://www.gsxt.gov.cn/"]
+    sup = classify_urls_batch(urls, purpose="supplier")
+    assert [it["category"] for it in sup["primary"]] == ["trade_show"]
+    assert [it["category"] for it in sup["other_sources"]] == ["official_registry"]
+
+    cust = classify_urls_batch(urls, purpose="customer")
+    assert cust["primary"] == []
+    assert [it["category"] for it in cust["other_sources"]] == ["trade_show", "official_registry"]
+
+
+def test_w3_user_override_remove_and_corrupt_toml_fallback(tmp_path):
+    """W3：用户覆盖 [remove] 可移出 official_registry；TOML 损坏时回退内置常量且新类别仍生效。"""
+    override = tmp_path / "platform_domains.toml"
+    override.write_text('[remove]\nofficial_registry = ["gsxt.gov.cn"]\n', encoding="utf-8")
+    assert classify_domain_or_url("https://www.gsxt.gov.cn/", override_path=override)["category"] == "normal"
+
+    bad_builtin = tmp_path / "broken.toml"
+    bad_builtin.write_text("[[[ broken", encoding="utf-8")
+    assert classify_domain_or_url("https://www.gsxt.gov.cn/", builtin_path=bad_builtin)["category"] == "official_registry"
+    assert classify_domain_or_url("https://www.cantonfair.org.cn/", builtin_path=bad_builtin)["category"] == "trade_show"

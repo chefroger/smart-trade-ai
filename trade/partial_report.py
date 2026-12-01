@@ -83,6 +83,48 @@ def _stringify(result: Any) -> str:
     return "" if result is None else str(result)
 
 
+_SEARCH_TOOLS = frozenset({"web_search", "web_extract"})
+
+
+def classify_tool_outcome(name: str, result: Any) -> str:
+    """判定联网搜索/抓取工具单次结果状态：ok / partial / failed（非搜索工具恒返 ok）。"""
+    tool_name = str(name or "").strip()
+    if tool_name not in _SEARCH_TOOLS:
+        return "ok"
+
+    if result is None:
+        return "failed"
+
+    parsed: Any = result
+    if isinstance(result, str):
+        stripped = result.strip()
+        if not stripped:
+            return "failed"
+        try:
+            parsed = json.loads(stripped)
+        except Exception:
+            return "ok"
+
+    if isinstance(parsed, dict):
+        if not parsed:
+            return "failed"
+        # 走了 Tavily 兜底且成功（带 fallback_from 且未失败）→ 算 ok，不提示
+        if parsed.get("fallback_from") and parsed.get("success") is not False and not parsed.get("error"):
+            return "partial" if parsed.get("partial") is True else "ok"
+        if parsed.get("success") is False or parsed.get("error"):
+            return "failed"
+        if parsed.get("partial") is True:
+            return "partial"
+        if tool_name == "web_extract" and isinstance(parsed.get("results"), list):
+            if any(isinstance(item, dict) and item.get("error") for item in parsed["results"]):
+                return "partial"
+        return "ok"
+
+    if isinstance(parsed, list) and not parsed:
+        return "failed"
+    return "ok"
+
+
 class CompletedToolTracker:
     """一次请求内**已完成**的工具调用（线程安全）。
 
@@ -93,21 +135,46 @@ class CompletedToolTracker:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._completed: list[dict] = []
+        self._search_stats: dict[str, dict[str, int]] = {
+            "web_search": {"calls": 0, "failed": 0, "partial": 0},
+            "web_extract": {"calls": 0, "failed": 0, "partial": 0},
+        }
 
     def on_start(self, name: str, args: Any) -> None:  # noqa: ARG002
         """记录开始（目前只用于对称性；报告只列已完成的调用）。"""
         return None
 
-    def on_complete(self, name: str, args: Any, result: Any) -> None:
+    def on_complete(
+        self,
+        name: str,
+        args: Any,
+        result: Any,
+        *,
+        count_search: bool = True,
+    ) -> None:
         """记录一次完成的工具调用（超出上限后丢弃，保证内存有界）。"""
+        tool_name = str(name or "unknown")
         with self._lock:
+            if count_search and tool_name in self._search_stats:
+                st = self._search_stats[tool_name]
+                st["calls"] += 1
+                outcome = classify_tool_outcome(tool_name, result)
+                if outcome == "failed":
+                    st["failed"] += 1
+                elif outcome == "partial":
+                    st["partial"] += 1
             if len(self._completed) >= _MAX_ITEMS:
                 return
             self._completed.append({
-                "name": str(name or "unknown"),
+                "name": tool_name,
                 "detail": _summarize_args(args),
                 "preview": _one_line(_stringify(result), _PREVIEW_CHARS),
             })
+
+    def search_stats(self) -> dict[str, dict[str, int]]:
+        """返回本轮 web_search / web_extract 的调用与失败/部分超时计数副本。"""
+        with self._lock:
+            return {k: dict(v) for k, v in self._search_stats.items()}
 
     def has_completed(self) -> bool:
         """本轮是否至少完成过一次工具调用（决定要不要出未完成报告）。"""

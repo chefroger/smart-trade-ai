@@ -268,11 +268,18 @@ def create_supplier(
 
     conn = get_connection()
     try:
-        # 软去重检查：同公司已有同名供应商时收集提醒，但不阻断创建
-        dup_rows = conn.execute(
-            "SELECT id, name FROM suppliers WHERE company_id = ? AND LOWER(TRIM(name)) = LOWER(?)",
-            (company_id, clean_name),
+        # 软去重检查：用 normalize_company_key 对同公司供应商做归一化比对，只提醒不拦截
+        from trade.company_name import normalize_company_key
+
+        target_key = normalize_company_key(clean_name) or clean_name.casefold()
+        existing_rows = conn.execute(
+            "SELECT id, name FROM suppliers WHERE company_id = ?",
+            (company_id,),
         ).fetchall()
+        dup_rows = [
+            r for r in existing_rows
+            if (normalize_company_key(r["name"]) or str(r["name"] or "").strip().casefold()) == target_key
+        ]
         cur = conn.execute(
             "INSERT INTO suppliers ("
             "company_id, name, short_name, supplier_type, main_products, "
@@ -404,6 +411,162 @@ def update_supplier(supplier_id: int, company_id: int, **fields: Any) -> dict | 
             )
             conn.commit()
         return _check_supplier_belongs(conn, supplier_id, company_id)
+    finally:
+        conn.close()
+
+
+_SCREEN_STATUS_RANK = {"ok": 0, "partial": 1, "unavailable": 2}
+
+
+def _list_coverage_usable(info: dict) -> bool:
+    """可用名单：有条目且未降级。空库、过期超过 7 天都不算可用。"""
+    return int(info.get("entries") or 0) > 0 and not bool(info.get("degraded"))
+
+
+def _classify_list_coverage(coverage: dict) -> tuple[str, list[str], list[str]]:
+    """按覆盖把筛查分成 ok / partial / unavailable，并列出可用与未就绪名单。"""
+    available: list[str] = []
+    unavailable: list[str] = []
+    for name, info in coverage.items():
+        if isinstance(info, dict) and _list_coverage_usable(info):
+            available.append(str(name))
+        else:
+            unavailable.append(str(name))
+    if coverage and len(available) == len(coverage):
+        status = "ok"
+    elif available:
+        status = "partial"
+    else:
+        status = "unavailable"
+    return status, available, unavailable
+
+
+def _screening_summary(
+    status: str,
+    available: list[str],
+    unavailable: list[str],
+    *,
+    has_hits: bool,
+) -> str:
+    """结论文案。无命中且名单未就绪时，明确写「不构成结论」，避免被读成无命中。"""
+    if has_hits:
+        if status == "partial" and unavailable:
+            return "未就绪名单：" + "、".join(unavailable)
+        return ""
+    if status == "unavailable":
+        paren = f"（{'、'.join(unavailable)}未下载或已失效）" if unavailable else ""
+        return (
+            f"未能完成筛查：制裁名单暂不可用{paren}，"
+            "本次不构成「无命中」结论，请稍后点「重新筛查」或通过官方渠道人工复核。"
+        )
+    if status == "partial":
+        return (
+            f"在已就绪的名单（{'、'.join(available)}）中未发现命中；"
+            f"{'、'.join(unavailable)}未就绪，这部分不构成结论。"
+        )
+    return ""
+
+
+def screen_supplier(company_id: int, supplier_id: int) -> dict | None:
+    """离线制裁与 UFLPA 筛查：仅查本地库，不联网、不拦截、不改状态，结果写入 extra2.screening。"""
+    import logging
+    from datetime import datetime as _dt
+
+    conn = get_connection()
+    try:
+        sup = _check_supplier_belongs(conn, supplier_id, company_id)
+        if not sup:
+            return None
+
+        name = _norm_text(sup.get("name"))
+        try:
+            e1 = json.loads(sup.get("extra1") or "{}")
+            if not isinstance(e1, dict):
+                e1 = {}
+        except Exception:
+            e1 = {}
+        try:
+            e2 = json.loads(sup.get("extra2") or "{}")
+            if not isinstance(e2, dict):
+                e2 = {}
+        except Exception:
+            e2 = {}
+
+        name_en = _norm_text(e1.get("name_en"))
+        queries = [q for q in dict.fromkeys([name, name_en]) if q]
+
+        risk_rank = {"none": 0, "low": 1, "medium": 2, "high": 3}
+        best_risk = "none"
+        merged_hits: dict[tuple[str, str, str], dict] = {}
+        coverage_summary: dict[str, dict] = {}
+        status = "ok"
+
+        try:
+            from trade.osint.sanctions import check_sanctions
+
+            for q in queries:
+                res = check_sanctions(q)
+                r_level = str(res.get("risk_level") or "none")
+                if risk_rank.get(r_level, 0) > risk_rank.get(best_risk, 0):
+                    best_risk = r_level
+                for h in res.get("hits") or []:
+                    key = (
+                        str(h.get("list") or ""),
+                        str(h.get("matched_value") or ""),
+                        str(h.get("confirmation") or ""),
+                    )
+                    prev = merged_hits.get(key)
+                    score = float(h.get("score") or 0.0)
+                    if prev is None or score > float(prev.get("score") or 0.0):
+                        merged_hits[key] = {
+                            "list": key[0],
+                            "matched_value": key[1],
+                            "confirmation": key[2],
+                            "score": score,
+                        }
+                raw_lists = (res.get("coverage") or {}).get("lists") or {}
+                if raw_lists and not coverage_summary:
+                    for lst_name, info in raw_lists.items():
+                        coverage_summary[lst_name] = {
+                            "entries": int(info.get("entries") or 0),
+                            "fetched_at": info.get("fetched_at"),
+                            "degraded": bool(info.get("degraded")),
+                        }
+        except Exception as exc:  # noqa: BLE001 —— 筛查异常只降级，绝不阻断入库/主流程
+            logging.getLogger(__name__).warning("screen_supplier failed for %s: %s", supplier_id, exc)
+            status = "unavailable"
+            best_risk = "none"
+            merged_hits.clear()
+            coverage_summary = {}
+
+        derived, available_lists, unavailable_lists = _classify_list_coverage(coverage_summary)
+        if _SCREEN_STATUS_RANK.get(derived, 0) > _SCREEN_STATUS_RANK.get(status, 0):
+            status = derived
+        hits = sorted(merged_hits.values(), key=lambda x: x["score"], reverse=True)
+        screening: dict[str, Any] = {
+            "checked_at": _dt.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "status": status,
+            "queries": queries,
+            "risk_level": best_risk,
+            "hits": hits,
+            "coverage": coverage_summary,
+            "unavailable_lists": unavailable_lists,
+            "summary": _screening_summary(
+                status, available_lists, unavailable_lists, has_hits=bool(hits),
+            ),
+        }
+        if not name_en:
+            screening["name_coverage"] = "仅中文名，英文名单比对可能漏检"
+
+        # 合并写入 extra2，保留其他已有键
+        e2["screening"] = screening
+        conn.execute(
+            "UPDATE suppliers SET extra2 = ?, updated_at = datetime('now', 'localtime') "
+            "WHERE id = ? AND company_id = ?",
+            (json.dumps(e2, ensure_ascii=False), supplier_id, company_id),
+        )
+        conn.commit()
+        return screening
     finally:
         conn.close()
 
@@ -969,13 +1132,17 @@ def _apply_tax_conversion(quote: dict, tax_point: float | None) -> dict:
     return item
 
 
+# 比价时沉底且不计入最低价统计的供应商状态
+_COMPARE_EXCLUDED_STATUSES = frozenset({"黑名单", "暂停"})
+
+
 def compare_product(
     company_id: int,
     *,
     product_name: str,
     spec_model: str = "",
 ) -> dict:
-    """按品名（及可选规格）比价：按单位分组展示，不把不同单位混排成同一最低价。"""
+    """按品名（及可选规格）比价：按「单位 + 币种」分组展示，黑名单/暂停沉底且不计入最低价。"""
     prod_clean = _norm_text(product_name)
     spec_clean = _norm_text(spec_model)
     # 未输入品名时返回空结构
@@ -1072,8 +1239,8 @@ def compare_product(
             converted = _apply_tax_conversion(decorated, rd.get("tax_point"))
             entry["quotes"].append(converted)
 
-        # 按报价单位分组：不同单位绝不混排进同一个最低价排序
-        groups_by_unit: dict[str, dict[int, dict]] = {}
+        # 按「单位 + 币种」分组：不同单位、不同币种绝不混排进同一个最低价排序，也不做汇率换算
+        groups_by_key: dict[tuple[str, str], dict[int, dict]] = {}
         no_quote_suppliers: list[dict] = []
 
         for sup_entry in supplier_map.values():
@@ -1082,13 +1249,15 @@ def compare_product(
                 no_quote_suppliers.append(sup_entry)
                 continue
 
-            # 按单位拆分该供应商的报价
-            by_unit: dict[str, list[dict]] = {}
+            # 按 (单位, 币种) 拆分该供应商的报价
+            by_unit_cur: dict[tuple[str, str], list[dict]] = {}
             for q_item in sup_entry["quotes"]:
                 unit_key = _norm_text(q_item.get("unit")) or "未填单位"
-                by_unit.setdefault(unit_key, []).append(q_item)
+                cur_raw = _norm_text(q_item.get("currency")).upper()
+                currency_key = cur_raw or "未填币种"
+                by_unit_cur.setdefault((unit_key, currency_key), []).append(q_item)
 
-            for unit_key, u_quotes in by_unit.items():
+            for (unit_key, currency_key), u_quotes in by_unit_cur.items():
                 # 报价已按 quoted_at DESC, id DESC 排好，第 0 条即最近报价
                 latest = u_quotes[0]
                 # O-供2：价格区间仅统计原值，排除换算侧，与最低价口径一致
@@ -1125,47 +1294,50 @@ def compare_product(
                     "price_excl_range": [min(excl_vals), max(excl_vals)] if excl_vals else None,
                     "price_incl_range": [min(incl_vals), max(incl_vals)] if incl_vals else None,
                 }
-                groups_by_unit.setdefault(unit_key, {})[sup_entry["supplier_id"]] = row_summary
+                groups_by_key.setdefault((unit_key, currency_key), {})[sup_entry["supplier_id"]] = row_summary
 
         unit_groups: list[dict] = []
-        for unit_key, sup_rows_map in groups_by_unit.items():
+        for (unit_key, currency_key), sup_rows_map in groups_by_key.items():
             sup_rows = list(sup_rows_map.values())
 
             def _sort_key(item: dict) -> tuple:
                 lq = item["latest_quote"]
-                # O-供1：过期仍沉底；组内统一按含税价（原值优先，无原值用换算值）升序；
-                # 无含税价（仅不含税且无加点）排在含税价之后，无任何价格的行排最后
+                # 黑名单与暂停的供应商排在最底；其上按过期沉底 → 含税价（原值优先）→ 不含税价排序
+                excluded_rank = 1 if (item.get("supplier_status") or "") in _COMPARE_EXCLUDED_STATUSES else 0
                 expired_rank = 1 if lq.get("expired") else 0
                 p_incl = lq.get("price_incl_tax")
                 p_excl = lq.get("price_excl_tax")
                 if p_incl is not None:
                     # 原值优先于换算值（同价时原值排前）
                     conv_rank = 1 if lq.get("price_incl_tax_converted") else 0
-                    return (expired_rank, 0, float(p_incl), conv_rank, item["supplier_id"])
+                    return (excluded_rank, expired_rank, 0, float(p_incl), conv_rank, item["supplier_id"])
                 if p_excl is not None:
-                    return (expired_rank, 1, float(p_excl), 0, item["supplier_id"])
-                return (expired_rank, 2, float("inf"), 0, item["supplier_id"])
+                    return (excluded_rank, expired_rank, 1, float(p_excl), 0, item["supplier_id"])
+                return (excluded_rank, expired_rank, 2, float("inf"), 0, item["supplier_id"])
 
             sup_rows.sort(key=_sort_key)
 
-            # 组内最低价仅统计未过期的原值（不含换算值，也不跨单位）
+            # 组内最低价仅统计：未过期 + 原值 + 非黑名单/非暂停供应商
             valid_excl = [
                 r["latest_quote"]["price_excl_tax"]
                 for r in sup_rows
-                if not r["latest_quote"].get("expired")
+                if (r.get("supplier_status") or "") not in _COMPARE_EXCLUDED_STATUSES
+                and not r["latest_quote"].get("expired")
                 and r["latest_quote"].get("price_excl_tax") is not None
                 and not r["latest_quote"].get("price_excl_tax_converted")
             ]
             valid_incl = [
                 r["latest_quote"]["price_incl_tax"]
                 for r in sup_rows
-                if not r["latest_quote"].get("expired")
+                if (r.get("supplier_status") or "") not in _COMPARE_EXCLUDED_STATUSES
+                and not r["latest_quote"].get("expired")
                 and r["latest_quote"].get("price_incl_tax") is not None
                 and not r["latest_quote"].get("price_incl_tax_converted")
             ]
 
             unit_groups.append({
                 "unit": unit_key,
+                "currency": currency_key,
                 "suppliers": sup_rows,
                 "lowest_excl_tax": min(valid_excl) if valid_excl else None,
                 "lowest_incl_tax": min(valid_incl) if valid_incl else None,

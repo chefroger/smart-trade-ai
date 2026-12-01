@@ -12,7 +12,7 @@ function loadSuppliersUi() {
     const esc = (s) => String(s || '').replace(/[&<>"']/g, (ch) => escMap[ch]);
     return loadRegion(
         'suppliers-ui',
-        '{ _spBuildDirectoryRowsHtml, _spBuildCompareGroupsHtml, _spFormatSelfProduced, _spFormatPriceCell, _spFormatQuotedAt, _spBuildRfqRowsHtml, _spBuildRfqResponsesHtml, _spFormatRfqStatus, _spBuildPoRowsHtml, _spFormatCutoffBadge, _spBuildConsolidationCardsHtml, _spBuildPoolRowsHtml, _spBuildDeliveryAlertsBriefHtml, _spBuildOrderLinkedPosHtml, _spFormatExtractError, _spBuildExtractResultHtml }',
+        '{ _spBuildDirectoryRowsHtml, _spBuildCompareGroupsHtml, _spBuildScreeningSectionHtml, _spFormatSelfProduced, _spFormatPriceCell, _spFormatQuotedAt, _spBuildRfqRowsHtml, _spBuildRfqResponsesHtml, _spFormatRfqStatus, _spBuildRfqSupplierOptionsHtml, _spRfqAddNeedsConfirm, _spBuildPoRowsHtml, _spFormatCutoffBadge, _spBuildConsolidationCardsHtml, _spBuildPoolRowsHtml, _spBuildDeliveryAlertsBriefHtml, _spBuildOrderLinkedPosHtml, _spFormatExtractError, _spBuildExtractResultHtml }',
         { esc },
     );
 }
@@ -98,13 +98,68 @@ test('比价视图：按不同单位分组展示、自产三态、换算标记�
         no_quote_suppliers: [],
     });
 
-    assert.match(html, /单位组：件/);
-    assert.match(html, /单位组：kg/);
+    assert.match(html, /单位 · 币种：件 · 未填币种/);
+    assert.match(html, /单位 · 币种：kg · 未填币种/);
     assert.match(html, /自产/);
     assert.match(html, /待确认/);
     assert.match(html, /CNY 108<\/span><span class="sp-conv">换算<\/span>/);
     assert.match(html, /is-expired/);
     assert.match(html, /已过期/);
+});
+
+test('W1：比价视图按单位和币种分组、最低价带币种、展示状态列与黑名单标灰', () => {
+    const ui = loadSuppliersUi();
+    const html = ui._spBuildCompareGroupsHtml({
+        product_name: '水杯',
+        unit_groups: [
+            {
+                unit: '个',
+                currency: 'CNY',
+                lowest_excl_tax: null,
+                lowest_incl_tax: 0.2,
+                suppliers: [
+                    {
+                        supplier_name: '合作厂',
+                        supplier_status: '合作中',
+                        product: { is_self_produced: 1 },
+                        latest_quote: { currency: 'CNY', price_incl_tax: 0.2, quoted_at: '2026-11-30', expired: false },
+                        quote_count: 1,
+                    },
+                    {
+                        supplier_name: '黑名单厂',
+                        supplier_status: '黑名单',
+                        product: { is_self_produced: 2 },
+                        latest_quote: { currency: 'CNY', price_incl_tax: 0.1, quoted_at: '2026-11-30', expired: false },
+                        quote_count: 1,
+                    },
+                ],
+            },
+            {
+                unit: '个',
+                currency: 'USD',
+                lowest_excl_tax: null,
+                lowest_incl_tax: 1.2,
+                suppliers: [
+                    {
+                        supplier_name: '美元厂',
+                        supplier_status: '合作中',
+                        product: { is_self_produced: 1 },
+                        latest_quote: { currency: 'USD', price_incl_tax: 1.2, quoted_at: '2026-11-30', expired: false },
+                        quote_count: 1,
+                    },
+                ],
+            },
+        ],
+        no_quote_suppliers: [],
+    });
+
+    assert.match(html, /单位 · 币种：个 · CNY/);
+    assert.match(html, /单位 · 币种：个 · USD/);
+    assert.match(html, /最低含税：0\.2 CNY/);
+    assert.match(html, /最低含税：1\.2 USD/);
+    assert.match(html, /<th>状态<\/th>/);
+    assert.match(html, /黑名单/);
+    assert.match(html, /is-excluded/);
 });
 
 test('O-供3：空报价日期在前端显示「日期未注明」', () => {
@@ -315,4 +370,150 @@ test('工单 #5：AI 抽取复用 TradeWait 长任务等待组件，结束后销
     assert.match(SRC, /TradeWait\.mount\(host,\s*\{[\s\S]*?mode:\s*'task'/, '必须复用 TradeWait(mode=task)');
     assert.match(SRC, /\/api\/trade\/suppliers\/extract\/jobs/, '应通过后台抽取作业接口获取真实进度');
     assert.match(SRC, /_spState\.extractWait\.destroy\(\)/, '结束后必须销毁并移除等待组件');
+});
+
+test('W1：询价单下拉标出暂停和黑名单，只有暂停加入前需要确认', () => {
+    const ui = loadSuppliersUi();
+    const html = ui._spBuildRfqSupplierOptionsHtml([
+        { id: 1, name: '合作厂', status: '合作中' },
+        { id: 2, name: '暂停厂', status: '暂停' },
+        { id: 3, name: '黑名单厂', status: '黑名单' },
+        { id: 4, name: '候选厂', status: '候选' },
+    ]);
+    assert.match(html, /暂停厂（暂停）/);
+    assert.match(html, /黑名单厂（黑名单，不能加入）/);
+    assert.match(html, /<option value="3"[^>]*disabled/);
+    assert.match(html, /<option value="1"[^>]*>合作厂<\/option>/);
+    assert.match(html, /<option value="4"[^>]*>候选厂<\/option>/);
+    assert.doesNotMatch(html, /合作厂（/);
+    assert.doesNotMatch(html, /候选厂（/);
+    assert.equal(ui._spRfqAddNeedsConfirm('暂停'), true);
+    assert.equal(ui._spRfqAddNeedsConfirm('合作中'), false);
+    assert.equal(ui._spRfqAddNeedsConfirm('候选'), false);
+
+    const rows = ui._spBuildRfqResponsesHtml([
+        { id: 9, supplier_name: '暂停厂', supplier_status: '暂停', responded: 0, selected: 0 },
+    ]);
+    assert.match(rows, /class="sp-st s-pause">暂停</);
+});
+
+test('W6：详情页合规筛查区块展示未发现命中文案（不含通过/安全）、命中与降级标红', () => {
+    const ui = loadSuppliersUi();
+    const cleanHtml = ui._spBuildScreeningSectionHtml({
+        id: 1,
+        extra2: JSON.stringify({
+            screening: {
+                checked_at: '2026-12-01 08:00:00',
+                status: 'ok',
+                hits: [],
+                coverage: {
+                    OFAC: { entries: 100, fetched_at: '2026-11-30', degraded: false },
+                    UFLPA: { entries: 0, fetched_at: null, degraded: true },
+                },
+            },
+        }),
+    });
+    assert.match(cleanHtml, /合规筛查/);
+    // UFLPA 已降级：按覆盖取更差的 partial，不再写不带限定的「未发现命中（覆盖：…）」
+    assert.match(cleanHtml, /已就绪的名单/);
+    assert.match(cleanHtml, /OFAC/);
+    assert.match(cleanHtml, /UFLPA/);
+    assert.match(cleanHtml, /不构成结论/);
+    assert.doesNotMatch(cleanHtml, /未发现命中（覆盖：/);
+    assert.doesNotMatch(cleanHtml, /通过/);
+    assert.doesNotMatch(cleanHtml, /安全/);
+    assert.match(cleanHtml, /已降级/);
+    assert.match(cleanHtml, /sp-rescreen-btn/);
+
+    const hitHtml = ui._spBuildScreeningSectionHtml({
+        id: 2,
+        extra2: {
+            screening: {
+                checked_at: '2026-12-01 08:00:00',
+                status: 'ok',
+                hits: [{ list: 'UFLPA', matched_value: 'Example Co.', confirmation: 'confirmed', score: 1.0 }],
+                coverage: { UFLPA: { entries: 50, fetched_at: '2026-11-30', degraded: false } },
+            },
+        },
+    });
+    assert.match(hitHtml, /\[UFLPA\]/);
+    assert.match(hitHtml, /Example Co\./);
+    assert.match(hitHtml, /精确命中/);
+    assert.doesNotMatch(hitHtml, /未就绪名单/);
+});
+
+test('F1：筛查区块按 unavailable / partial / ok / 旧数据四档渲染', () => {
+    const ui = loadSuppliersUi();
+    const lists = ['OFAC', 'OFAC_NS', 'CSL', 'UN', 'EU', 'UK', 'UFLPA'];
+    const allDown = {};
+    lists.forEach((name) => {
+        allDown[name] = { entries: 0, fetched_at: null, degraded: true };
+    });
+    const unavailableHtml = ui._spBuildScreeningSectionHtml({
+        extra2: {
+            screening: {
+                checked_at: '2026-12-01 08:00:00',
+                status: 'unavailable',
+                hits: [],
+                unavailable_lists: lists,
+                coverage: allDown,
+            },
+        },
+    });
+    assert.match(unavailableHtml, /未能完成筛查/);
+    assert.match(unavailableHtml, /不构成/);
+    assert.doesNotMatch(unavailableHtml, /未发现命中/);
+    assert.doesNotMatch(unavailableHtml.replace(/或通过官方渠道/g, ''), /通过/);
+    assert.doesNotMatch(unavailableHtml, /安全/);
+    lists.forEach((name) => assert.match(unavailableHtml, new RegExp(name)));
+
+    const partialCov = {};
+    lists.forEach((name) => {
+        partialCov[name] = name === 'UFLPA'
+            ? { entries: 0, fetched_at: null, degraded: true }
+            : { entries: 10, fetched_at: '2026-11-30', degraded: false };
+    });
+    const partialHtml = ui._spBuildScreeningSectionHtml({
+        extra2: {
+            screening: {
+                status: 'partial',
+                hits: [],
+                coverage: partialCov,
+            },
+        },
+    });
+    assert.match(partialHtml, /已就绪的名单/);
+    assert.match(partialHtml, /UFLPA/);
+    assert.match(partialHtml, /不构成结论/);
+
+    const okCov = {};
+    lists.forEach((name) => {
+        okCov[name] = { entries: 10, fetched_at: '2026-11-30', degraded: false };
+    });
+    const okHtml = ui._spBuildScreeningSectionHtml({
+        extra2: { screening: { status: 'ok', hits: [], coverage: okCov } },
+    });
+    assert.match(okHtml, /未发现命中（覆盖：OFAC \/ OFAC_NS \/ CSL \/ UN \/ EU \/ UK \/ UFLPA）/);
+    assert.doesNotMatch(okHtml, /未能完成筛查/);
+
+    const legacyHtml = ui._spBuildScreeningSectionHtml({
+        extra2: { screening: { status: 'ok', hits: [], coverage: allDown } },
+    });
+    assert.match(legacyHtml, /未能完成筛查/);
+    assert.doesNotMatch(legacyHtml, /未发现命中/);
+    assert.doesNotMatch(legacyHtml.replace(/或通过官方渠道/g, ''), /通过/);
+    assert.doesNotMatch(legacyHtml, /安全/);
+
+    const hitPartialHtml = ui._spBuildScreeningSectionHtml({
+        extra2: {
+            screening: {
+                status: 'ok',
+                hits: [{ list: 'OFAC', matched_value: 'Example Co.', confirmation: 'confirmed', score: 1 }],
+                coverage: partialCov,
+            },
+        },
+    });
+    assert.match(hitPartialHtml, /\[OFAC\]/);
+    assert.match(hitPartialHtml, /未就绪名单/);
+    assert.match(hitPartialHtml, /UFLPA/);
 });

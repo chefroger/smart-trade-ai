@@ -1,0 +1,58 @@
+# 常见品类 → 产业集群内置参考表（W5 从 SKILL.md 迁出）
+# 这是内置参考表，表里没有的品类用 web_search 现场查。
+
+[[clusters]]
+category = "五金/门锁/保温杯"
+locations = ["浙江永康", "广东揭阳（不锈钢）"]
+
+[[clusters]]
+category = "灯饰/照明"
+locations = ["广东中山古镇", "浙江余姚（灯具）"]
+
+[[clusters]]
+category = "模具/注塑/精密件"
+locations = ["广东东莞", "浙江宁波/台州", "江苏昆山"]
+
+[[clusters]]
+category = "纺织/面料/印染"
+locations = ["浙江绍兴柯桥", "江苏吴江盛泽"]
+
+[[clusters]]
+category = "家纺/毛巾"
+locations = ["江苏南通"]
+
+[[clusters]]
+category = "陶瓷/卫浴"
+locations = ["广东佛山", "福建泉州（瓷砖/卫浴）"]
+
+[[clusters]]
+category = "塑料制品"
+locations = ["浙江余姚", "广东汕头"]
+
+[[clusters]]
+category = "鞋/箱包"
+locations = ["浙江温州", "福建晋江", "河北白沟（箱包）"]
+
+[[clusters]]
+category = "玩具/母婴"
+locations = ["广东汕头澄海", "江苏扬州（毛绒）"]
+
+[[clusters]]
+category = "椅业/家具"
+locations = ["浙江安吉", "广东顺德"]
+
+[[clusters]]
+category = "眼镜/镜片"
+locations = ["江苏丹阳"]
+
+[[clusters]]
+category = "汽配/摩配"
+locations = ["浙江玉环", "重庆（摩配）"]
+
+[[clusters]]
+category = "轴承/紧固件"
+locations = ["山东临清", "河北邯郸"]
+
+[[clusters]]
+category = "电子/PCB"
+locations = ["广东深圳/东莞", "江苏苏州"]

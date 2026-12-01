@@ -50,6 +50,7 @@ ALLOWED_HOSTS = frozenset({
     "scsanctions.un.org",
     "webgate.ec.europa.eu",
     "sanctionslist.fcdo.gov.uk",
+    "www.dhs.gov",
 })
 
 # 官方站点的已知跨主机跳转：入口主机 → ((目标**确切主机**, 路径前缀), ...)。
@@ -123,6 +124,10 @@ SOURCES: tuple[Source, ...] = (
     Source(
         "UK", "英国制裁名单", "uk",
         ("https://sanctionslist.fcdo.gov.uk/docs/UK-Sanctions-List.csv",),
+    ),
+    Source(
+        "UFLPA", "美国 DHS UFLPA 实体清单", "uflpa",
+        ("https://www.dhs.gov/uflpa-entity-list",),
     ),
 )
 
@@ -293,6 +298,8 @@ def parse_source(source: Source, payloads: list[bytes]) -> ParsedList:
     if source.kind == "uk":
         with _large_csv_fields():
             return _parse_uk(source, text)
+    if source.kind == "uflpa":
+        return _parse_uflpa(source, text)
     raise ValueError(f"未知名单类型: {source.kind}")
 
 
@@ -515,4 +522,140 @@ def _parse_uk(source: Source, text: str) -> ParsedList:
     return ParsedList(
         label=source.label, source_url=source.urls[0],
         primary=len(rows) - aliases, aliases=aliases, rows_total=rows_total, rows=rows,
+    )
+
+
+def _parse_uflpa(source: Source, text: str) -> ParsedList:
+    """DHS UFLPA HTML 表格解析：提取首列实体主名与括号内别名。"""
+    import html as _html
+    import re as _re
+    from html.parser import HTMLParser
+
+    class _TableParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.in_table = False
+            self.in_tr = False
+            self.in_td = False
+            self.cur_cell: list[str] = []
+            self.cur_row: list[str] = []
+            self.rows: list[list[str]] = []
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            t = tag.lower()
+            if t == "table":
+                self.in_table = True
+            elif t == "tr" and self.in_table:
+                self.in_tr = True
+                self.cur_row = []
+            elif t == "td" and self.in_tr:
+                self.in_td = True
+                self.cur_cell = []
+
+        def handle_endtag(self, tag: str) -> None:
+            t = tag.lower()
+            if t == "td" and self.in_td:
+                self.in_td = False
+                cell_text = _re.sub(r"\s+", " ", _html.unescape("".join(self.cur_cell))).strip()
+                self.cur_row.append(cell_text)
+            elif t == "tr" and self.in_tr:
+                self.in_tr = False
+                if self.cur_row:
+                    self.rows.append(self.cur_row)
+            elif t == "table":
+                self.in_table = False
+
+        def handle_data(self, data: str) -> None:
+            if self.in_td:
+                self.cur_cell.append(data)
+
+    parser = _TableParser()
+    parser.feed(text)
+    parser.close()
+
+    # 别名引导语。including / and N aliases 允许英文数词或数字；括号内容另做配对扫描。
+    alias_intro_re = _re.compile(
+        r"^\s*(?:"
+        r"also\s+known\s+as|formerly\s+known\s+as|a\.k\.a\.?|f\.k\.a\.?|"
+        r"including\b.*?\balias(?:es)?|"
+        r"and\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|"
+        r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|"
+        r"nineteen|twenty)\s+alias(?:es)?"
+        r")\s*[:：]?\s*",
+        _re.IGNORECASE,
+    )
+    subsidiary_re = _re.compile(r"\s+and\s+(?:its\s+)?subsidiaries\s*$", _re.IGNORECASE)
+
+    def _paren_blocks(text: str) -> list[tuple[int, int, str]]:
+        """顶层括号区间，允许内部再套一层。"""
+        blocks: list[tuple[int, int, str]] = []
+        i = 0
+        while i < len(text):
+            if text[i] != "(":
+                i += 1
+                continue
+            depth = 1
+            j = i + 1
+            while j < len(text) and depth:
+                if text[j] == "(":
+                    depth += 1
+                elif text[j] == ")":
+                    depth -= 1
+                j += 1
+            if depth == 0:
+                blocks.append((i, j, text[i + 1:j - 1]))
+                i = j
+            else:
+                i += 1
+        return blocks
+
+    def _split_aliases(chunk: str) -> list[str]:
+        """只按分号拆。裸 and 留在实体名里（Trade and Business）。"""
+        found: list[str] = []
+        for part in _re.split(r";\s*and\b|;", chunk, flags=_re.IGNORECASE):
+            cleaned = part.strip(" \t\r\n,;:\"'")
+            if cleaned:
+                found.append(cleaned)
+        return found
+
+    rows: list[tuple[str, str, str]] = []
+    primary = 0
+    aliases = 0
+    rows_total = 0
+
+    for cells in parser.rows:
+        raw_name = (cells[0] if cells else "").strip()
+        if not raw_name:
+            continue
+        rows_total += 1
+        alias_list: list[str] = []
+        alias_spans: list[tuple[int, int]] = []
+        for start, end, inner in _paren_blocks(raw_name):
+            intro = alias_intro_re.match(inner)
+            if intro is None:
+                continue
+            alias_spans.append((start, end))
+            alias_list.extend(_split_aliases(inner[intro.end():]))
+
+        main_name = raw_name
+        for start, end in reversed(alias_spans):
+            main_name = main_name[:start] + main_name[end:]
+        main_name = subsidiary_re.sub("", _re.sub(r"\s+", " ", main_name)).strip(" ,;")
+        if not main_name:
+            continue
+        # 这张表没有国家列，不推测填写。
+        rows.append((main_name, "", "entity"))
+        primary += 1
+        for al in alias_list:
+            if al.casefold() != main_name.casefold():
+                rows.append((al, "", "entity"))
+                aliases += 1
+
+    return ParsedList(
+        label=source.label,
+        source_url=source.urls[0],
+        primary=primary,
+        aliases=aliases,
+        rows_total=rows_total,
+        rows=rows,
     )

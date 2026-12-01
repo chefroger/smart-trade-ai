@@ -567,12 +567,15 @@ def add_rfq_response(rfq_id: int, company_id: int, supplier_id: Any) -> dict | N
             return None
 
         sup = conn.execute(
-            "SELECT id FROM suppliers WHERE id = ? AND company_id = ?",
+            "SELECT id, status FROM suppliers WHERE id = ? AND company_id = ?",
             (sup_id, company_id),
         ).fetchone()
         # 供应商不存在或跨公司
         if not sup:
             raise RfqError("供应商不存在或不属于当前公司")
+        # 黑名单供应商禁止加入询价单（暂停仍允许）
+        if sup["status"] == "黑名单":
+            raise RfqError("该供应商在黑名单中，不能加入询价单")
 
         # 同一询价单里一家只占一行：重复加入直接返回既有行
         existing = conn.execute(

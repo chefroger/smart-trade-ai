@@ -29,6 +29,7 @@ BUDGETS = {
     "b2b-doc-generation": (1500, "标准外贸单证字段清单"),
     "b2b-customer-intel": (1500, "15 维度画像结构"),
     "b2b-cold-outreach": (1500, "6 封标准邮件推进序列"),
+    "b2b-china-leads": (1939, "四条硬红线"),
 }
 
 # 与 trade/skill_router.augment_query() 里的段头保持一致。
@@ -80,10 +81,20 @@ def test_runtime_stays_within_per_skill_budget():
         assert size <= limit, f"{name} 运行时注入 {size} 字符，超过预算 {limit}"
 
 
+_TOP5_COMPRESSED = (
+    "b2b-linkedin-marketing",
+    "b2b-platform",
+    "b2b-doc-generation",
+    "b2b-customer-intel",
+    "b2b-cold-outreach",
+)
+
+
 def test_full_rules_moved_to_body_not_deleted():
     for name, (_limit, marker) in BUDGETS.items():
         text = _text(name)
-        assert "## 详细规则（skill_view 按需加载）" in text, f"{name} 缺详细规则入口"
+        if name in _TOP5_COMPRESSED:
+            assert "## 详细规则（skill_view 按需加载）" in text, f"{name} 缺详细规则入口"
         assert marker in text, f"{name} 的详细规则标记丢失：{marker}"
 
 
@@ -94,7 +105,7 @@ def test_injection_points_to_skill_view():
 
 
 def test_total_runtime_budget_of_top5():
-    total = sum(len(_runtime_injection(name)) for name in BUDGETS)
+    total = sum(len(_runtime_injection(name)) for name in _TOP5_COMPRESSED)
     assert total <= TOTAL_BUDGET, (
         f"前 5 大运行时注入合计 {total} 字符，超过预算 {TOTAL_BUDGET}"
     )

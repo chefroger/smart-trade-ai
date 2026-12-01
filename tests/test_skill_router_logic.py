@@ -737,3 +737,88 @@ def test_o26_check_point_company_name_is_not_stripped():
 
     assert extract_osint_name("Check Point Software") == "Check Point Software"
     assert extract_osint_name("Is Check Point Software sanctioned?") == "Check Point Software"
+
+
+# ── W4：国内竞品/同行触发词与反例守卫（2026-12-01）─────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "美国市场有哪些对手",
+        "欧洲有哪些对手在卖瑜伽垫",
+        "亚马逊上有哪些对手",
+    ],
+)
+def test_w4_overseas_competitor_not_routed_to_china_leads(query):
+    """F2：没有国内限定的「有哪些对手」不得派给国内找厂技能。"""
+    from trade.skill_router import match_skill
+
+    matched = match_skill(query)
+    assert matched is None or matched["name"] != "b2b-china-leads"
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "帮我找国内的竞品",
+        "帮我挖一下同行",
+        "国内有哪些对手在出口LED灯",
+        "帮我找竞品厂家",
+        "国内竞品",
+        "国内的竞品",
+        "国内同行",
+        "国内的同行",
+        "国内对手",
+        "国内的对手",
+        "挖同行",
+        "找同行",
+        "同行工厂",
+    ],
+)
+def test_w4_china_leads_competitor_triggers(query):
+    """W4：国内竞品/同行限定短语命中 b2b-china-leads。"""
+    from trade.skill_router import match_skill
+
+    matched = match_skill(query)
+    assert matched is not None and matched["name"] == "b2b-china-leads"
+
+
+@pytest.mark.parametrize(
+    ("query", "forbidden_skill", "expected_skill"),
+    [
+        ("帮我做竞品分析", "b2b-china-leads", "b2b-market-analysis"),
+        ("竞争对手分析", "b2b-china-leads", "b2b-market-analysis"),
+        ("同行社媒分析", "b2b-china-leads", "b2b-social-media"),
+        ("海关数据", "b2b-china-leads", "b2b-customs-data"),
+        ("OEM 合同怎么签", "b2b-china-leads", None),
+    ],
+)
+def test_w4_negative_examples_not_hijacked_by_china_leads(query, forbidden_skill, expected_skill):
+    """W4：反例不越界到 b2b-china-leads，原有技能归属不变。"""
+    from trade.skill_router import match_skill
+
+    matched = match_skill(query)
+    if expected_skill is None:
+        assert matched is None or matched["name"] != forbidden_skill
+    else:
+        assert matched is not None and matched["name"] == expected_skill
+
+
+@pytest.mark.xfail(strict=True, reason="关键词路由器无负向排除机制，且未收录纯描述性长句；记录现状待后续语义/负向路由处理")
+@pytest.mark.parametrize(
+    "query",
+    [
+        "谁在国内做和我一样的蓝牙耳机",
+        "帮我比一下这几家供应商的价格",
+    ],
+)
+def test_w4_known_keyword_router_gaps_xfail(query):
+    """W4：记录关键词路由器尚不能覆盖的语义问句与比价冲突句。"""
+    from trade.skill_router import match_skill
+
+    matched = match_skill(query)
+    if "蓝牙耳机" in query:
+        assert matched is not None and matched["name"] == "b2b-china-leads"
+    else:
+        assert matched is None or matched["name"] != "b2b-china-leads"

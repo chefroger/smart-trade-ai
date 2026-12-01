@@ -104,15 +104,26 @@ function _spBuildCompareGroupsHtml(result) {
     }
     const parts = [];
     groups.forEach(function (g) {
+        const curText = g.currency ? esc(String(g.currency)) : '未填币种';
+        const curSuffix = g.currency ? (' ' + esc(String(g.currency))) : '';
         const lowExcl = (g.lowest_excl_tax !== null && g.lowest_excl_tax !== undefined)
-            ? ('最低不含税：' + esc(String(g.lowest_excl_tax))) : '';
+            ? ('最低不含税：' + esc(String(g.lowest_excl_tax)) + curSuffix) : '';
         const lowIncl = (g.lowest_incl_tax !== null && g.lowest_incl_tax !== undefined)
-            ? ('最低含税：' + esc(String(g.lowest_incl_tax))) : '';
+            ? ('最低含税：' + esc(String(g.lowest_incl_tax)) + curSuffix) : '';
         const lowSummary = [lowExcl, lowIncl].filter(Boolean).join(' · ') || '暂无有效原价最低值';
         const rows = (g.suppliers || []).map(function (row) {
             const prod = row.product || {};
             const lq = row.latest_quote || {};
-            const rowCls = lq.expired ? 'is-expired' : '';
+            const supStatus = row.supplier_status || '';
+            const isExcluded = supStatus === '黑名单' || supStatus === '暂停';
+            const clsList = [];
+            if (lq.expired) clsList.push('is-expired');
+            if (isExcluded) clsList.push('is-excluded');
+            const rowCls = clsList.join(' ');
+            const stCls = _SP_STATUS_CLASS[supStatus] || 's-cand';
+            const statusHtml = supStatus
+                ? ('<span class="sp-st ' + stCls + '">' + esc(supStatus) + '</span>')
+                : '<span class="sp-mut">—</span>';
             const lead = prod.lead_time_text || (prod.lead_time_days !== null && prod.lead_time_days !== undefined ? (String(prod.lead_time_days) + ' 天') : '—');
             const moqVal = (prod.moq !== null && prod.moq !== undefined) ? prod.moq : lq.moq;
             const moqText = (moqVal !== null && moqVal !== undefined && moqVal !== '') ? esc(String(moqVal)) : '—';
@@ -122,6 +133,7 @@ function _spBuildCompareGroupsHtml(result) {
             return '<tr class="' + rowCls + '">'
                 + '<td><div class="rname">' + esc(row.supplier_name) + '</div>'
                 + (row.payment_terms ? '<div class="rsub">' + esc(row.payment_terms) + '</div>' : '') + '</td>'
+                + '<td>' + statusHtml + '</td>'
                 + '<td>' + _spFormatSelfProduced(prod.is_self_produced !== undefined ? prod.is_self_produced : 2) + '</td>'
                 + '<td>' + (prod.quality_note ? esc(prod.quality_note) : '<span class="sp-mut">—</span>') + '</td>'
                 + '<td>' + esc(lead) + '</td>'
@@ -134,9 +146,9 @@ function _spBuildCompareGroupsHtml(result) {
         }).join('');
         parts.push(
             '<div class="sp-cmp-grp">'
-            + '<div class="gh"><span>单位组：' + esc(g.unit) + '</span><span class="r">' + lowSummary + '</span></div>'
+            + '<div class="gh"><span>单位 · 币种：' + esc(g.unit) + ' · ' + curText + '</span><span class="r">' + lowSummary + '</span></div>'
             + '<table class="sp-cmp"><thead><tr>'
-            + '<th>供应商</th><th>自产</th><th>质量备注</th><th>交期</th><th>MOQ</th>'
+            + '<th>供应商</th><th>状态</th><th>自产</th><th>质量备注</th><th>交期</th><th>MOQ</th>'
             + '<th>不含税价</th><th>含税价</th><th>历史区间</th><th>最近报价日期</th>'
             + '</tr></thead><tbody>' + rows + '</tbody></table></div>'
         );
@@ -192,6 +204,26 @@ function _spBuildRfqRowsHtml(items) {
     }).join('');
 }
 
+function _spBuildRfqSupplierOptionsHtml(suppliers) {
+    return (suppliers || []).map(function (s) {
+        const status = s.status || '';
+        let label = s.name || '';
+        let disabled = '';
+        if (status === '暂停') {
+            label += '（暂停）';
+        } else if (status === '黑名单') {
+            label += '（黑名单，不能加入）';
+            disabled = ' disabled';
+        }
+        return '<option value="' + esc(String(s.id)) + '"' + disabled
+            + ' data-status="' + esc(status) + '">' + esc(label) + '</option>';
+    }).join('');
+}
+
+function _spRfqAddNeedsConfirm(status) {
+    return status === '暂停';
+}
+
 function _spBuildRfqResponsesHtml(responses) {
     if (!responses || !responses.length) {
         return '<tr><td colspan="8"><div class="sp-state"><h3>暂未添加供应商</h3><p>在上方选择本公司供应商加入本采购询价单。</p></div></td></tr>';
@@ -213,8 +245,11 @@ function _spBuildRfqResponsesHtml(responses) {
         const selBtn = isSel
             ? '<button type="button" class="btn" data-rfq-unselect="' + rid + '">取消选定</button>'
             : '<button type="button" class="btn btn-primary" data-rfq-select="' + rid + '">选定</button>';
+        const pauseTag = r.supplier_status === '暂停'
+            ? ' <span class="sp-st s-pause">暂停</span>'
+            : '';
         return '<tr class="' + rowCls + '" data-rfq-resp-row="' + rid + '">'
-            + '<td><div class="rname">' + esc(r.supplier_name || '') + '</div>'
+            + '<td><div class="rname">' + esc(r.supplier_name || '') + pauseTag + '</div>'
             + (isSel ? '<div class="rsub" style="color:var(--accent);font-weight:600;">已选定供应商</div>' : '')
             + (r.quote_id ? '<div class="rsub">已沉淀报价 #' + esc(String(r.quote_id)) + '</div>' : '') + '</td>'
             + '<td><label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;">'
@@ -414,6 +449,106 @@ function _spBuildExtractResultHtml(er) {
         + '已处理文件：<b>' + esc(String(er.files_processed || 0)) + '</b>，生成待确认草稿：<b>' + esc(String(er.drafts_created || 0)) + '</b> 条，失败/跳过：<b>' + esc(String(failed.length)) + '</b> 个。'
         + ' <button type="button" class="sp-lnk" id="sp-go-drafts-btn">前往确认区审核 →</button></div>'
         + (failRows ? '<table class="sp-mini"><thead><tr><th>未处理 / 失败文件</th><th>原因</th></tr></thead><tbody>' + failRows + '</tbody></table>' : '');
+}
+
+function _spEffectiveScreening(scr) {
+    const covObj = (scr.coverage && typeof scr.coverage === 'object') ? scr.coverage : {};
+    const available = [];
+    const unavailable = [];
+    Object.keys(covObj).forEach(function (name) {
+        const info = covObj[name] || {};
+        const usable = Number(info.entries || 0) > 0 && !info.degraded;
+        if (usable) available.push(name);
+        else unavailable.push(name);
+    });
+    let derived = 'unavailable';
+    if (Object.keys(covObj).length && available.length === Object.keys(covObj).length) derived = 'ok';
+    else if (available.length > 0) derived = 'partial';
+    const rank = { ok: 0, partial: 1, unavailable: 2 };
+    const stored = (scr.status === 'partial' || scr.status === 'unavailable') ? scr.status : 'ok';
+    const status = rank[stored] > rank[derived] ? stored : derived;
+    return { status: status, available: available, unavailable: unavailable };
+}
+
+function _spScreeningHitsHtml(hits) {
+    return '<div style="margin-top:6px;">' + hits.map(function (h) {
+        const conf = h.confirmation === 'confirmed' ? '精确命中' : '疑似相近';
+        return '<div style="font-size:12px;padding:4px 6px;margin-bottom:4px;border-left:3px solid var(--danger,#c92a2a);background:rgba(201,42,42,.06);">'
+            + '<b>[' + esc(h.list || '') + ']</b> ' + esc(h.matched_value || '')
+            + ' <span class="sp-mut">（' + esc(conf) + '，需人工核对）</span></div>';
+    }).join('') + '</div>';
+}
+
+function _spScreeningConclusionHtml(eff, hits, covKeys) {
+    if (hits.length > 0) {
+        let html = _spScreeningHitsHtml(hits);
+        if (eff.status === 'partial' && eff.unavailable.length) {
+            html += '<div style="font-size:12px;padding:4px 0;">未就绪名单：'
+                + eff.unavailable.map(esc).join('、') + '</div>';
+        }
+        return html;
+    }
+    if (eff.status === 'unavailable') {
+        const listed = eff.unavailable.length
+            ? '（' + eff.unavailable.map(esc).join('、') + '未下载或已失效）'
+            : '';
+        return '<div style="font-size:12px;color:var(--danger,#c92a2a);padding:4px 0;">'
+            + '未能完成筛查：制裁名单暂不可用' + listed
+            + '，本次不构成「无命中」结论，请稍后点「重新筛查」或通过官方渠道人工复核。</div>';
+    }
+    if (eff.status === 'partial') {
+        return '<div style="font-size:12px;padding:4px 0;">在已就绪的名单（'
+            + eff.available.map(esc).join('、') + '）中未发现命中；'
+            + eff.unavailable.map(esc).join('、') + '未就绪，这部分不构成结论。</div>';
+    }
+    const covSummary = covKeys.length ? covKeys.map(esc).join(' / ') : '本地名单';
+    return '<div style="font-size:12px;padding:4px 0;">未发现命中（覆盖：' + covSummary + '）</div>';
+}
+
+function _spBuildScreeningSectionHtml(d) {
+    let e2 = {};
+    if (d && d.extra2) {
+        if (typeof d.extra2 === 'string') {
+            try { e2 = JSON.parse(d.extra2) || {}; } catch (_err) { e2 = {}; }
+        } else if (typeof d.extra2 === 'object') {
+            e2 = d.extra2;
+        }
+    }
+    const scr = e2.screening;
+    const btnHtml = '<button type="button" class="btn" id="sp-rescreen-btn">重新筛查</button>';
+    if (!scr || typeof scr !== 'object') {
+        return '<div class="sp-sec"><div class="sp-sec-h"><span class="t">合规筛查</span>'
+            + '<div class="acts">' + btnHtml + '</div></div>'
+            + '<div class="sp-mut" style="font-size:12px;padding:6px 0;">尚未执行合规筛查</div></div>';
+    }
+    const covObj = (scr.coverage && typeof scr.coverage === 'object') ? scr.coverage : {};
+    const covKeys = Object.keys(covObj);
+    const covHtml = covKeys.length
+        ? covKeys.map(function (k) {
+            const info = covObj[k] || {};
+            const ent = info.entries != null ? String(info.entries) + ' 条' : '0 条';
+            const dt = info.fetched_at ? String(info.fetched_at).slice(0, 10) : '未更新';
+            const style = info.degraded ? 'color:var(--danger,#c92a2a);font-weight:600;' : '';
+            const degTag = info.degraded ? '（已降级）' : '';
+            return '<span style="margin-right:8px;' + style + '">' + esc(k) + '（' + esc(ent) + ' · ' + esc(dt) + esc(degTag) + '）</span>';
+        }).join('')
+        : '<span class="sp-mut">无名单覆盖信息</span>';
+
+    const hits = Array.isArray(scr.hits) ? scr.hits : [];
+    const eff = _spEffectiveScreening(scr);
+    const bodyHtml = _spScreeningConclusionHtml(eff, hits, covKeys);
+
+    const nameCovHtml = scr.name_coverage
+        ? '<div class="sp-mut" style="font-size:11.5px;margin-top:4px;">' + esc(scr.name_coverage) + '</div>'
+        : '';
+
+    return '<div class="sp-sec"><div class="sp-sec-h"><span class="t">合规筛查</span>'
+        + '<div class="acts">' + btnHtml + '</div></div>'
+        + '<div class="sp-kv">'
+        + '<div class="k">筛查时间</div><div class="v">' + esc(scr.checked_at || '—') + '</div>'
+        + '<div class="k">名单覆盖</div><div class="v">' + covHtml + '</div>'
+        + '</div>'
+        + bodyHtml + nameCovHtml + '</div>';
 }
 // #endregion suppliers-ui
 
@@ -696,6 +831,7 @@ function _spRenderDetail(body, d) {
         + '<div class="k">来源</div><div class="v">' + esc(d.source || '—') + '</div>'
         + '<div class="k">备注</div><div class="v">' + esc(d.note || '—') + '</div>'
         + '</div></div>'
+        + _spBuildScreeningSectionHtml(d)
         + '<div class="sp-sec"><div class="sp-sec-h"><span class="t">联系人（' + esc(String((d.contacts || []).length)) + '）</span>'
         + '<div class="acts"><button type="button" class="btn" id="sp-add-contact-btn">+ 新增联系人</button></div></div>'
         + contactsHtml + '</div>'
@@ -717,6 +853,15 @@ function _spRenderDetail(body, d) {
     });
     body.querySelector('#sp-edit-sup-btn').addEventListener('click', function () { _spOpenSupplierModal(d); });
     body.querySelector('#sp-del-sup-btn').addEventListener('click', function () { _spOpenDeleteSupplierModal(d); });
+    const rescreenBtn = body.querySelector('#sp-rescreen-btn');
+    if (rescreenBtn) {
+        rescreenBtn.addEventListener('click', async function () {
+            rescreenBtn.disabled = true;
+            const res = await api('POST', '/api/trade/suppliers/' + d.id + '/screen');
+            rescreenBtn.disabled = false;
+            if (res) _spOpenDetail(d.id);
+        });
+    }
     body.querySelector('#sp-add-contact-btn').addEventListener('click', function () { _spOpenContactModal(d.id, null); });
     body.querySelector('#sp-add-prod-btn').addEventListener('click', function () { _spOpenProductModal(d.id, null); });
     body.querySelector('#sp-add-quote-btn').addEventListener('click', function () { _spOpenQuoteModal(d.id, null); });
@@ -1500,9 +1645,15 @@ function _spRenderRfqDetail(body, d) {
     const qtyText = (d.quantity !== null && d.quantity !== undefined && d.quantity !== '')
         ? (esc(String(d.quantity)) + (d.unit ? ' ' + esc(d.unit) : ''))
         : (d.unit ? esc(d.unit) : '—');
-    const supOpts = (_spState.suppliers || []).map(function (s) {
-        return '<option value="' + esc(String(s.id)) + '">' + esc(s.name) + '</option>';
-    }).join('');
+    const supOpts = _spBuildRfqSupplierOptionsHtml(_spState.suppliers || []);
+    const responses = (d.responses || []).map(function (r) {
+        if (r.supplier_status) return r;
+        const found = (_spState.suppliers || []).find(function (s) {
+            return String(s.id) === String(r.supplier_id);
+        });
+        if (!found) return r;
+        return Object.assign({}, r, { supplier_status: found.status || '' });
+    });
 
     body.innerHTML =
         '<div class="sp-detail-head">'
@@ -1530,7 +1681,7 @@ function _spRenderRfqDetail(body, d) {
         + '</div></div>'
         + '<div class="sp-table-wrap"><table class="sp-table">'
         + '<thead><tr><th>供应商</th><th style="width:92px;">是否已回</th><th style="width:96px;">不含税价</th><th style="width:150px;">含税价 / 币种</th><th style="width:165px;">交期</th><th style="width:82px;">MOQ</th><th>备注</th><th style="width:160px;">操作</th></tr></thead>'
-        + '<tbody>' + _spBuildRfqResponsesHtml(d.responses || []) + '</tbody></table></div></div>';
+        + '<tbody>' + _spBuildRfqResponsesHtml(responses) + '</tbody></table></div></div>';
 
     body.querySelector('#rfq-back-btn').addEventListener('click', function () {
         _spState.selectedRfqId = null;
@@ -1553,8 +1704,11 @@ function _spRenderRfqDetail(body, d) {
         }
     });
     body.querySelector('#rfq-add-sup-btn').addEventListener('click', async function () {
-        const sid = document.getElementById('rfq-add-sup-sel')?.value || '';
+        const sel = document.getElementById('rfq-add-sup-sel');
+        const sid = sel?.value || '';
         if (!sid) { toast('请先选择要加入的供应商'); return; }
+        const status = sel.options[sel.selectedIndex]?.getAttribute('data-status') || '';
+        if (_spRfqAddNeedsConfirm(status) && !confirm('该供应商当前为「暂停」状态，仍要加入本询价单吗？')) return;
         const res = await api('POST', '/api/trade/rfqs/' + d.id + '/responses', { supplier_id: Number(sid) });
         if (res) {
             toast('已加入采购询价单');

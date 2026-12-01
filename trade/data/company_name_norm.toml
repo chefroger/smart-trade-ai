@@ -1,0 +1,24 @@
+# 企业名称归一化规则配置（用于供应商去重，不剥离「科技」「贸易」等业务词）
+# 用户可在 ~/.trade/company_name_norm.toml 中覆盖 [norm] 下的列表；
+# 读取失败或格式损坏时自动回退内置默认规则。
+
+[norm]
+en_suffixes = [
+  "co., ltd.", "co.,ltd.", "co. ltd.", "co ltd",
+  "limited", "ltd.", "ltd",
+  "inc.", "inc",
+  "corp.", "corp",
+  "llc", "l.l.c.", "gmbh", "plc", "co.", "co",
+]
+
+zh_suffixes = [
+  "股份有限公司",
+  "有限责任公司",
+  "集团有限公司",
+  "有限公司",
+  "股份公司",
+  "集团",
+  "公司",
+]
+
+admin_chars = ["省", "市", "区", "县"]
