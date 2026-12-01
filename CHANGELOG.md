@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **优化挖竞品与市场分析技能提示词**：将 `b2b-china-leads` 挖竞品第 3 步改为人工量级检索与 ImportYeti 当前页/链接说明（明确查不到企业级出口记录属常态，`b2b-customs-data` 仅在已知公司名查美国进口痕迹时加载）；产业带表迁至 `skills/b2b-china-leads/references/industry_clusters.toml`；删去 `competitors.md` 存档建议、「每月复查竞品动态」及 `b2b-market-analysis` 中的「月销量估算」；同步 `injection_prompt`、正文与 `skill_registry`。
 - **对话识别更多找国内竞品的说法**：`b2b-china-leads` 补充「国内竞品 / 国内同行 / 国内对手 / 挖同行 / 找同行 / 同行工厂」等限定触发词，不扩裸词以免抢占竞品分析等技能。
 - **`platform_domains.toml` 新增官方公示站、展会站与国内平台分类**：新增 `official_registry`（如 `gsxt.gov.cn`）与 `trade_show`（如 `cantonfair.org.cn`）两类域名分类，并将 `taobao.com`、`tmall.com`、`jd.com`、`hc360.com`、`china.cn`、`b2b.baidu.com` 纳入 `b2b_marketplace`；找供应商时展会站留在主表，官方公示站折叠至「其他来源」。
 - **候选供应商入库加强去重与来源约束**：新增 `normalize_company_key`（基于 `trade/data/company_name_norm.toml` 可覆盖规则，统一全半角、去尾括号、法定后缀与首地名行政区划字）；`supplier_candidate_save` 支持两档判重（`already_exists` / `possible_duplicates` + `force_new`）、保存 `supplier_type` / `type_evidence` / `queried_at` / `name_en` / `contact.email`，并在缺少 `http(s)` `source_url` 时跳过写入联系方式（供应商照常建档）。
