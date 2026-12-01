@@ -316,7 +316,7 @@ injection_prompt: |
 ### Phase 5 · 沉淀（可选）
 
 - 线索存进客户库（客户管理功能）→ 分级 + 跟进计划
-- 找到的**厂家**线索可调用 `supplier_candidate_save` 存进供应商库（状态默认「候选」）；**入库前必须先把候选名单给用户确认，用户没点头不存**
+- 找到的**厂家**线索可调用 `supplier_candidate_save` 存进供应商库（状态默认「候选」，可传入 `supplier_type`、`type_evidence`、`queried_at`、`name_en`、`contact.email`；有电话/微信/邮箱时必须带 `http(s)` `source_url`；返回 `possible_duplicates` 时必须交给用户选择，不得自行传 `force_new` 重试）；**入库前必须先把候选名单给用户确认，用户没点头不存**
 - 竞品情报存进公司资料库（competitors.md）→ 定期更新（官网 News 是最容易变的部分）
 - 需要持续跟的：设置定时任务（如"每周一提醒跟进 A 级线索"、"每月复查竞品动态"）
 

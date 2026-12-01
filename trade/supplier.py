@@ -268,11 +268,18 @@ def create_supplier(
 
     conn = get_connection()
     try:
-        # 软去重检查：同公司已有同名供应商时收集提醒，但不阻断创建
-        dup_rows = conn.execute(
-            "SELECT id, name FROM suppliers WHERE company_id = ? AND LOWER(TRIM(name)) = LOWER(?)",
-            (company_id, clean_name),
+        # 软去重检查：用 normalize_company_key 对同公司供应商做归一化比对，只提醒不拦截
+        from trade.company_name import normalize_company_key
+
+        target_key = normalize_company_key(clean_name) or clean_name.casefold()
+        existing_rows = conn.execute(
+            "SELECT id, name FROM suppliers WHERE company_id = ?",
+            (company_id,),
         ).fetchall()
+        dup_rows = [
+            r for r in existing_rows
+            if (normalize_company_key(r["name"]) or str(r["name"] or "").strip().casefold()) == target_key
+        ]
         cur = conn.execute(
             "INSERT INTO suppliers ("
             "company_id, name, short_name, supplier_type, main_products, "

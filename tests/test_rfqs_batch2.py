@@ -575,3 +575,88 @@ def test_rfq_api_blacklisted_supplier_returns_400(env):
     )
     assert resp.status_code == 400
     assert "黑名单" in resp.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    "variant_name",
+    [
+        "宁波顺达陶瓷（宁波）",
+        "宁波顺达陶瓷(宁波)",
+        "宁波市顺达陶瓷（一厂）",
+    ],
+)
+def test_candidate_dedupe_variants(env, variant_name):
+    """W2：括号后缀、行政区划字及包含关系等变体均不静默新建，返回 possible_duplicates 或 already_exists。"""
+    cid = env["co_a"]["id"]
+    supplier_mod.create_supplier(cid, name="宁波顺达陶瓷有限公司", status="合作中")
+
+    with agent_context.bind_company(company_id=cid):
+        res = json.loads(plugin_tools.handle_supplier_candidate_save({"name": variant_name}))
+
+    assert res["created"] is False
+    # 括号变体归一化后精确命中或包含命中，均不得重复新建
+    assert res.get("already_exists") is True or len(res.get("possible_duplicates") or []) > 0
+
+
+def test_candidate_force_new(env):
+    """W2：命中 possible_duplicates 时不新建，用户确认后传 force_new=true 可新建。"""
+    cid = env["co_a"]["id"]
+    supplier_mod.create_supplier(cid, name="宁波顺达陶瓷有限公司", status="合作中")
+
+    with agent_context.bind_company(company_id=cid):
+        res1 = json.loads(plugin_tools.handle_supplier_candidate_save({"name": "宁波顺达陶瓷出口部"}))
+        assert res1["created"] is False
+        assert len(res1["possible_duplicates"]) == 1
+
+        res2 = json.loads(plugin_tools.handle_supplier_candidate_save({
+            "name": "宁波顺达陶瓷出口部",
+            "force_new": True,
+        }))
+        assert res2["created"] is True
+        assert res2["supplier"]["name"] == "宁波顺达陶瓷出口部"
+
+
+def test_candidate_type_and_evidence_saved(env):
+    """W2：supplier_type、type_evidence（丢弃无 url 项）、queried_at 与 name_en 正确落库。"""
+    cid = env["co_a"]["id"]
+
+    with agent_context.bind_company(company_id=cid):
+        res = json.loads(plugin_tools.handle_supplier_candidate_save({
+            "name": "佛山恒力精密制造有限公司",
+            "name_en": "Foshan Hengli Precision Manufacturing Co., Ltd.",
+            "supplier_type": "工厂",
+            "type_evidence": [
+                {"signal": "官网展示注塑车间实拍", "url": "https://hengli.example.com/factory"},
+                {"signal": "缺少链接的依据", "url": ""},
+            ],
+            "source_url": "https://hengli.example.com/contact",
+            "queried_at": "2026-11-30",
+        }))
+
+    assert res["created"] is True
+    assert res["dropped_evidence_count"] == 1
+    sup = supplier_mod.get_supplier(res["supplier_id"], cid)
+    assert sup["supplier_type"] == "工厂"
+    e1 = json.loads(sup["extra1"])
+    assert e1["type_evidence"] == [
+        {"signal": "官网展示注塑车间实拍", "url": "https://hengli.example.com/factory"},
+    ]
+    assert e1["queried_at"] == "2026-11-30"
+    assert e1["name_en"] == "Foshan Hengli Precision Manufacturing Co., Ltd."
+
+
+def test_candidate_contact_without_source_is_skipped(env):
+    """W2：传了电话/微信/邮箱但缺少有效 http(s) source_url 时，供应商建档成功但跳过联系人写入。"""
+    cid = env["co_a"]["id"]
+
+    with agent_context.bind_company(company_id=cid):
+        res = json.loads(plugin_tools.handle_supplier_candidate_save({
+            "name": "温州无来源测试厂",
+            "contact": {"name": "张经理", "phone": "13800138000", "email": "sales@test.example"},
+        }))
+
+    assert res["created"] is True
+    assert res["contact"] is None
+    assert "source_url" in res["contact_skipped_reason"]
+    sup = supplier_mod.get_supplier(res["supplier_id"], cid)
+    assert sup["contacts"] == []

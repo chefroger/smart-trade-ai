@@ -481,29 +481,58 @@ SUPPLIER_CANDIDATE_SAVE_SCHEMA = _schema(
     "将 b2b-china-leads 找到的国内厂家线索保存为本公司供应商库中的「候选」供应商"
     "（status='候选'，source='china-leads'）。"
     "入库前必须先将候选名单给用户确认，用户未明确同意前不得调用。"
-    "同公司已有同名供应商时不重复新建，直接返回既有 supplier_id。"
+    "同公司已有同名供应商时不重复新建，直接返回既有 supplier_id；"
+    "返回 possible_duplicates 时，必须把名单交给用户选择，不得自己带 force_new 重试。"
     + _SUPPLIER_INTERNAL_NOTICE,
     {
         "name": _str("供应商全称（必填）"),
+        "name_en": _str("供应商英文名称（可选，用于后续制裁名单比对）"),
         "short_name": _str("简称（可选）"),
+        "supplier_type": {
+            "type": "string",
+            "enum": ["工厂", "贸易商", "工贸一体", "未知"],
+            "default": "未知",
+            "description": "供应商类型（工厂 / 贸易商 / 工贸一体 / 未知，默认 未知）",
+        },
+        "type_evidence": {
+            "type": "array",
+            "description": "判定工厂/贸易商的依据列表，每条须含 signal 和 url",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "signal": _str("依据说明"),
+                    "url": _str("来源 URL（必填）"),
+                },
+                "required": ["signal", "url"],
+                "additionalProperties": False,
+            },
+        },
         "main_products": _str("主营产品/品类（可选）"),
         "province": _str("所在省份（可选）"),
         "city": _str("所在城市（可选）"),
-        "source_url": _str("线索来源 URL（可选）"),
+        "source_url": _str("线索来源 URL（可选；有电话/微信/邮箱时必须提供 http(s) URL）"),
+        "queried_at": _str("检索日期（YYYY-MM-DD，可选）"),
         "note": _str("备注信息（可选）"),
+        "force_new": {
+            "type": "boolean",
+            "default": False,
+            "description": "仅当用户明确确认不是 possible_duplicates 中的任何一家时才传 true 强制新建",
+        },
         "contact": {
             "type": "object",
-            "description": "可选联系人信息（name/phone/wechat）",
+            "description": "可选联系人信息（name/phone/wechat/email）",
             "properties": {
                 "name": _str("联系人姓名"),
                 "phone": _str("联系电话"),
                 "wechat": _str("微信号"),
+                "email": _str("联系邮箱"),
             },
             "additionalProperties": False,
         },
         "contact_name": _str("联系人姓名（可选，与 contact.name 等效）"),
         "contact_phone": _str("联系电话（可选，与 contact.phone 等效）"),
         "contact_wechat": _str("微信号（可选，与 contact.wechat 等效）"),
+        "contact_email": _str("联系邮箱（可选，与 contact.email 等效）"),
     },
     ["name"],
 )
@@ -581,8 +610,42 @@ def _check_supplier_license() -> str | None:
     return None
 
 
+def _extract_normal_host(raw_url: str) -> str:
+    """仅当 URL 被 classify_domain_or_url 判为 normal（企业官网）时返回其主机名。"""
+    text = str(raw_url or "").strip()
+    if not text:
+        return ""
+    try:
+        from trade.osint.domain_class import classify_domain_or_url
+
+        res = classify_domain_or_url(text)
+        if res.get("category") == "normal":
+            return str(res.get("domain") or "").strip().lower()
+    except Exception:
+        pass
+    return ""
+
+
+def _parse_extra1_dict(raw: Any) -> dict[str, Any]:
+    """安全解析供应商 extra1 JSON 字段为 dict。"""
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            import json as _json_mod
+
+            obj = _json_mod.loads(raw)
+            return obj if isinstance(obj, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+_CANDIDATE_SUPPLIER_TYPES = frozenset({"工厂", "贸易商", "工贸一体", "未知"})
+
+
 def handle_supplier_candidate_save(args: dict[str, Any], **_kw) -> str:
-    """受控写入：将国内找厂线索保存为候选供应商（同公司同名不新建）。"""
+    """受控写入：将国内找厂线索保存为候选供应商（两档去重 + 来源约束）。"""
     company_id = _bound_company()
     # 无绑定公司上下文时拒绝任何写入
     if company_id is None:
@@ -598,16 +661,23 @@ def handle_supplier_candidate_save(args: dict[str, Any], **_kw) -> str:
         return _err("name is required")
 
     try:
-        from trade import supplier as supplier_mod
-        from trade.company.transfer import merge as merge_mod
+        import re as _re
 
-        target_key = merge_mod.norm_name(name)
+        from trade import database as db_mod
+        from trade import supplier as supplier_mod
+        from trade.company_name import normalize_company_key
+
+        target_key = normalize_company_key(name) or name.casefold()
         existing_list = supplier_mod.list_suppliers(company_id)
+
+        # 一档 exact：归一化键完全一致
         matched = next(
-            (s for s in existing_list if merge_mod.norm_name(s.get("name")) == target_key),
+            (
+                s for s in existing_list
+                if (normalize_company_key(s.get("name")) or str(s.get("name") or "").strip().casefold()) == target_key
+            ),
             None,
         )
-        # 同公司已有同名供应商（norm 口径）：不新建，返回既有 id 并注明已存在
         if matched is not None:
             return _json({
                 "created": False,
@@ -618,7 +688,99 @@ def handle_supplier_candidate_save(args: dict[str, Any], **_kw) -> str:
             })
 
         source_url = str(args.get("source_url") or "").strip()
-        extra1 = {"source_url": source_url} if source_url else {}
+        contact_obj = args.get("contact") if isinstance(args.get("contact"), dict) else {}
+        c_name = str(contact_obj.get("name") or args.get("contact_name") or "").strip()
+        c_phone = str(contact_obj.get("phone") or args.get("contact_phone") or "").strip()
+        c_wechat = str(contact_obj.get("wechat") or args.get("contact_wechat") or "").strip()
+        c_email = str(contact_obj.get("email") or args.get("contact_email") or "").strip()
+
+        # 二档 possible：未传 force_new 时检查键包含 / 官网主机名 / 电话数字
+        force_new = bool(args.get("force_new"))
+        if not force_new:
+            possible: list[dict[str, Any]] = []
+            seen_ids: set[int] = set()
+
+            def _add_possible(sup: dict[str, Any], reason: str) -> None:
+                sid = int(sup["id"])
+                if sid not in seen_ids:
+                    seen_ids.add(sid)
+                    possible.append({"id": sid, "name": sup["name"], "reason": reason})
+
+            target_host = _extract_normal_host(source_url)
+            target_digits = _re.sub(r"\D", "", c_phone)
+
+            # 预取同公司电话（仅在传入至少 7 位数字电话时查询）
+            phone_matches: set[int] = set()
+            if len(target_digits) >= 7:
+                conn = db_mod.get_connection()
+                try:
+                    p_rows = conn.execute(
+                        "SELECT supplier_id, phone FROM supplier_contacts "
+                        "WHERE company_id = ? AND phone != ''",
+                        (company_id,),
+                    ).fetchall()
+                    for pr in p_rows:
+                        if _re.sub(r"\D", "", str(pr["phone"] or "")) == target_digits:
+                            phone_matches.add(int(pr["supplier_id"]))
+                finally:
+                    conn.close()
+
+            for sup in existing_list:
+                ekey = normalize_company_key(sup.get("name")) or str(sup.get("name") or "").strip().casefold()
+                shorter = min(len(target_key), len(ekey))
+                if shorter >= 4 and (target_key in ekey or ekey in target_key):
+                    _add_possible(sup, "名称包含相近")
+                    continue
+                if target_host:
+                    e1 = _parse_extra1_dict(sup.get("extra1"))
+                    existing_url = str(e1.get("source_url") or e1.get("website") or "").strip()
+                    if existing_url and _extract_normal_host(existing_url) == target_host:
+                        _add_possible(sup, f"官网主机名相同（{target_host}）")
+                        continue
+                if int(sup["id"]) in phone_matches:
+                    _add_possible(sup, "联系电话相同")
+
+            if possible:
+                return _json({
+                    "created": False,
+                    "already_exists": False,
+                    "possible_duplicates": possible,
+                    "message": "发现疑似重复供应商，请把名单交给用户选择；仅在用户明确确认非同一家时才传 force_new=true 新建",
+                })
+
+        # 类型与判定依据
+        raw_type = str(args.get("supplier_type") or "").strip()
+        sup_type = raw_type if raw_type in _CANDIDATE_SUPPLIER_TYPES else "未知"
+
+        raw_evidence = args.get("type_evidence")
+        kept_evidence: list[dict[str, str]] = []
+        dropped_evidence_count = 0
+        if isinstance(raw_evidence, list):
+            for item in raw_evidence:
+                if not isinstance(item, dict):
+                    dropped_evidence_count += 1
+                    continue
+                ev_url = str(item.get("url") or "").strip()
+                if not ev_url:
+                    dropped_evidence_count += 1
+                    continue
+                kept_evidence.append({
+                    "signal": str(item.get("signal") or "").strip(),
+                    "url": ev_url,
+                })
+
+        queried_at = str(args.get("queried_at") or "").strip()
+        name_en = str(args.get("name_en") or "").strip()
+        extra1: dict[str, Any] = {}
+        if source_url:
+            extra1["source_url"] = source_url
+        if kept_evidence:
+            extra1["type_evidence"] = kept_evidence
+        if queried_at:
+            extra1["queried_at"] = queried_at
+        if name_en:
+            extra1["name_en"] = name_en
+
         note_text = str(args.get("note") or "").strip()
         # 有来源 URL 时同步记入备注方便界面查看
         if source_url and source_url not in note_text:
@@ -628,6 +790,7 @@ def handle_supplier_candidate_save(args: dict[str, Any], **_kw) -> str:
             company_id,
             name=name,
             short_name=str(args.get("short_name") or "").strip(),
+            supplier_type=sup_type,
             main_products=str(args.get("main_products") or "").strip(),
             province=str(args.get("province") or "").strip(),
             city=str(args.get("city") or "").strip(),
@@ -637,29 +800,36 @@ def handle_supplier_candidate_save(args: dict[str, Any], **_kw) -> str:
             extra1=extra1,
         )
 
-        # 可选联系人（支持 contact 嵌套对象或扁平字段）
-        contact_obj = args.get("contact") if isinstance(args.get("contact"), dict) else {}
-        c_name = str(contact_obj.get("name") or args.get("contact_name") or "").strip()
-        c_phone = str(contact_obj.get("phone") or args.get("contact_phone") or "").strip()
-        c_wechat = str(contact_obj.get("wechat") or args.get("contact_wechat") or "").strip()
+        # 来源约束：有电话/微信/邮箱时必须带 http(s) source_url，否则跳过写入联系人（供应商照常建档）
         created_contact = None
-        if c_name:
+        contact_skipped_reason = ""
+        has_contact_channel = bool(c_phone or c_wechat or c_email)
+        has_http_source = source_url.lower().startswith(("http://", "https://"))
+        if has_contact_channel and not has_http_source:
+            contact_skipped_reason = "缺少有效的 http(s) source_url，未写入联系方式"
+        elif c_name or has_contact_channel:
             created_contact = supplier_mod.create_contact(
                 company_id,
                 int(created["id"]),
-                name=c_name,
+                name=c_name or "业务联系人",
                 phone=c_phone,
                 wechat=c_wechat,
+                email=c_email,
                 is_primary=1,
             )
 
-        return _json({
+        res: dict[str, Any] = {
             "created": True,
             "already_exists": False,
             "supplier_id": created["id"],
             "supplier": created,
             "contact": created_contact,
-        })
+        }
+        if contact_skipped_reason:
+            res["contact_skipped_reason"] = contact_skipped_reason
+        if dropped_evidence_count:
+            res["dropped_evidence_count"] = dropped_evidence_count
+        return _json(res)
     except Exception as exc:  # noqa: BLE001
         _log.exception("handle_supplier_candidate_save failed")
         return _err(f"保存候选供应商失败：{exc}")

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **候选供应商入库加强去重与来源约束**：新增 `normalize_company_key`（基于 `trade/data/company_name_norm.toml` 可覆盖规则，统一全半角、去尾括号、法定后缀与首地名行政区划字）；`supplier_candidate_save` 支持两档判重（`already_exists` / `possible_duplicates` + `force_new`）、保存 `supplier_type` / `type_evidence` / `queried_at` / `name_en` / `contact.email`，并在缺少 `http(s)` `source_url` 时跳过写入联系方式（供应商照常建档）。
 - **比价按「单位 + 币种」分组并排除黑名单/暂停供应商**：比价聚合改为按 `(单位, 币种)` 分组展示（不做汇率换算），黑名单与暂停供应商沉底且不计入最低价统计；询价单拒绝加入黑名单供应商；比价表新增状态列并在最低价文案中标注币种。
 
 ## v0.9.66 — 2026-11-30
