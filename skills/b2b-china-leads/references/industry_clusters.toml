@@ -1,6 +1,5 @@
-# 常见品类 → 产业集群默认参考表（W5 从 SKILL.md 迁出）
-# 用户可在 ~/.trade/industry_clusters.toml 中通过 [[clusters]] 覆盖；
-# 读取失败或格式损坏时自动回退内置默认列表。
+# 常见品类 → 产业集群内置参考表（W5 从 SKILL.md 迁出）
+# 这是内置参考表，表里没有的品类用 web_search 现场查。
 
 [[clusters]]
 category = "五金/门锁/保温杯"

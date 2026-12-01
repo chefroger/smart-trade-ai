@@ -79,6 +79,20 @@ def test_industry_clusters_externalized_and_not_hardcoded_in_prompts():
         assert loc not in reg, f"registry augment_prompt 不应硬编码产业带地名 {loc!r}"
 
 
+def test_industry_cluster_table_is_not_described_as_overridable():
+    """产业带表是内置参考，三处说明不得再写用户文件可覆盖。"""
+    rels = (
+        "skills/b2b-china-leads/SKILL.md",
+        "skills/b2b-china-leads/references/industry_clusters.toml",
+        "skills/b2b-china-leads/references/qa_pairs.md",
+    )
+    for rel in rels:
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        assert "~/.trade/industry_clusters" not in text, f"{rel} 仍指向用户覆盖文件"
+        assert "可被" not in text, f"{rel} 仍说产业带表可被覆盖"
+        assert "内置参考表" in text, f"{rel} 应写明这是内置参考表"
+
+
 def test_market_analysis_removed_monthly_sales_estimation():
     """b2b-market-analysis 不再包含「月销量估算」与「SimilarWeb」反推。"""
     for rel in (

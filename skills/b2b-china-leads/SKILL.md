@@ -176,7 +176,7 @@ injection_prompt: |
 **直接搜"XX 厂家"会撞出一堆贸易商和广告；按产业带搜，命中率完全不一样。**
 三种模式都适用 —— 挖竞品时更是先看"对手最可能扎堆在哪几个产业集群"。
 
-常见品类 → 产业集群参考已迁至可编辑配置文件 `references/industry_clusters.toml`（可被 `~/.trade/industry_clusters.toml` 覆盖）：
+常见品类 → 产业集群参考是内置表 `references/industry_clusters.toml`。这是内置参考表，表里没有的品类用 `web_search` 现场查：
 
 - 先查看 `references/industry_clusters.toml` 定位 2–4 个候选产业带，再用 `web_search` 核实现状；
 - 参考表里没有的品类，用 `web_search "{品类} 产业带 / 产业集群 / 之乡"` 现场查，别硬套。
