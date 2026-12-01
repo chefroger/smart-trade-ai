@@ -331,6 +331,25 @@ def _ensure_sanctions_section(
     return f"{response}\n\n【制裁名单筛查】\n{_sanctions_fallback_text(query)}"
 
 
+def _ensure_search_failure_notice(response: str, tools: CompletedToolTracker) -> str:
+    """本轮 web_search / web_extract 有失败或部分超时时，在回答开头明确提示。"""
+    stats = tools.search_stats()
+    ws = stats.get("web_search") or {}
+    we = stats.get("web_extract") or {}
+    ws_failed = int(ws.get("failed") or 0)
+    ws_partial = int(ws.get("partial") or 0)
+    we_failed = int(we.get("failed") or 0)
+    we_partial = int(we.get("partial") or 0)
+    if (ws_failed + ws_partial + we_failed + we_partial) == 0:
+        return response
+    notice = (
+        f"【联网搜索】本轮 web_search 失败 {ws_failed}/{int(ws.get('calls') or 0)} 次、"
+        f"部分超时 {ws_partial} 次；web_extract 失败 {we_failed}/{int(we.get('calls') or 0)} 次。"
+        "以下结论可能缺少网上来源，请以带链接的条目为准。"
+    )
+    return f"{notice}\n\n{response}" if response else notice
+
+
 def _path_under(path: Path, root: Path) -> bool:
     try:
         path.relative_to(root)
@@ -1205,6 +1224,7 @@ async def trade_chat(
             query=query, response=response,
             skill=current_skill or "", tools=tools,
         )
+        response = _ensure_search_failure_notice(response, tools)
         response = _append_soft_budget_notice(response, request_task_id)
 
     if request_task_id and soft_budget_limit:
@@ -1409,7 +1429,9 @@ async def trade_chat_stream(
         with running_tools_lock:
             running_tools.pop(tc_id, None)
         # 证据收集与 SSE 推送解耦：队列满丢事件不影响完整性判定。
-        tools.on_complete(name, args, result)
+        with partial_lock:
+            hard_timed_out = bool(partial_state.get("hard_timeout_hit"))
+        tools.on_complete(name, args, result, count_search=not hard_timed_out)
         if evidence is not None:
             evidence.on_complete(tc_id, name, args, result)
         if request_task_id and soft_budget_limit and agent_holder:
@@ -1586,6 +1608,7 @@ async def trade_chat_stream(
                 query=query, response=result,
                 skill=current_skill or "", tools=tools,
             )
+            result = _ensure_search_failure_notice(result, tools)
             result = _append_soft_budget_notice(result, request_task_id)
 
         # W10：先剥 trade-json 围栏，再入库并推 SSE（失败静默为纯文本）
@@ -1691,6 +1714,8 @@ async def trade_chat_stream(
                             limit_s = resolve_tool_timeout(t_name)
                             if limit_s is not None and (now_m - t_start) >= limit_s:
                                 hit_list.append((t_name, limit_s))
+                                with partial_lock:
+                                    partial_state["hard_timeout_hit"] = True
                                 _log.warning(
                                     "Tool %s exceeded hard timeout %.1fs; aborting agent",
                                     t_name, limit_s,
