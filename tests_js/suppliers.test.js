@@ -12,7 +12,7 @@ function loadSuppliersUi() {
     const esc = (s) => String(s || '').replace(/[&<>"']/g, (ch) => escMap[ch]);
     return loadRegion(
         'suppliers-ui',
-        '{ _spBuildDirectoryRowsHtml, _spBuildCompareGroupsHtml, _spBuildScreeningSectionHtml, _spFormatSelfProduced, _spFormatPriceCell, _spFormatQuotedAt, _spBuildRfqRowsHtml, _spBuildRfqResponsesHtml, _spFormatRfqStatus, _spBuildPoRowsHtml, _spFormatCutoffBadge, _spBuildConsolidationCardsHtml, _spBuildPoolRowsHtml, _spBuildDeliveryAlertsBriefHtml, _spBuildOrderLinkedPosHtml, _spFormatExtractError, _spBuildExtractResultHtml }',
+        '{ _spBuildDirectoryRowsHtml, _spBuildCompareGroupsHtml, _spBuildScreeningSectionHtml, _spFormatSelfProduced, _spFormatPriceCell, _spFormatQuotedAt, _spBuildRfqRowsHtml, _spBuildRfqResponsesHtml, _spFormatRfqStatus, _spBuildRfqSupplierOptionsHtml, _spRfqAddNeedsConfirm, _spBuildPoRowsHtml, _spFormatCutoffBadge, _spBuildConsolidationCardsHtml, _spBuildPoolRowsHtml, _spBuildDeliveryAlertsBriefHtml, _spBuildOrderLinkedPosHtml, _spFormatExtractError, _spBuildExtractResultHtml }',
         { esc },
     );
 }
@@ -370,6 +370,31 @@ test('工单 #5：AI 抽取复用 TradeWait 长任务等待组件，结束后销
     assert.match(SRC, /TradeWait\.mount\(host,\s*\{[\s\S]*?mode:\s*'task'/, '必须复用 TradeWait(mode=task)');
     assert.match(SRC, /\/api\/trade\/suppliers\/extract\/jobs/, '应通过后台抽取作业接口获取真实进度');
     assert.match(SRC, /_spState\.extractWait\.destroy\(\)/, '结束后必须销毁并移除等待组件');
+});
+
+test('W1：询价单下拉标出暂停和黑名单，只有暂停加入前需要确认', () => {
+    const ui = loadSuppliersUi();
+    const html = ui._spBuildRfqSupplierOptionsHtml([
+        { id: 1, name: '合作厂', status: '合作中' },
+        { id: 2, name: '暂停厂', status: '暂停' },
+        { id: 3, name: '黑名单厂', status: '黑名单' },
+        { id: 4, name: '候选厂', status: '候选' },
+    ]);
+    assert.match(html, /暂停厂（暂停）/);
+    assert.match(html, /黑名单厂（黑名单，不能加入）/);
+    assert.match(html, /<option value="3"[^>]*disabled/);
+    assert.match(html, /<option value="1"[^>]*>合作厂<\/option>/);
+    assert.match(html, /<option value="4"[^>]*>候选厂<\/option>/);
+    assert.doesNotMatch(html, /合作厂（/);
+    assert.doesNotMatch(html, /候选厂（/);
+    assert.equal(ui._spRfqAddNeedsConfirm('暂停'), true);
+    assert.equal(ui._spRfqAddNeedsConfirm('合作中'), false);
+    assert.equal(ui._spRfqAddNeedsConfirm('候选'), false);
+
+    const rows = ui._spBuildRfqResponsesHtml([
+        { id: 9, supplier_name: '暂停厂', supplier_status: '暂停', responded: 0, selected: 0 },
+    ]);
+    assert.match(rows, /class="sp-st s-pause">暂停</);
 });
 
 test('W6：详情页合规筛查区块展示未发现命中文案（不含通过/安全）、命中与降级标红', () => {

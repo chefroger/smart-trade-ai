@@ -204,6 +204,26 @@ function _spBuildRfqRowsHtml(items) {
     }).join('');
 }
 
+function _spBuildRfqSupplierOptionsHtml(suppliers) {
+    return (suppliers || []).map(function (s) {
+        const status = s.status || '';
+        let label = s.name || '';
+        let disabled = '';
+        if (status === '暂停') {
+            label += '（暂停）';
+        } else if (status === '黑名单') {
+            label += '（黑名单，不能加入）';
+            disabled = ' disabled';
+        }
+        return '<option value="' + esc(String(s.id)) + '"' + disabled
+            + ' data-status="' + esc(status) + '">' + esc(label) + '</option>';
+    }).join('');
+}
+
+function _spRfqAddNeedsConfirm(status) {
+    return status === '暂停';
+}
+
 function _spBuildRfqResponsesHtml(responses) {
     if (!responses || !responses.length) {
         return '<tr><td colspan="8"><div class="sp-state"><h3>暂未添加供应商</h3><p>在上方选择本公司供应商加入本采购询价单。</p></div></td></tr>';
@@ -225,8 +245,11 @@ function _spBuildRfqResponsesHtml(responses) {
         const selBtn = isSel
             ? '<button type="button" class="btn" data-rfq-unselect="' + rid + '">取消选定</button>'
             : '<button type="button" class="btn btn-primary" data-rfq-select="' + rid + '">选定</button>';
+        const pauseTag = r.supplier_status === '暂停'
+            ? ' <span class="sp-st s-pause">暂停</span>'
+            : '';
         return '<tr class="' + rowCls + '" data-rfq-resp-row="' + rid + '">'
-            + '<td><div class="rname">' + esc(r.supplier_name || '') + '</div>'
+            + '<td><div class="rname">' + esc(r.supplier_name || '') + pauseTag + '</div>'
             + (isSel ? '<div class="rsub" style="color:var(--accent);font-weight:600;">已选定供应商</div>' : '')
             + (r.quote_id ? '<div class="rsub">已沉淀报价 #' + esc(String(r.quote_id)) + '</div>' : '') + '</td>'
             + '<td><label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;">'
@@ -1622,9 +1645,15 @@ function _spRenderRfqDetail(body, d) {
     const qtyText = (d.quantity !== null && d.quantity !== undefined && d.quantity !== '')
         ? (esc(String(d.quantity)) + (d.unit ? ' ' + esc(d.unit) : ''))
         : (d.unit ? esc(d.unit) : '—');
-    const supOpts = (_spState.suppliers || []).map(function (s) {
-        return '<option value="' + esc(String(s.id)) + '">' + esc(s.name) + '</option>';
-    }).join('');
+    const supOpts = _spBuildRfqSupplierOptionsHtml(_spState.suppliers || []);
+    const responses = (d.responses || []).map(function (r) {
+        if (r.supplier_status) return r;
+        const found = (_spState.suppliers || []).find(function (s) {
+            return String(s.id) === String(r.supplier_id);
+        });
+        if (!found) return r;
+        return Object.assign({}, r, { supplier_status: found.status || '' });
+    });
 
     body.innerHTML =
         '<div class="sp-detail-head">'
@@ -1652,7 +1681,7 @@ function _spRenderRfqDetail(body, d) {
         + '</div></div>'
         + '<div class="sp-table-wrap"><table class="sp-table">'
         + '<thead><tr><th>供应商</th><th style="width:92px;">是否已回</th><th style="width:96px;">不含税价</th><th style="width:150px;">含税价 / 币种</th><th style="width:165px;">交期</th><th style="width:82px;">MOQ</th><th>备注</th><th style="width:160px;">操作</th></tr></thead>'
-        + '<tbody>' + _spBuildRfqResponsesHtml(d.responses || []) + '</tbody></table></div></div>';
+        + '<tbody>' + _spBuildRfqResponsesHtml(responses) + '</tbody></table></div></div>';
 
     body.querySelector('#rfq-back-btn').addEventListener('click', function () {
         _spState.selectedRfqId = null;
@@ -1675,8 +1704,11 @@ function _spRenderRfqDetail(body, d) {
         }
     });
     body.querySelector('#rfq-add-sup-btn').addEventListener('click', async function () {
-        const sid = document.getElementById('rfq-add-sup-sel')?.value || '';
+        const sel = document.getElementById('rfq-add-sup-sel');
+        const sid = sel?.value || '';
         if (!sid) { toast('请先选择要加入的供应商'); return; }
+        const status = sel.options[sel.selectedIndex]?.getAttribute('data-status') || '';
+        if (_spRfqAddNeedsConfirm(status) && !confirm('该供应商当前为「暂停」状态，仍要加入本询价单吗？')) return;
         const res = await api('POST', '/api/trade/rfqs/' + d.id + '/responses', { supplier_id: Number(sid) });
         if (res) {
             toast('已加入采购询价单');
