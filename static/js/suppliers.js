@@ -104,15 +104,26 @@ function _spBuildCompareGroupsHtml(result) {
     }
     const parts = [];
     groups.forEach(function (g) {
+        const curText = g.currency ? esc(String(g.currency)) : '未填币种';
+        const curSuffix = g.currency ? (' ' + esc(String(g.currency))) : '';
         const lowExcl = (g.lowest_excl_tax !== null && g.lowest_excl_tax !== undefined)
-            ? ('最低不含税：' + esc(String(g.lowest_excl_tax))) : '';
+            ? ('最低不含税：' + esc(String(g.lowest_excl_tax)) + curSuffix) : '';
         const lowIncl = (g.lowest_incl_tax !== null && g.lowest_incl_tax !== undefined)
-            ? ('最低含税：' + esc(String(g.lowest_incl_tax))) : '';
+            ? ('最低含税：' + esc(String(g.lowest_incl_tax)) + curSuffix) : '';
         const lowSummary = [lowExcl, lowIncl].filter(Boolean).join(' · ') || '暂无有效原价最低值';
         const rows = (g.suppliers || []).map(function (row) {
             const prod = row.product || {};
             const lq = row.latest_quote || {};
-            const rowCls = lq.expired ? 'is-expired' : '';
+            const supStatus = row.supplier_status || '';
+            const isExcluded = supStatus === '黑名单' || supStatus === '暂停';
+            const clsList = [];
+            if (lq.expired) clsList.push('is-expired');
+            if (isExcluded) clsList.push('is-excluded');
+            const rowCls = clsList.join(' ');
+            const stCls = _SP_STATUS_CLASS[supStatus] || 's-cand';
+            const statusHtml = supStatus
+                ? ('<span class="sp-st ' + stCls + '">' + esc(supStatus) + '</span>')
+                : '<span class="sp-mut">—</span>';
             const lead = prod.lead_time_text || (prod.lead_time_days !== null && prod.lead_time_days !== undefined ? (String(prod.lead_time_days) + ' 天') : '—');
             const moqVal = (prod.moq !== null && prod.moq !== undefined) ? prod.moq : lq.moq;
             const moqText = (moqVal !== null && moqVal !== undefined && moqVal !== '') ? esc(String(moqVal)) : '—';
@@ -122,6 +133,7 @@ function _spBuildCompareGroupsHtml(result) {
             return '<tr class="' + rowCls + '">'
                 + '<td><div class="rname">' + esc(row.supplier_name) + '</div>'
                 + (row.payment_terms ? '<div class="rsub">' + esc(row.payment_terms) + '</div>' : '') + '</td>'
+                + '<td>' + statusHtml + '</td>'
                 + '<td>' + _spFormatSelfProduced(prod.is_self_produced !== undefined ? prod.is_self_produced : 2) + '</td>'
                 + '<td>' + (prod.quality_note ? esc(prod.quality_note) : '<span class="sp-mut">—</span>') + '</td>'
                 + '<td>' + esc(lead) + '</td>'
@@ -134,9 +146,9 @@ function _spBuildCompareGroupsHtml(result) {
         }).join('');
         parts.push(
             '<div class="sp-cmp-grp">'
-            + '<div class="gh"><span>单位组：' + esc(g.unit) + '</span><span class="r">' + lowSummary + '</span></div>'
+            + '<div class="gh"><span>单位 · 币种：' + esc(g.unit) + ' · ' + curText + '</span><span class="r">' + lowSummary + '</span></div>'
             + '<table class="sp-cmp"><thead><tr>'
-            + '<th>供应商</th><th>自产</th><th>质量备注</th><th>交期</th><th>MOQ</th>'
+            + '<th>供应商</th><th>状态</th><th>自产</th><th>质量备注</th><th>交期</th><th>MOQ</th>'
             + '<th>不含税价</th><th>含税价</th><th>历史区间</th><th>最近报价日期</th>'
             + '</tr></thead><tbody>' + rows + '</tbody></table></div>'
         );

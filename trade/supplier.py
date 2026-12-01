@@ -969,13 +969,17 @@ def _apply_tax_conversion(quote: dict, tax_point: float | None) -> dict:
     return item
 
 
+# 比价时沉底且不计入最低价统计的供应商状态
+_COMPARE_EXCLUDED_STATUSES = frozenset({"黑名单", "暂停"})
+
+
 def compare_product(
     company_id: int,
     *,
     product_name: str,
     spec_model: str = "",
 ) -> dict:
-    """按品名（及可选规格）比价：按单位分组展示，不把不同单位混排成同一最低价。"""
+    """按品名（及可选规格）比价：按「单位 + 币种」分组展示，黑名单/暂停沉底且不计入最低价。"""
     prod_clean = _norm_text(product_name)
     spec_clean = _norm_text(spec_model)
     # 未输入品名时返回空结构
@@ -1072,8 +1076,8 @@ def compare_product(
             converted = _apply_tax_conversion(decorated, rd.get("tax_point"))
             entry["quotes"].append(converted)
 
-        # 按报价单位分组：不同单位绝不混排进同一个最低价排序
-        groups_by_unit: dict[str, dict[int, dict]] = {}
+        # 按「单位 + 币种」分组：不同单位、不同币种绝不混排进同一个最低价排序，也不做汇率换算
+        groups_by_key: dict[tuple[str, str], dict[int, dict]] = {}
         no_quote_suppliers: list[dict] = []
 
         for sup_entry in supplier_map.values():
@@ -1082,13 +1086,15 @@ def compare_product(
                 no_quote_suppliers.append(sup_entry)
                 continue
 
-            # 按单位拆分该供应商的报价
-            by_unit: dict[str, list[dict]] = {}
+            # 按 (单位, 币种) 拆分该供应商的报价
+            by_unit_cur: dict[tuple[str, str], list[dict]] = {}
             for q_item in sup_entry["quotes"]:
                 unit_key = _norm_text(q_item.get("unit")) or "未填单位"
-                by_unit.setdefault(unit_key, []).append(q_item)
+                cur_raw = _norm_text(q_item.get("currency")).upper()
+                currency_key = cur_raw or "未填币种"
+                by_unit_cur.setdefault((unit_key, currency_key), []).append(q_item)
 
-            for unit_key, u_quotes in by_unit.items():
+            for (unit_key, currency_key), u_quotes in by_unit_cur.items():
                 # 报价已按 quoted_at DESC, id DESC 排好，第 0 条即最近报价
                 latest = u_quotes[0]
                 # O-供2：价格区间仅统计原值，排除换算侧，与最低价口径一致
@@ -1125,47 +1131,50 @@ def compare_product(
                     "price_excl_range": [min(excl_vals), max(excl_vals)] if excl_vals else None,
                     "price_incl_range": [min(incl_vals), max(incl_vals)] if incl_vals else None,
                 }
-                groups_by_unit.setdefault(unit_key, {})[sup_entry["supplier_id"]] = row_summary
+                groups_by_key.setdefault((unit_key, currency_key), {})[sup_entry["supplier_id"]] = row_summary
 
         unit_groups: list[dict] = []
-        for unit_key, sup_rows_map in groups_by_unit.items():
+        for (unit_key, currency_key), sup_rows_map in groups_by_key.items():
             sup_rows = list(sup_rows_map.values())
 
             def _sort_key(item: dict) -> tuple:
                 lq = item["latest_quote"]
-                # O-供1：过期仍沉底；组内统一按含税价（原值优先，无原值用换算值）升序；
-                # 无含税价（仅不含税且无加点）排在含税价之后，无任何价格的行排最后
+                # 黑名单与暂停的供应商排在最底；其上按过期沉底 → 含税价（原值优先）→ 不含税价排序
+                excluded_rank = 1 if (item.get("supplier_status") or "") in _COMPARE_EXCLUDED_STATUSES else 0
                 expired_rank = 1 if lq.get("expired") else 0
                 p_incl = lq.get("price_incl_tax")
                 p_excl = lq.get("price_excl_tax")
                 if p_incl is not None:
                     # 原值优先于换算值（同价时原值排前）
                     conv_rank = 1 if lq.get("price_incl_tax_converted") else 0
-                    return (expired_rank, 0, float(p_incl), conv_rank, item["supplier_id"])
+                    return (excluded_rank, expired_rank, 0, float(p_incl), conv_rank, item["supplier_id"])
                 if p_excl is not None:
-                    return (expired_rank, 1, float(p_excl), 0, item["supplier_id"])
-                return (expired_rank, 2, float("inf"), 0, item["supplier_id"])
+                    return (excluded_rank, expired_rank, 1, float(p_excl), 0, item["supplier_id"])
+                return (excluded_rank, expired_rank, 2, float("inf"), 0, item["supplier_id"])
 
             sup_rows.sort(key=_sort_key)
 
-            # 组内最低价仅统计未过期的原值（不含换算值，也不跨单位）
+            # 组内最低价仅统计：未过期 + 原值 + 非黑名单/非暂停供应商
             valid_excl = [
                 r["latest_quote"]["price_excl_tax"]
                 for r in sup_rows
-                if not r["latest_quote"].get("expired")
+                if (r.get("supplier_status") or "") not in _COMPARE_EXCLUDED_STATUSES
+                and not r["latest_quote"].get("expired")
                 and r["latest_quote"].get("price_excl_tax") is not None
                 and not r["latest_quote"].get("price_excl_tax_converted")
             ]
             valid_incl = [
                 r["latest_quote"]["price_incl_tax"]
                 for r in sup_rows
-                if not r["latest_quote"].get("expired")
+                if (r.get("supplier_status") or "") not in _COMPARE_EXCLUDED_STATUSES
+                and not r["latest_quote"].get("expired")
                 and r["latest_quote"].get("price_incl_tax") is not None
                 and not r["latest_quote"].get("price_incl_tax_converted")
             ]
 
             unit_groups.append({
                 "unit": unit_key,
+                "currency": currency_key,
                 "suppliers": sup_rows,
                 "lowest_excl_tax": min(valid_excl) if valid_excl else None,
                 "lowest_incl_tax": min(valid_incl) if valid_incl else None,

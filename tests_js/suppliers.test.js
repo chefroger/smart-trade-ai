@@ -98,13 +98,68 @@ test('比价视图：按不同单位分组展示、自产三态、换算标记�
         no_quote_suppliers: [],
     });
 
-    assert.match(html, /单位组：件/);
-    assert.match(html, /单位组：kg/);
+    assert.match(html, /单位 · 币种：件 · 未填币种/);
+    assert.match(html, /单位 · 币种：kg · 未填币种/);
     assert.match(html, /自产/);
     assert.match(html, /待确认/);
     assert.match(html, /CNY 108<\/span><span class="sp-conv">换算<\/span>/);
     assert.match(html, /is-expired/);
     assert.match(html, /已过期/);
+});
+
+test('W1：比价视图按单位和币种分组、最低价带币种、展示状态列与黑名单标灰', () => {
+    const ui = loadSuppliersUi();
+    const html = ui._spBuildCompareGroupsHtml({
+        product_name: '水杯',
+        unit_groups: [
+            {
+                unit: '个',
+                currency: 'CNY',
+                lowest_excl_tax: null,
+                lowest_incl_tax: 0.2,
+                suppliers: [
+                    {
+                        supplier_name: '合作厂',
+                        supplier_status: '合作中',
+                        product: { is_self_produced: 1 },
+                        latest_quote: { currency: 'CNY', price_incl_tax: 0.2, quoted_at: '2026-11-30', expired: false },
+                        quote_count: 1,
+                    },
+                    {
+                        supplier_name: '黑名单厂',
+                        supplier_status: '黑名单',
+                        product: { is_self_produced: 2 },
+                        latest_quote: { currency: 'CNY', price_incl_tax: 0.1, quoted_at: '2026-11-30', expired: false },
+                        quote_count: 1,
+                    },
+                ],
+            },
+            {
+                unit: '个',
+                currency: 'USD',
+                lowest_excl_tax: null,
+                lowest_incl_tax: 1.2,
+                suppliers: [
+                    {
+                        supplier_name: '美元厂',
+                        supplier_status: '合作中',
+                        product: { is_self_produced: 1 },
+                        latest_quote: { currency: 'USD', price_incl_tax: 1.2, quoted_at: '2026-11-30', expired: false },
+                        quote_count: 1,
+                    },
+                ],
+            },
+        ],
+        no_quote_suppliers: [],
+    });
+
+    assert.match(html, /单位 · 币种：个 · CNY/);
+    assert.match(html, /单位 · 币种：个 · USD/);
+    assert.match(html, /最低含税：0\.2 CNY/);
+    assert.match(html, /最低含税：1\.2 USD/);
+    assert.match(html, /<th>状态<\/th>/);
+    assert.match(html, /黑名单/);
+    assert.match(html, /is-excluded/);
 });
 
 test('O-供3：空报价日期在前端显示「日期未注明」', () => {

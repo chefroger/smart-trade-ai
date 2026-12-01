@@ -541,3 +541,37 @@ def test_b10_export_and_idempotent_import_rfqs(env):
     assert imp_quotes[0]["id"] == imp_resp["quote_id"]
     assert imp_quotes[0]["rfq_id"] == detail["id"]
     assert imp_quotes[0]["source_customer_id"] == detail["customer_id"]
+
+
+def test_rfq_rejects_blacklisted_supplier(env):
+    """W1：黑名单供应商加入询价单必须抛 RfqError；暂停供应商仍允许加入。"""
+    cid = env["co_a"]["id"]
+
+    rfq = rfq_mod.create_rfq(cid, product_name="不锈钢球阀", quantity=100, unit="台")
+    s_black = supplier_mod.create_supplier(cid, name="黑名单阀门厂", status="黑名单")
+    s_pause = supplier_mod.create_supplier(cid, name="暂停阀门厂", status="暂停")
+
+    with pytest.raises(rfq_mod.RfqError, match="黑名单"):
+        rfq_mod.add_rfq_response(rfq["id"], cid, s_black["id"])
+
+    resp_pause = rfq_mod.add_rfq_response(rfq["id"], cid, s_pause["id"])
+    assert resp_pause is not None
+    assert resp_pause["supplier_id"] == s_pause["id"]
+
+
+def test_rfq_api_blacklisted_supplier_returns_400(env):
+    """W1：API 层把黑名单供应商加入询价单返回 400。"""
+    cid = env["co_a"]["id"]
+    client = env["client"]
+    headers = env["headers"](cid)
+
+    rfq = rfq_mod.create_rfq(cid, product_name="法兰", quantity=50, unit="件")
+    s_black = supplier_mod.create_supplier(cid, name="拉黑法兰厂", status="黑名单")
+
+    resp = client.post(
+        f"/api/trade/rfqs/{rfq['id']}/responses",
+        json={"supplier_id": s_black["id"]},
+        headers=headers,
+    )
+    assert resp.status_code == 400
+    assert "黑名单" in resp.json()["detail"]

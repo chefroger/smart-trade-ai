@@ -529,7 +529,7 @@ SUPPLIER_QUOTE_SEARCH_SCHEMA = _schema(
 
 SUPPLIER_COMPARE_SCHEMA = _schema(
     "supplier_compare",
-    "按产品名（及可选规格型号）对本公司多家供应商做比价聚合（只读，按单位分组返回）。"
+    "按产品名（及可选规格型号）对本公司多家供应商做比价聚合（只读，按单位和币种分组返回）。"
     + _SUPPLIER_INTERNAL_NOTICE,
     {
         "product_name": _str("要对比的产品名称（必填，模糊匹配）"),

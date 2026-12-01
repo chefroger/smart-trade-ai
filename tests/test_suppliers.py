@@ -1043,3 +1043,56 @@ def test_extract_background_job_progress_and_isolation(env, monkeypatch, tmp_pat
     ev_types = [e["type"] for e in final_job["events"]]
     assert ev_types.count("file_start") == 5
     assert ev_types.count("file_done") == 5
+
+
+# ==============================================================================
+# W1：比价按「单位 + 币种」分组；黑名单/暂停沉底且不计入最低价
+# ==============================================================================
+
+
+def test_compare_mixed_currency_not_ranked_together(env):
+    """不同币种报价按 (单位, 币种) 各自成组，不混排也不做汇率换算。"""
+    cid = env["co_a"]["id"]
+    a = supplier_mod.create_supplier(cid, name="甲厂", status="合作中")
+    b = supplier_mod.create_supplier(cid, name="乙厂", status="合作中")
+    supplier_mod.create_quote(
+        cid, a["id"], product_name="水杯", unit="个", price_incl_tax=7.0, currency="CNY",
+    )
+    supplier_mod.create_quote(
+        cid, b["id"], product_name="水杯", unit="个", price_incl_tax=1.2, currency="USD",
+    )
+
+    res = supplier_mod.compare_product(cid, product_name="水杯")
+    assert {(g["unit"], g["currency"]) for g in res["unit_groups"]} == {
+        ("个", "CNY"),
+        ("个", "USD"),
+    }
+    for g in res["unit_groups"]:
+        assert len(g["suppliers"]) == 1
+
+
+def test_compare_blacklist_and_paused_excluded_from_lowest(env):
+    """黑名单和暂停的供应商沉底，且不计入组内最低价。"""
+    cid = env["co_a"]["id"]
+    s_black = supplier_mod.create_supplier(cid, name="黑名单厂", status="黑名单")
+    s_pause = supplier_mod.create_supplier(cid, name="暂停厂", status="暂停")
+    s_coop = supplier_mod.create_supplier(cid, name="合作厂", status="合作中")
+
+    supplier_mod.create_quote(
+        cid, s_black["id"], product_name="陶瓷碗", unit="个", price_incl_tax=0.1, currency="CNY",
+    )
+    supplier_mod.create_quote(
+        cid, s_pause["id"], product_name="陶瓷碗", unit="个", price_incl_tax=0.15, currency="CNY",
+    )
+    supplier_mod.create_quote(
+        cid, s_coop["id"], product_name="陶瓷碗", unit="个", price_incl_tax=0.2, currency="CNY",
+    )
+
+    res = supplier_mod.compare_product(cid, product_name="陶瓷碗")
+    assert len(res["unit_groups"]) == 1
+    grp = res["unit_groups"][0]
+    assert grp["lowest_incl_tax"] == 0.2
+    rows = grp["suppliers"]
+    assert rows[0]["supplier_name"] == "合作厂"
+    assert {r["supplier_status"] for r in rows[1:]} == {"暂停", "黑名单"}
+    assert all("supplier_status" in r for r in rows)
