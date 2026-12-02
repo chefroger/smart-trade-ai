@@ -29,8 +29,8 @@ log_step()  { echo -e "\n${BOLD}════════════════
 #      用户要有稳定网络）。跟 main 时本地没有 tag，版本推导会退化为「未知」，
 #      Trade 会打印警告并继续启动，不影响使用。
 #   3. 不吞 git 的 stderr：README 让用户按网络问题排查，看不到真实报错就没法排查。
-#   注：本脚本现在只克隆 Trade 自身（ref 恒为 main）。Hermes 不再由这里安装 ——
-#       用户从官方仓库装最新版，Trade 跟随、不锁版本（2026-11-20 决定）。
+#   注：本脚本只克隆 Trade 自身（默认 ref 为 stable，可通过 TRADE_UPDATE_BRANCH 覆盖）。
+#       Hermes 由官方安装器独立安装，不克隆进 Trade venv。
 _clone_or_update() {
     local name="$1" repo="$2" dest="$3" ref="${4:-main}"
     # 目录存在且是有效仓库 → 拉取更新
@@ -41,8 +41,20 @@ _clone_or_update() {
             log_info "已有 $name 检出，保持现状（固定版本 ${ref}，不跟随上游分支）"
             return 0
         fi
-        log_info "更新已有仓库（${ref}）..."
-        git -C "$dest" pull --ff-only origin "$ref" || log_warn "git pull 失败，继续使用现有代码"
+        local cur_branch
+        cur_branch="$(git -C "$dest" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+        if [ "$cur_branch" = "$ref" ]; then
+            log_info "更新已有仓库（${ref}）..."
+            git -C "$dest" pull --ff-only origin "$ref" || log_warn "git pull 失败，继续使用现有代码"
+        else
+            # 旧安装可能停在 main 分支，切换到目标分支（如 stable）时需先浅拉取再切换
+            log_info "切换已有仓库到 ${ref} 分支..."
+            if git -C "$dest" fetch --depth 1 origin "$ref" && git -C "$dest" checkout -B "$ref" FETCH_HEAD; then
+                :
+            else
+                log_warn "切换到 ${ref} 分支失败，继续使用现有代码"
+            fi
+        fi
         return 0
     fi
     # 目录存在但不是有效仓库 → 多为上次克隆的残留，重克隆（否则重试永远失败）

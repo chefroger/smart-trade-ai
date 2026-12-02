@@ -1198,3 +1198,37 @@ class TestMacInstallScriptConsistency:
         assert "& $PipCmd install --no-user -r requirements.txt" in ps_code
         assert '& $PipCmd install --no-user -e "." --no-deps' in ps_code
         assert "chcp 65001 >nul" in ps_code
+        assert "RawContentStream" in ps_code
+        assert "checkout -B $Ref FETCH_HEAD" in ps_code
+
+    @pytest.mark.skipif(os.name == "nt", reason="需要 POSIX bash")
+    def test_clone_helper_switches_old_main_checkout_to_stable(self, tmp_path):
+        """旧安装停在 main 分支时，重跑一键脚本传入 stable 必须安全切到 stable 而不卡在 --ff-only。"""
+        src = TestCloneHelperBehaviour._make_local_repo(tmp_path / "src_switch")
+        git = ["git", "-c", "user.email=t@t", "-c", "user.name=t"]
+        # 在源仓库新建 stable 分支并提交一个独立提交
+        subprocess.run(["git", "checkout", "-q", "-b", "stable"], cwd=src, check=True)
+        (src / "stable_only.txt").write_text("stable", encoding="utf-8")
+        subprocess.run([*git, "add", "-A"], cwd=src, check=True)
+        subprocess.run([*git, "commit", "-qm", "stable commit"], cwd=src, check=True)
+        stable_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=src, capture_output=True, text=True, check=True
+        ).stdout.strip()
+        subprocess.run(["git", "checkout", "-q", "main"], cwd=src, check=True)
+
+        dest = tmp_path / "dest_switch"
+        helper = TestCloneHelperBehaviour()
+        out1, _ = helper._run_helper(str(src), dest, ref="main")
+        assert "RESULT_OK" in out1, out1
+
+        out2, _ = helper._run_helper(str(src), dest, ref="stable")
+        assert "RESULT_OK" in out2, out2
+        cur_branch = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=dest, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        cur_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=dest, capture_output=True, text=True, check=True
+        ).stdout.strip()
+        assert cur_branch == "stable"
+        assert cur_sha == stable_sha

@@ -447,3 +447,24 @@ class TestCliTradeUpdateLaunchdCheck:
         assert "StandardOutPath" not in parsed["EnvironmentVariables"]
         assert "StandardErrorPath" not in parsed["EnvironmentVariables"]
         assert (tmp_path / ".trade" / "data" / "plist_reload_pending").is_file()
+
+    def test_cli_trade_update_conservatively_skips_bootout_when_launchctl_fails(self, monkeypatch):
+        """审计 H1：launchctl list 失败/超时/非零时无法确认服务未跑，保守返回 False 不执行 bootout。"""
+        # 情况 1：launchctl 返回非零
+        monkeypatch.setattr(
+            update_mod.subprocess,
+            "run",
+            lambda *_a, **_k: SimpleNamespace(returncode=1, stdout=""),
+        )
+        assert update_mod._should_reload_macos_plist(
+            in_service_process=False, darwin=True,
+        ) is False
+
+        # 情况 2：launchctl 抛 OSError
+        def _boom(*_a, **_k):
+            raise OSError("launchctl unavailable")
+
+        monkeypatch.setattr(update_mod.subprocess, "run", _boom)
+        assert update_mod._should_reload_macos_plist(
+            in_service_process=False, darwin=True,
+        ) is False
