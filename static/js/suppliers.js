@@ -104,8 +104,9 @@ function _spBuildCompareGroupsHtml(result) {
     }
     const parts = [];
     groups.forEach(function (g) {
-        const curText = g.currency ? esc(String(g.currency)) : '未填币种';
-        const curSuffix = g.currency ? (' ' + esc(String(g.currency))) : '';
+        const hasRealCurrency = Boolean(g.currency && g.currency !== '未填币种');
+        const curText = hasRealCurrency ? esc(String(g.currency)) : '未填币种';
+        const curSuffix = hasRealCurrency ? (' ' + esc(String(g.currency))) : '';
         const lowExcl = (g.lowest_excl_tax !== null && g.lowest_excl_tax !== undefined)
             ? ('最低不含税：' + esc(String(g.lowest_excl_tax)) + curSuffix) : '';
         const lowIncl = (g.lowest_incl_tax !== null && g.lowest_incl_tax !== undefined)
@@ -857,9 +858,12 @@ function _spRenderDetail(body, d) {
     if (rescreenBtn) {
         rescreenBtn.addEventListener('click', async function () {
             rescreenBtn.disabled = true;
-            const res = await api('POST', '/api/trade/suppliers/' + d.id + '/screen');
-            rescreenBtn.disabled = false;
-            if (res) _spOpenDetail(d.id);
+            try {
+                const res = await api('POST', '/api/trade/suppliers/' + d.id + '/screen');
+                if (res) _spOpenDetail(d.id);
+            } finally {
+                rescreenBtn.disabled = false;
+            }
         });
     }
     body.querySelector('#sp-add-contact-btn').addEventListener('click', function () { _spOpenContactModal(d.id, null); });

@@ -826,3 +826,28 @@ class TestUflpaSource:
             hit.get("confirmation") == "confirmed" and hit.get("list") == "UFLPA"
             for hit in alias["hits"]
         )
+
+    def test_uflpa_ignores_changelog_and_handles_nested_tables(self):
+        html = """<!DOCTYPE html><html><body>
+        <table>
+          <thead><tr><th>Date</th><th>Change Summary</th></tr></thead>
+          <tbody><tr><td>2026-11-01</td><td>Added 1 entity</td></tr></tbody>
+        </table>
+        <table>
+          <thead><tr><th>Entity Name</th><th>Sector</th></tr></thead>
+          <tbody>
+            <tr>
+              <td>Alpha Solar Co., Ltd.<table><tr><td>nested detail</td></tr></table></td>
+              <td>Polysilicon</td>
+            </tr>
+            <tr><td>Beta Cotton Mill</td><td>Apparel</td></tr>
+          </tbody>
+        </table>
+        </body></html>"""
+        src = Source("UFLPA", "美国 DHS UFLPA 实体清单", "uflpa", ("https://www.dhs.gov/uflpa-entity-list",))
+        parsed = parse_source(src, [html.encode("utf-8")])
+        names = [r[0] for r in parsed.rows]
+        assert parsed.primary == 2
+        assert "2026-11-01" not in names
+        assert "Alpha Solar Co., Ltd." in names
+        assert "Beta Cotton Mill" in names

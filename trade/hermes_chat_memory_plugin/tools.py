@@ -701,13 +701,18 @@ def handle_supplier_candidate_save(args: dict[str, Any], **_kw) -> str:
 
         target_key = normalize_company_key(name) or name.casefold()
         existing_list = supplier_mod.list_suppliers(company_id)
+        # 预计算每家已有供应商的归一化键，供一档 exact 与二档 possible 复用
+        keyed_existing = [
+            (
+                s,
+                normalize_company_key(s.get("name")) or str(s.get("name") or "").strip().casefold(),
+            )
+            for s in existing_list
+        ]
 
         # 一档 exact：归一化键完全一致
         matched = next(
-            (
-                s for s in existing_list
-                if (normalize_company_key(s.get("name")) or str(s.get("name") or "").strip().casefold()) == target_key
-            ),
+            (s for s, ekey in keyed_existing if ekey == target_key),
             None,
         )
         if matched is not None:
@@ -757,8 +762,7 @@ def handle_supplier_candidate_save(args: dict[str, Any], **_kw) -> str:
                 finally:
                     conn.close()
 
-            for sup in existing_list:
-                ekey = normalize_company_key(sup.get("name")) or str(sup.get("name") or "").strip().casefold()
+            for sup, ekey in keyed_existing:
                 shorter = min(len(target_key), len(ekey))
                 if shorter >= 4 and (target_key in ekey or ekey in target_key):
                     _add_possible(sup, "名称包含相近")

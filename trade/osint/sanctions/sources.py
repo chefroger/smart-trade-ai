@@ -532,46 +532,86 @@ def _parse_uflpa(source: Source, text: str) -> ParsedList:
     from html.parser import HTMLParser
 
     class _TableParser(HTMLParser):
+        """按顶层 table 收集表头与数据行，支持嵌套 table 且不串表。"""
+
         def __init__(self) -> None:
             super().__init__()
-            self.in_table = False
+            self.table_depth = 0
             self.in_tr = False
-            self.in_td = False
+            self.in_cell: str | None = None
             self.cur_cell: list[str] = []
-            self.cur_row: list[str] = []
-            self.rows: list[list[str]] = []
+            self.cur_row_th: list[str] = []
+            self.cur_row_td: list[str] = []
+            self.cur_table: dict[str, list] | None = None
+            self.tables: list[dict[str, list]] = []
 
         def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
             t = tag.lower()
             if t == "table":
-                self.in_table = True
-            elif t == "tr" and self.in_table:
+                self.table_depth += 1
+                # 仅在最外层 table 进入时初始化新表容器
+                if self.table_depth == 1:
+                    self.cur_table = {"headers": [], "rows": []}
+                    self.in_tr = False
+                    self.in_cell = None
+            elif self.table_depth == 1 and t == "tr":
                 self.in_tr = True
-                self.cur_row = []
-            elif t == "td" and self.in_tr:
-                self.in_td = True
+                self.cur_row_th = []
+                self.cur_row_td = []
+            elif self.table_depth == 1 and self.in_tr and t in ("th", "td"):
+                self.in_cell = t
                 self.cur_cell = []
 
         def handle_endtag(self, tag: str) -> None:
             t = tag.lower()
-            if t == "td" and self.in_td:
-                self.in_td = False
+            if self.table_depth == 1 and self.in_cell == t:
+                self.in_cell = None
                 cell_text = _re.sub(r"\s+", " ", _html.unescape("".join(self.cur_cell))).strip()
-                self.cur_row.append(cell_text)
-            elif t == "tr" and self.in_tr:
+                if t == "th":
+                    self.cur_row_th.append(cell_text)
+                else:
+                    self.cur_row_td.append(cell_text)
+            elif self.table_depth == 1 and t == "tr" and self.in_tr:
                 self.in_tr = False
-                if self.cur_row:
-                    self.rows.append(self.cur_row)
-            elif t == "table":
-                self.in_table = False
+                if self.cur_table is not None:
+                    if self.cur_row_th:
+                        self.cur_table["headers"].extend(h.lower() for h in self.cur_row_th)
+                    if self.cur_row_td:
+                        self.cur_table["rows"].append(self.cur_row_td)
+            elif t == "table" and self.table_depth > 0:
+                # 仅当最外层 table 闭合时才提交整张表，避免嵌套 table 提前截断
+                if self.table_depth == 1 and self.cur_table is not None:
+                    self.tables.append(self.cur_table)
+                    self.cur_table = None
+                    self.in_tr = False
+                    self.in_cell = None
+                self.table_depth -= 1
 
         def handle_data(self, data: str) -> None:
-            if self.in_td:
+            if self.table_depth == 1 and self.in_cell is not None:
                 self.cur_cell.append(data)
 
     parser = _TableParser()
     parser.feed(text)
     parser.close()
+
+    # 优先锁定表头含 Entity 的目标实体表，避免页面更新日志/说明表首列污染名单
+    entity_tables = [
+        tbl for tbl in parser.tables
+        if any("entity" in h for h in tbl["headers"])
+        or (not tbl["headers"] and tbl["rows"] and any("entity" in c.lower() for c in tbl["rows"][0]))
+    ]
+    target_rows: list[list[str]] = []
+    if entity_tables:
+        for tbl in entity_tables:
+            tbl_rows = tbl["rows"]
+            # 若首行用 <td> 充当表头，则跳过该行
+            if not tbl["headers"] and tbl_rows and any("entity" in c.lower() for c in tbl_rows[0]):
+                tbl_rows = tbl_rows[1:]
+            target_rows.extend(tbl_rows)
+    elif len(parser.tables) == 1 and not parser.tables[0]["headers"]:
+        # 仅有一个无表头的极简表格时兼容兜底
+        target_rows = parser.tables[0]["rows"]
 
     # 别名引导语。including / and N aliases 允许英文数词或数字；括号内容另做配对扫描。
     alias_intro_re = _re.compile(
@@ -623,7 +663,7 @@ def _parse_uflpa(source: Source, text: str) -> ParsedList:
     aliases = 0
     rows_total = 0
 
-    for cells in parser.rows:
+    for cells in target_rows:
         raw_name = (cells[0] if cells else "").strip()
         if not raw_name:
             continue

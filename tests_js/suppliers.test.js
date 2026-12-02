@@ -160,6 +160,17 @@ test('W1：比价视图按单位和币种分组、最低价带币种、展示状
     assert.match(html, /<th>状态<\/th>/);
     assert.match(html, /黑名单/);
     assert.match(html, /is-excluded/);
+
+    const noCurHtml = ui._spBuildCompareGroupsHtml({
+        product_name: '螺丝',
+        unit_groups: [
+            { unit: 'kg', currency: '未填币种', lowest_excl_tax: 25, lowest_incl_tax: null, suppliers: [] },
+        ],
+        no_quote_suppliers: [],
+    });
+    assert.match(noCurHtml, /单位 · 币种：kg · 未填币种/);
+    assert.match(noCurHtml, /最低不含税：25</);
+    assert.doesNotMatch(noCurHtml, /25 未填币种/);
 });
 
 test('O-供3：空报价日期在前端显示「日期未注明」', () => {
@@ -440,6 +451,12 @@ test('W6：详情页合规筛查区块展示未发现命中文案（不含通过
     assert.match(hitHtml, /Example Co\./);
     assert.match(hitHtml, /精确命中/);
     assert.doesNotMatch(hitHtml, /未就绪名单/);
+
+    const { SRC } = require('./_extract');
+    const rescreenIdx = SRC.indexOf("body.querySelector('#sp-rescreen-btn')");
+    assert.ok(rescreenIdx !== -1);
+    const rescreenBlock = SRC.slice(rescreenIdx, rescreenIdx + 500);
+    assert.match(rescreenBlock, /try\s*\{[\s\S]*finally\s*\{[\s\S]*rescreenBtn\.disabled\s*=\s*false/);
 });
 
 test('F1：筛查区块按 unavailable / partial / ok / 旧数据四档渲染', () => {
