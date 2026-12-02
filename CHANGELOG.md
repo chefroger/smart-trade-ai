@@ -28,6 +28,7 @@
 
 ## Unreleased
 
+- **一键安装脚本支持空白机器自动安装官方 Hermes Agent（macOS / Linux / Windows）**：未检测到 `hermes` 时自动调用上游官方安装器（`--non-interactive` / `-NonInteractive`）并刷新 `PATH`，随后直接复用其自带的 Python 3.14 完成 Trade 安装；Windows 版 `install-core.ps1` 同步改跟 `stable`、`pip` 补 `--no-user`，并在下载执行官方脚本（UTF-8 BOM + 子进程 `-File`）及非 ASCII 启动器兜底（`chcp 65001` + `PYTHONUTF8=1`）上加固中文用户名兼容性。
 - **修复 macOS 安装脚本与文档多处问题**：`scripts/install.sh` 的 Apple Silicon Rosetta 纠偏改为只找原生 Python 3.14（不再回退 3.11–3.13）、默认克隆/拉取 `stable` 分支、`pip install` 补 `--no-user`、生成的 `com.trade.assistant.plist` 补齐 `--start-reason launchd` 并统一日志路径为 `trade-launchd.log` 与 `launchctl kickstart -k` 管理命令；修复 `scripts/install_prereqs.sh` 中 Homebrew 安装链接少斜杠的问题；同步更新 `docs/index.md` 与中英文 `README` 的手动安装步骤。
 - **修复 macOS 旧 plist 含 `EnvironmentVariables` 时日志路径写错层级**：改用 `plistlib` 操作顶层字典（异常时退回 `rsplit('</dict>', 1)`），不再把 `StandardOutPath`/`StandardErrorPath` 误插入 `EnvironmentVariables` 内部，并自动自愈已被旧版写错层级的 plist。
 - **终端 `trade-update` 在开机自启任务运行时不再执行 `bootout`**：CLI 升级路径改为检测 `launchctl list` 中 `com.trade.assistant` 的 PID 是否正在运行（不再误比对当前 CLI 进程 PID）；服务运行中只原子写入 plist 与待重载标记，补丁下次登录后生效。

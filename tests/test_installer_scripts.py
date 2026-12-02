@@ -1172,3 +1172,29 @@ class TestMacInstallScriptConsistency:
         prereqs_sh = (ROOT / "scripts" / "install_prereqs.sh").read_text(encoding="utf-8")
         assert "Homebrew/installHEAD/install.sh" not in prereqs_sh
         assert "Homebrew/install/HEAD/install.sh" in prereqs_sh
+
+    def test_both_installers_auto_install_official_hermes_before_py314_check(self):
+        """干净机器首次运行一键脚本时，未检测到 Hermes 必须先调用官方安装器（非交互），再找 3.14。"""
+        sh_code = _code_lines(SH)
+        assert "_auto_install_hermes" in sh_code
+        assert "--non-interactive" in sh_code
+        assert sh_code.index("_auto_install_hermes || exit 1") < sh_code.index(
+            'PYTHON="$(_find_python314 || true)"'
+        )
+
+        ps_code = _code_lines(PS1)
+        assert "Install-HermesOfficial" in ps_code
+        assert "-NonInteractive" in ps_code
+        assert ps_code.index("Install-HermesOfficial") < ps_code.index(
+            'foreach ($cmd in @("python3.14"'
+        )
+
+    def test_windows_auto_hermes_and_chinese_username_safety(self):
+        """Windows 侧自动装 Hermes 与中文用户名路径安全：UTF-8 BOM、子进程 -File、chcp 65001、stable + --no-user。"""
+        ps_code = _code_lines(PS1)
+        assert '"-File", $hermesTmp, "-NonInteractive"' in ps_code
+        assert '[Environment]::GetEnvironmentVariable("PATH", "User")' in ps_code
+        assert 'if ($env:TRADE_UPDATE_BRANCH) { $env:TRADE_UPDATE_BRANCH } else { "stable" }' in ps_code
+        assert "& $PipCmd install --no-user -r requirements.txt" in ps_code
+        assert '& $PipCmd install --no-user -e "." --no-deps' in ps_code
+        assert "chcp 65001 >nul" in ps_code

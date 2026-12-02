@@ -240,7 +240,7 @@ curl -fsSL https://raw.githubusercontent.com/chefroger/smart-trade-ai/main/scrip
 irm https://raw.githubusercontent.com/chefroger/smart-trade-ai/main/scripts/install.ps1 | iex
 ```
 
-脚本自动完成：Python 3.14 环境检查 → Hermes Agent 检查 → Trade 安装 → 44 个 skills → 数据库初始化 → 开机自启（macOS 用 launchd、Linux 用 systemd、Windows 用计划任务 + 桌面快捷方式）。
+脚本自动完成：未装 Hermes Agent 时自动调用官方安装器（一并带上 Python 3.14） → Python 3.14 环境检查 → Trade 安装（`stable` 分支） → 44 个 skills → 数据库初始化 → 开机自启（macOS 用 launchd + `Trade.app`、Linux 用 systemd、Windows 用计划任务 + 桌面快捷方式）。装完首次使用前按提示运行一次 `hermes setup` 填入 API Key 即可。
 
 > **如果你希望安装前先审查脚本**：
 > ```bash

@@ -138,7 +138,7 @@ Hermes will handle cloning, installing dependencies, and registering skills auto
 curl -fsSL https://raw.githubusercontent.com/chefroger/smart-trade-ai/main/scripts/install.sh | bash
 ```
 
-The script handles: Python 3.14 check → Hermes Agent check → Smart Trade AI → 44 skills → database init. **Hermes Agent must be installed first** (the script only checks for it and tells you how to install it if missing).
+The script handles everything end-to-end: if **Hermes Agent** is not installed yet, it automatically runs the official Hermes installer (which also brings Python 3.14) → Python 3.14 check → Smart Trade AI (`stable` branch) → 44 skills → database init → auto-start. If this is your first install, run `hermes setup` once afterwards to configure your LLM API key.
 
 After installation:
 
