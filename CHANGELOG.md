@@ -1,5 +1,10 @@
 # CHANGELOG
 
+## v0.9.70 — 2026-12-02
+
+- `a045662` fix(install): 修复安装脚本分支切换、PS5.1 UTF-8 解码、H1 未知状态兜底与 CHANGELOG 排版
+- `556e43b` docs(readme): 同步中英文 README 与项目实际现状
+
 ## Unreleased
 
 - **同步中英文 README 与项目实际现状**：补齐一键脚本自动装 Hermes 与 Windows 入口、内置 DeepSeek Search 默认搜索说明、供应商与 UFLPA 筛查、真实模块与测试数量及 `trade doctor` 检查项。
