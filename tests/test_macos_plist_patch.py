@@ -208,3 +208,63 @@ class TestWatchdogReloadPlist:
         assert calls[1][:2] == ["launchctl", "bootstrap"]
         assert not any("kickstart" in cmd for cmd in calls)
         assert not pending.exists()
+
+    def test_perform_restart_does_not_pass_reload_plist_when_pending_exists(
+        self, tmp_path, monkeypatch,
+    ):
+        """方案 A：存在 plist_reload_pending 时，_perform_restart 不传 --reload-plist，退回 kickstart 且保留标记。"""
+        from unittest.mock import MagicMock
+
+        from trade import app as app_mod
+        from trade import restart_watchdog as wd
+
+        marker = tmp_path / "plist_reload_pending"
+        marker.write_text('{"reason": "plist_log_paths"}', encoding="utf-8")
+
+        fake_popen = MagicMock()
+        monkeypatch.setattr(app_mod, "_get_trade_data_dir", lambda: tmp_path)
+        monkeypatch.setattr(app_mod, "_launchd_label_if_managed", lambda: "com.trade.assistant")
+        monkeypatch.setattr(app_mod, "_kill_gateway", lambda: None)
+        monkeypatch.setattr(app_mod._sp, "Popen", fake_popen)
+
+        app_mod._perform_restart()
+
+        assert fake_popen.called
+        cmd = fake_popen.call_args[0][0]
+        assert "trade.restart_watchdog" in cmd
+        assert "--launchd-label" in cmd
+        assert cmd[cmd.index("--launchd-label") + 1] == "com.trade.assistant"
+        assert "--reload-plist" not in cmd
+        assert "--plist-path" not in cmd
+        assert "--plist-pending-file" not in cmd
+        assert marker.is_file()
+
+        # 同时验证 watchdog 在未传 --reload-plist 时走 kickstart 且不会误删 plist_reload_pending
+        calls = []
+
+        def fake_run(argv, **_k):
+            calls.append(argv)
+            return SimpleNamespace(returncode=0, stderr=b"")
+
+        monkeypatch.setattr(wd.subprocess, "run", fake_run)
+        monkeypatch.setattr(wd.time, "sleep", lambda _s: None)
+        monkeypatch.setattr(wd, "_wait_healthy", lambda *a, **k: True)
+
+        args = SimpleNamespace(
+            launchd_label="com.trade.assistant",
+            reload_plist=False,
+            plist_path="",
+            plist_pending_file="",
+            old_pid=0,
+            port=9119,
+            timeout=5.0,
+            pending_file=str(tmp_path / "pending_update.json"),
+            pre_sha="",
+            repo="",
+        )
+        rc = wd._run_launchd(args, tmp_path / "wd.log")
+        assert rc == 0
+        assert len(calls) == 1
+        assert calls[0][:2] == ["launchctl", "kickstart"]
+        assert not any("bootout" in c or "bootstrap" in c for c in calls)
+        assert marker.is_file()
