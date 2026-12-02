@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **终端 `trade-update` 在开机自启任务运行时不再执行 `bootout`**：CLI 升级路径改为检测 `launchctl list` 中 `com.trade.assistant` 的 PID 是否正在运行（不再误比对当前 CLI 进程 PID）；服务运行中只原子写入 plist 与待重载标记，补丁下次登录后生效。
+- **macOS 点「重启」不再重载 plist，统一走 `kickstart -k`**：存在待重载标记时不再触发 `launchctl bootout`/`bootstrap`，避免 `bootstrap` 失败后服务被卸载；补齐过的开机自启配置改为下次登录后生效。
+- **联网搜索提示补上部分失败次数**：`web_extract` 全部条目报错时记为失败；回答开头的提示在原有失败/部分超时之外，增加「部分失败 N 次」。
+- **比价最低价在未填币种时不再重复显示「未填币种」**：分组标题仍写「未填币种」，最低价数字后面不再多拼一次。
 - **暂停供应商加入询价单前提示**：询价单的供应商下拉会标出「暂停」和「黑名单」（黑名单不可选）；选择暂停供应商时需确认后才加入，回复行显示暂停标签。黑名单仍由服务端拒绝。
 - **更正产业带参考表说明**：`b2b-china-leads` 的产业带表是内置参考，表里没有的品类用 `web_search` 现场查；不再声称可用 `~/.trade/industry_clusters.toml` 覆盖。
 - **UFLPA 实体清单补识别别名写法**：`and one/two/N aliases`、一层嵌套括号和句末 `and subsidiaries` 会从主名拆出；别名只按分号拆，不再切开名字里的 `and`；国家列留空，不再写死 China。

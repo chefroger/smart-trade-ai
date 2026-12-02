@@ -630,16 +630,10 @@ def _perform_restart() -> None:
             if pre_sha:
                 _watchdog_cmd += ["--pre-sha", pre_sha]
             # KeepAlive 托管时不能再自己 spawn（launchd 会抢先占端口）→ 交给 launchctl
+            # 方案 A：不再因 plist_reload_pending 传 --reload-plist，统一走 kickstart -k，
+            # 避免 bootout 后 bootstrap 失败把服务卸掉；plist 补丁留到下次登录生效。
             if _launchd_label:
                 _watchdog_cmd += ["--launchd-label", _launchd_label]
-                _plist_pending = trade_data / "plist_reload_pending"
-                if _plist_pending.is_file():
-                    _plist_file = Path.home() / "Library" / "LaunchAgents" / f"{_launchd_label}.plist"
-                    _watchdog_cmd += [
-                        "--reload-plist",
-                        "--plist-path", str(_plist_file),
-                        "--plist-pending-file", str(_plist_pending),
-                    ]
             _watchdog_cmd += ["--", *_watchdog_target_cmd]
             _watchdog_kwargs = {
                 "stdout": _sp.DEVNULL, "stderr": _sp.DEVNULL,
