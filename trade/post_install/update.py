@@ -381,6 +381,68 @@ def _should_reload_macos_plist(
     return True
 
 
+def _patch_plist_log_paths(existing: str, launchd_log: str) -> tuple[str, bool]:
+    """修补 macOS launchd plist 的顶层 StandardOutPath / StandardErrorPath。
+
+    优先用标准库 plistlib 解析顶层字典：
+    1. 若两个日志键已在顶层且未误落入 EnvironmentVariables，返回 (existing, False)；
+    2. 若顶层缺失，或曾被旧版 replace('</dict>', ..., 1) 误写入 EnvironmentVariables，
+       则从 EnvironmentVariables 清理误放键并写入顶层字典，同时补齐 --start-reason launchd；
+    3. 若 plist 非合法 XML：缺少 </dict> 时原样返回，否则用 rsplit('</dict>', 1)
+       写入最外层 </dict> 之前，避免命中内层嵌套字典。
+    """
+    import plistlib
+
+    try:
+        parsed = plistlib.loads(existing.encode("utf-8"))
+    except Exception:
+        parsed = None
+
+    # 合法 XML plist：直接操作顶层 dict，彻底避开嵌套 <dict>（如 EnvironmentVariables）
+    if isinstance(parsed, dict):
+        env = parsed.get("EnvironmentVariables")
+        env_misplaced = isinstance(env, dict) and (
+            "StandardOutPath" in env or "StandardErrorPath" in env
+        )
+        has_top_logs = "StandardOutPath" in parsed and "StandardErrorPath" in parsed
+        # 顶层两个日志键均齐全且 EnvironmentVariables 中无误放键时无需改动
+        if has_top_logs and not env_misplaced:
+            return existing, False
+        # 自愈：清理曾被旧版 replace(..., 1) 误塞进 EnvironmentVariables 的日志键
+        if isinstance(env, dict):
+            env.pop("StandardOutPath", None)
+            env.pop("StandardErrorPath", None)
+        # 补齐顶层日志路径（若顶层已有其一则保留原值）
+        if "StandardOutPath" not in parsed:
+            parsed["StandardOutPath"] = launchd_log
+        if "StandardErrorPath" not in parsed:
+            parsed["StandardErrorPath"] = launchd_log
+        # 同步补齐 ProgramArguments 中的 --start-reason launchd
+        prog_args = parsed.get("ProgramArguments")
+        if isinstance(prog_args, list) and "--start-reason" not in prog_args:
+            prog_args.extend(["--start-reason", "launchd"])
+        return plistlib.dumps(parsed, sort_keys=False).decode("utf-8"), True
+
+    # 非合法 XML 兜底：已含两个日志键或缺少 </dict> 时原样返回，不改文件
+    if "StandardOutPath" in existing and "StandardErrorPath" in existing:
+        return existing, False
+    if "</dict>" not in existing:
+        return existing, False
+    patch_lines = []
+    if "StandardOutPath" not in existing:
+        patch_lines.append(
+            f"        <key>StandardOutPath</key>\n        <string>{launchd_log}</string>\n"
+        )
+    if "StandardErrorPath" not in existing:
+        patch_lines.append(
+            f"        <key>StandardErrorPath</key>\n        <string>{launchd_log}</string>\n"
+        )
+    patched = _patch_plist_program_args(existing)
+    # 从末尾切最后一个 </dict>，确保插在最外层而非内层嵌套 dict
+    head, tail = patched.rsplit("</dict>", 1)
+    return head + "".join(patch_lines) + "    </dict>" + tail, True
+
+
 def _ensure_macos_auto_start(trade_dir: Path, *, reload_now: bool = True) -> None:
     """macOS: 创建或修补 launchd plist 用户级守护进程（Label: com.trade.assistant）。
 
@@ -401,21 +463,11 @@ def _ensure_macos_auto_start(trade_dir: Path, *, reload_now: bool = True) -> Non
 
     if plist_file.is_file():
         existing = plist_file.read_text(encoding="utf-8")
-        if "StandardOutPath" in existing and "StandardErrorPath" in existing:
+        patched, changed = _patch_plist_log_paths(existing, launchd_log)
+        # 顶层日志键已齐全（或损坏 plist 无法修补）时直接跳过
+        if not changed:
             print("  ✓ 开机自启动任务已存在")
             return
-        # 坏 plist（缺少 </dict>）不改文件、不调 launchctl、不抛异常
-        if "</dict>" not in existing:
-            print("  ✓ 开机自启动任务已存在")
-            return
-        # 旧 plist 缺少日志路径：在 </dict> 前补上日志键及 --start-reason launchd
-        patch_lines = []
-        if "StandardOutPath" not in existing:
-            patch_lines.append(f"        <key>StandardOutPath</key>\n        <string>{launchd_log}</string>\n")
-        if "StandardErrorPath" not in existing:
-            patch_lines.append(f"        <key>StandardErrorPath</key>\n        <string>{launchd_log}</string>\n")
-        patched = _patch_plist_program_args(existing)
-        patched = patched.replace("</dict>", "".join(patch_lines) + "    </dict>", 1)
         # 原子替换 plist 文件
         tmp_plist = plist_dir / f".com.trade.assistant.{os.getpid()}.plist.tmp"
         tmp_plist.write_text(patched, encoding="utf-8")

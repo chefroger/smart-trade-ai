@@ -375,3 +375,75 @@ class TestCliTradeUpdateLaunchdCheck:
         ) is False
         # 守住 P1：服务进程内短路返回 False，甚至不依赖 launchctl 探测
         assert calls == []
+
+    def test_plist_with_env_dict_puts_log_paths_at_top_level(self, tmp_path, monkeypatch):
+        """含 EnvironmentVariables 嵌套 <dict> 的旧 plist：日志键必须落在顶层而非 EnvironmentVariables 内。"""
+        import plistlib
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("TRADE_HOME", str(tmp_path / ".trade"))
+        plist_dir = tmp_path / "Library" / "LaunchAgents"
+        plist_dir.mkdir(parents=True)
+        plist_file = plist_dir / "com.trade.assistant.plist"
+        plist_file.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<plist version="1.0">\n'
+            "<dict>\n"
+            "    <key>Label</key><string>com.trade.assistant</string>\n"
+            "    <key>ProgramArguments</key>\n"
+            "    <array><string>/usr/local/bin/trade</string><string>--no-browser</string></array>\n"
+            "    <key>EnvironmentVariables</key>\n"
+            "    <dict>\n"
+            "        <key>TRADE_HOME</key><string>/tmp/.trade</string>\n"
+            "    </dict>\n"
+            "</dict>\n"
+            "</plist>\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.setattr(update_mod.subprocess, "run", lambda *a, **k: None)
+        update_mod._ensure_auto_start(tmp_path, reload_now=False, windows=False, darwin=True)
+
+        parsed = plistlib.loads(plist_file.read_bytes())
+        assert "StandardOutPath" in parsed
+        assert "StandardErrorPath" in parsed
+        assert parsed["StandardOutPath"].endswith("/.trade/logs/trade-launchd.log")
+        assert "StandardOutPath" not in parsed["EnvironmentVariables"]
+        assert "StandardErrorPath" not in parsed["EnvironmentVariables"]
+        assert parsed["EnvironmentVariables"]["TRADE_HOME"] == "/tmp/.trade"
+        assert "--start-reason" in parsed["ProgramArguments"]
+
+    def test_plist_self_heals_misplaced_log_paths_inside_env_dict(self, tmp_path, monkeypatch):
+        """曾被旧版误把日志键写进 EnvironmentVariables 的 plist 必须自动迁回顶层。"""
+        import plistlib
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("TRADE_HOME", str(tmp_path / ".trade"))
+        plist_dir = tmp_path / "Library" / "LaunchAgents"
+        plist_dir.mkdir(parents=True)
+        plist_file = plist_dir / "com.trade.assistant.plist"
+        plist_file.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<plist version="1.0">\n'
+            "<dict>\n"
+            "    <key>Label</key><string>com.trade.assistant</string>\n"
+            "    <key>EnvironmentVariables</key>\n"
+            "    <dict>\n"
+            "        <key>TRADE_HOME</key><string>/tmp/.trade</string>\n"
+            "        <key>StandardOutPath</key><string>/old/trade-launchd.log</string>\n"
+            "        <key>StandardErrorPath</key><string>/old/trade-launchd.log</string>\n"
+            "    </dict>\n"
+            "</dict>\n"
+            "</plist>\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.setattr(update_mod.subprocess, "run", lambda *a, **k: None)
+        update_mod._ensure_auto_start(tmp_path, reload_now=False, windows=False, darwin=True)
+
+        parsed = plistlib.loads(plist_file.read_bytes())
+        assert parsed["StandardOutPath"].endswith("/.trade/logs/trade-launchd.log")
+        assert parsed["StandardErrorPath"].endswith("/.trade/logs/trade-launchd.log")
+        assert "StandardOutPath" not in parsed["EnvironmentVariables"]
+        assert "StandardErrorPath" not in parsed["EnvironmentVariables"]
+        assert (tmp_path / ".trade" / "data" / "plist_reload_pending").is_file()
