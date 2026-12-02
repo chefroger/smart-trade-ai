@@ -1,5 +1,27 @@
 # CHANGELOG
 
+## v0.9.67 — 2026-12-02
+
+- `5d9e626` fix(update): 修复 macOS plist 含 EnvironmentVariables 时日志键写错层级并自动自愈
+- `216eca0` fix(update): 终端 trade-update 在 launchd 服务运行时跳过 bootout
+- `92c0ed0` fix(restart): macOS 重启退回 kickstart -k，发版路径停用 --reload-plist（方案 A）
+- `d17b084` docs(changelog): 补 PR #40 变更条目并补记 672b0b4 披露行与断言改动
+- `672b0b4` fix(w1-w7): 补全审计修复（W1/W2/W6/W7 与路由反例测试）
+- `f269fd8` fix(ui): 暂停供应商加入询价单时先确认
+- `c647e15` docs(skills): 更正产业带表不能用用户文件覆盖的说明
+- `9fe995b` fix(sanctions): UFLPA 别名补三种写法并去掉写死的国家
+- `f23bc0a` fix(router): 去掉国内找厂技能里的裸触发词「有哪些对手」
+- `7cc8c84` fix(supplier): 筛查写库失败时候选入库仍报已保存
+- `a6323b5` fix(supplier): 名单未就绪时不再把筛查显示成未发现命中
+- `b9a9f8e` feat(chat): W7 联网搜索失败或部分超时时在回答开头明确提示
+- `26121f9` feat(supplier): W6 候选入库自动执行离线制裁与 UFLPA 筛查
+- `db156ef` feat(skills): W5 同步 b2b-china-leads 三处提示词、产业带外置与删去竞品存档/月销量估算
+- `49aa90b` feat(router): W4 b2b-china-leads 补充国内竞品/同行限定触发词
+- `cde4eb6` feat(osint): W3 platform_domains 补充官方公示站、展会站与国内平台分类
+- `1e7f8ec` feat(supplier): W2 候选入库补字段、来源约束与两档去重
+- `64a78b2` feat(supplier): W1 比价按单位与币种分组并排除黑名单/暂停最低价
+- `b848260` fix(chat): SSE 收到终止事件后 finally 不再误触发 _abort_running_agent
+
 ## Unreleased
 
 - **修复 macOS 旧 plist 含 `EnvironmentVariables` 时日志路径写错层级**：改用 `plistlib` 操作顶层字典（异常时退回 `rsplit('</dict>', 1)`），不再把 `StandardOutPath`/`StandardErrorPath` 误插入 `EnvironmentVariables` 内部，并自动自愈已被旧版写错层级的 plist。
