@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **终端 `trade-update` 在开机自启任务运行时不再执行 `bootout`**：CLI 升级路径改为检测 `launchctl list` 中 `com.trade.assistant` 的 PID 是否正在运行（不再误比对当前 CLI 进程 PID）；服务运行中只原子写入 plist 与待重载标记，补丁下次登录后生效。
 - **macOS 点「重启」不再重载 plist，统一走 `kickstart -k`**：存在待重载标记时不再触发 `launchctl bootout`/`bootstrap`，避免 `bootstrap` 失败后服务被卸载；补齐过的开机自启配置改为下次登录后生效。
 - **联网搜索提示补上部分失败次数**：`web_extract` 全部条目报错时记为失败；回答开头的提示在原有失败/部分超时之外，增加「部分失败 N 次」。
 - **比价最低价在未填币种时不再重复显示「未填币种」**：分组标题仍写「未填币种」，最低价数字后面不再多拼一次。

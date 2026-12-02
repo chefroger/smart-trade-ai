@@ -322,6 +322,65 @@ def _write_plist_reload_pending(reason: str = "plist_log_paths") -> None:
     os.replace(tmp, pending_file)
 
 
+def _launchd_label_if_running(
+    label: str = "com.trade.assistant",
+    *,
+    darwin: bool | None = None,
+) -> str:
+    """判断指定 macOS launchd 任务当前是否正在运行（PID 列为数字而非 '-'）。
+
+    与 trade.app._launchd_label_if_managed 的区别：
+    后者用于服务端重启，必须确认当前进程 PID 就是被托管进程；
+    终端 CLI 运行 `trade-update` 时自身绝不是被托管 PID，因此这里仅检查
+    `launchctl list` 中该 label 的 PID 列是否为运行中的数字，避免误 bootout 运行中服务。
+    """
+    is_mac = (sys.platform == "darwin") if darwin is None else darwin
+    # 非 macOS 平台不存在 launchd 任务
+    if not is_mac:
+        return ""
+    try:
+        r = subprocess.run(
+            ["launchctl", "list"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        # launchctl 不可用或超时时降级为空，不阻塞升级
+        return ""
+    # launchctl list 返回非零时降级为空
+    if r.returncode != 0:
+        return ""
+    for line in (r.stdout or "").splitlines():
+        cols = line.split("\t")
+        # 沿用制表符分列、最后一列为 label 的口径
+        if len(cols) >= 3 and cols[-1].strip() == label:
+            pid_col = cols[0].strip()
+            # PID 列非 '-' 且为纯数字即表示任务正在运行
+            if pid_col and pid_col != "-" and pid_col.isdigit():
+                return label
+            return ""
+    return ""
+
+
+def _should_reload_macos_plist(
+    *,
+    in_service_process: bool,
+    darwin: bool | None = None,
+) -> bool:
+    """决定升级流程是否允许立即重载 macOS plist（bootout + bootstrap）。
+
+    服务进程内始终返回 False；CLI 路径仅在 launchd 任务未运行时允许重载。
+    """
+    # 服务进程内更新禁止立即重载，防止 bootout 杀死当前进程
+    if in_service_process:
+        return False
+    # CLI 路径下检测到 launchd 任务正在运行时禁止 bootout
+    if _launchd_label_if_running(darwin=darwin):
+        return False
+    return True
+
+
 def _ensure_macos_auto_start(trade_dir: Path, *, reload_now: bool = True) -> None:
     """macOS: 创建或修补 launchd plist 用户级守护进程（Label: com.trade.assistant）。
 
@@ -373,7 +432,7 @@ def _ensure_macos_auto_start(trade_dir: Path, *, reload_now: bool = True) -> Non
             print("  ✓ 已为旧版开机自启 plist 补齐日志路径")
         else:
             _write_plist_reload_pending("plist_log_paths")
-            print("  ✓ 已为开机自启补齐日志路径（下次登录或点「重启」后生效）")
+            print("  ✓ 已为开机自启补齐日志路径（下次登录后生效）")
         return
 
     # trade 命令路径（优先 ~/.local/bin/trade，其次 PATH 中的 trade）
@@ -1481,15 +1540,7 @@ def update_trade(
     _emit("→ Step 5/6: auto-start check ...")
     try:
         if pre_update_sha is None or _auto_start_present():
-            reload_now = not in_service_process
-            if reload_now:
-                try:
-                    from trade.app import _launchd_label_if_managed
-
-                    if _launchd_label_if_managed():
-                        reload_now = False
-                except Exception:
-                    pass
+            reload_now = _should_reload_macos_plist(in_service_process=in_service_process)
             _ensure_auto_start(trade_dir, reload_now=reload_now)
             _emit("  ✓ Auto-start OK")
         else:

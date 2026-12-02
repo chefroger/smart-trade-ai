@@ -268,3 +268,110 @@ class TestWatchdogReloadPlist:
         assert calls[0][:2] == ["launchctl", "kickstart"]
         assert not any("bootout" in c or "bootstrap" in c for c in calls)
         assert marker.is_file()
+
+
+class TestCliTradeUpdateLaunchdCheck:
+    """P2：终端运行 trade-update 时根据 launchctl list 的 PID 列判断任务是否在跑，而非比对当前 PID。"""
+
+    def test_cli_trade_update_skips_bootout_when_launchd_job_running(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        """launchctl list 中该 label 有数字 PID（与当前 CLI PID 不同）时，CLI 不调用 bootout/bootstrap 并写标记。"""
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("TRADE_HOME", str(tmp_path / ".trade"))
+        plist_dir = tmp_path / "Library" / "LaunchAgents"
+        plist_dir.mkdir(parents=True)
+        plist_file = plist_dir / "com.trade.assistant.plist"
+        plist_file.write_text(_old_plist_xml(), encoding="utf-8")
+
+        calls = []
+
+        def fake_run(cmd, **_k):
+            calls.append(cmd)
+            if cmd == ["launchctl", "list"]:
+                # 使用明显不同于当前测试进程 PID 的数字，验证不再按自身 PID 过滤
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout="PID\tStatus\tLabel\n999999\t0\tcom.trade.assistant\n",
+                )
+            return SimpleNamespace(returncode=0, stdout="")
+
+        monkeypatch.setattr(update_mod.subprocess, "run", fake_run)
+
+        assert update_mod._launchd_label_if_running(darwin=True) == "com.trade.assistant"
+        reload_now = update_mod._should_reload_macos_plist(
+            in_service_process=False, darwin=True,
+        )
+        assert reload_now is False
+
+        update_mod._ensure_auto_start(
+            tmp_path, reload_now=reload_now, windows=False, darwin=True,
+        )
+
+        # 只调用过 launchctl list，未调用 bootout / bootstrap
+        assert all(c[:2] == ["launchctl", "list"] for c in calls)
+        assert (tmp_path / ".trade" / "data" / "plist_reload_pending").is_file()
+        out = capsys.readouterr().out
+        assert "下次登录后生效" in out
+
+    def test_cli_trade_update_reloads_when_launchd_job_not_running(
+        self, tmp_path, monkeypatch,
+    ):
+        """launchctl list 中 PID 为 '-' 或无该 label 时，CLI 允许 reload_now=True 执行 bootout+bootstrap。"""
+        for idx, list_stdout in enumerate(
+            [
+                "PID\tStatus\tLabel\n-\t0\tcom.trade.assistant\n",
+                "PID\tStatus\tLabel\n12345\t0\tcom.example.other\n",
+            ]
+        ):
+            case_home = tmp_path / f"case_{idx}"
+            monkeypatch.setenv("HOME", str(case_home))
+            monkeypatch.setenv("TRADE_HOME", str(case_home / ".trade"))
+            plist_dir = case_home / "Library" / "LaunchAgents"
+            plist_dir.mkdir(parents=True)
+            plist_file = plist_dir / "com.trade.assistant.plist"
+            plist_file.write_text(_old_plist_xml(), encoding="utf-8")
+
+            calls = []
+
+            def fake_run(cmd, *, _stdout=list_stdout, _calls=calls, **_k):
+                _calls.append(cmd)
+                if cmd == ["launchctl", "list"]:
+                    return SimpleNamespace(returncode=0, stdout=_stdout)
+                return SimpleNamespace(returncode=0, stdout="")
+
+            monkeypatch.setattr(update_mod.subprocess, "run", fake_run)
+
+            assert update_mod._launchd_label_if_running(darwin=True) == ""
+            reload_now = update_mod._should_reload_macos_plist(
+                in_service_process=False, darwin=True,
+            )
+            assert reload_now is True
+
+            update_mod._ensure_auto_start(
+                case_home, reload_now=reload_now, windows=False, darwin=True,
+            )
+
+            non_list_calls = [c for c in calls if c != ["launchctl", "list"]]
+            assert len(non_list_calls) == 2
+            assert non_list_calls[0][:2] == ["launchctl", "bootout"]
+            assert non_list_calls[1][:2] == ["launchctl", "bootstrap"]
+            assert not (case_home / ".trade" / "data" / "plist_reload_pending").exists()
+
+    def test_in_service_process_never_reloads_regardless_of_launchctl_state(
+        self, monkeypatch,
+    ):
+        """服务进程内（in_service_process=True）无论 launchd 任务是否在跑，都禁止 bootout。"""
+        calls = []
+
+        def fake_run(cmd, **_k):
+            calls.append(cmd)
+            return SimpleNamespace(returncode=0, stdout="PID\tStatus\tLabel\n-\t0\tcom.trade.assistant\n")
+
+        monkeypatch.setattr(update_mod.subprocess, "run", fake_run)
+
+        assert update_mod._should_reload_macos_plist(
+            in_service_process=True, darwin=True,
+        ) is False
+        # 守住 P1：服务进程内短路返回 False，甚至不依赖 launchctl 探测
+        assert calls == []
