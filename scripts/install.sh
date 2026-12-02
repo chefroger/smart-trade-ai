@@ -35,14 +35,14 @@ _clone_or_update() {
     local name="$1" repo="$2" dest="$3" ref="${4:-main}"
     # 目录存在且是有效仓库 → 拉取更新
     if [ -d "$dest/.git" ] && git -C "$dest" rev-parse --verify HEAD >/dev/null 2>&1; then
-        # 指定了非 main 的 ref（如某个 tag）：不 pull，避免把检出拖到 main 尖端。
+        # 指定了固定 tag（非 main/stable 分支）：不 pull，避免把检出拖到上游分支尖端。
         # 当前脚本不再对 Hermes 用这条路径，保留是为了以后需要临时固定某个 ref。
-        if [ "$ref" != "main" ]; then
-            log_info "已有 $name 检出，保持现状（固定版本 ${ref}，不跟随 main）"
+        if [ "$ref" != "main" ] && [ "$ref" != "stable" ]; then
+            log_info "已有 $name 检出，保持现状（固定版本 ${ref}，不跟随上游分支）"
             return 0
         fi
-        log_info "更新已有仓库..."
-        git -C "$dest" pull --ff-only origin main || log_warn "git pull 失败，继续使用现有代码"
+        log_info "更新已有仓库（${ref}）..."
+        git -C "$dest" pull --ff-only origin "$ref" || log_warn "git pull 失败，继续使用现有代码"
         return 0
     fi
     # 目录存在但不是有效仓库 → 多为上次克隆的残留，重克隆（否则重试永远失败）
@@ -155,10 +155,10 @@ if [ "$ARCH" = "arm64" ] && [ "$PY_ARCH" = "x86_64" ]; then
     log_warn "检测到 CPU 是 arm64 (Apple Silicon)，但 Python 是 x86_64 (Rosetta)。"
     log_info "正在搜索原生 arm64 Python ..."
 
-    # 主动搜索原生 arm64 Homebrew Python
+    # 主动搜索原生 arm64 Python 3.14（必须仍为 3.14，不能回退到 3.11~3.13）
     NATIVE_PYTHON=""
-    for candidate in /opt/homebrew/bin/python3.13 /opt/homebrew/bin/python3.12 /opt/homebrew/bin/python3.11; do
-        if [ -x "$candidate" ]; then
+    for candidate in /opt/homebrew/bin/python3.14; do
+        if [ -x "$candidate" ] && _is_py314 "$candidate"; then
             _arch=$("$candidate" -c "import platform; print(platform.machine())" 2>/dev/null)
             if [ "$_arch" = "arm64" ]; then
                 NATIVE_PYTHON="$candidate"
@@ -171,13 +171,13 @@ if [ "$ARCH" = "arm64" ] && [ "$PY_ARCH" = "x86_64" ]; then
         log_ok "找到原生 arm64 Python: $NATIVE_PYTHON ($("$NATIVE_PYTHON" -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"))"
         PYTHON="$NATIVE_PYTHON"
     else
-        log_err "未找到原生 arm64 Python。Rosetta Python 会导致 Hermes 不可用。"
+        log_err "未找到原生 arm64 Python 3.14。Rosetta Python 会导致 Hermes 不可用。"
         echo ""
         echo "  修复方法："
         echo "    1. 安装原生 Homebrew（如果当前是 Rosetta 版）："
         echo "       /bin/bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\""
-        echo "    2. 安装原生 Python："
-        echo "       brew install python@3.12"
+        echo "    2. 安装原生 Python 3.14："
+        echo "       brew install python@3.14"
         echo "    3. 重新运行此安装脚本："
         echo "       curl -fsSL https://raw.githubusercontent.com/chefroger/smart-trade-ai/main/scripts/install.sh | bash"
         exit 1
@@ -290,18 +290,18 @@ _rollback_code() {
     return 0
 }
 
-_clone_or_update "foreign-trade-assistant" "$TRADE_REPO" "$TRADE_DIR" || exit 1
+_clone_or_update "foreign-trade-assistant" "$TRADE_REPO" "$TRADE_DIR" "${TRADE_UPDATE_BRANCH:-stable}" || exit 1
 
 cd "$TRADE_DIR"
 # 装依赖（不含 hermes-agent，它在 Step 2 已装进 venv）+ trade 自身
 # 用 if 而非裸命令：`set -e` 会让失败直接退出，跳过代码回滚，机器就卡在
-# 「新代码 + 旧依赖」的半吊子状态。
-if ! "$PIP" install -r requirements.txt; then
+# 「新代码 + 旧依赖」的半吊子状态；加 --no-user 避免全局 pip.conf 配了 user=true 报错。
+if ! "$PIP" install --no-user -r requirements.txt; then
     log_err "依赖安装失败（多为网络或磁盘问题）。"
     _rollback_code
     exit 1
 fi
-if ! "$PIP" install -e "." --no-deps; then
+if ! "$PIP" install --no-user -e "." --no-deps; then
     log_err "Trade 自身安装失败。"
     _rollback_code
     exit 1
@@ -550,15 +550,17 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     <array>
         <string>$HOME/.local/bin/trade</string>
         <string>--no-browser</string>
+        <string>--start-reason</string>
+        <string>launchd</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
     <true/>
     <key>StandardOutPath</key>
-    <string>$TRADE_HOME/logs/launchd-stdout.log</string>
+    <string>$TRADE_HOME/logs/trade-launchd.log</string>
     <key>StandardErrorPath</key>
-    <string>$TRADE_HOME/logs/launchd-stderr.log</string>
+    <string>$TRADE_HOME/logs/trade-launchd.log</string>
     <key>EnvironmentVariables</key>
     <dict>
         <key>HERMES_HOME</key>
@@ -578,9 +580,9 @@ PLIST
         launchctl load "$PLIST_FILE" 2>/dev/null || true
         echo -e "  ${GREEN}✓${NC} macOS 开机自启动已配置（后台运行，无终端窗口）"
         echo -e "    管理命令:"
-        echo -e "      停止:  ${CYAN}launchctl unload $PLIST_FILE${NC}"
-        echo -e "      重启:  ${CYAN}launchctl unload $PLIST_FILE && launchctl load $PLIST_FILE${NC}"
-        echo -e "      查看日志: ${CYAN}tail -f $TRADE_HOME/logs/launchd-stdout.log${NC}"
+        echo -e "      停止:  ${CYAN}launchctl bootout gui/\$(id -u)/com.trade.assistant${NC}"
+        echo -e "      重启:  ${CYAN}launchctl kickstart -k gui/\$(id -u)/com.trade.assistant${NC}"
+        echo -e "      查看日志: ${CYAN}tail -f $TRADE_HOME/logs/trade-launchd.log${NC}"
     else
         echo -e "  ${GREEN}✓${NC} macOS 开机自启动已配置"
     fi

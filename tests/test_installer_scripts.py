@@ -500,7 +500,7 @@ class TestVenvRebuildIsAtomic:
         若有人把切换挪回「建完 venv 就换」，失败面立刻回到改动前的样子。
         """
         body = _code_lines(SH)
-        pip_at = body.index('"$PIP" install -r requirements.txt')
+        pip_at = body.index('"$PIP" install --no-user -r requirements.txt')
         swap_at = body.index('if [ -n "$_VENV_OLD" ]', pip_at)
         assert swap_at > pip_at, "install.sh 在装依赖之前就切换运行环境了"
 
@@ -1137,3 +1137,38 @@ class TestMacAppBundleMetadata:
     def test_icon_falls_back_to_bundled_png(self):
         assert "static/trade-icon.png" in SH
         assert "iconutil -c icns" in SH
+
+
+class TestMacInstallScriptConsistency:
+    """macOS 安装脚本与前置脚本一致性守卫。"""
+
+    def test_rosetta_fallback_requires_python_314_only(self):
+        """Apple Silicon Rosetta 纠偏不得回退到 Python 3.11~3.13。"""
+        code = _code_lines(SH)
+        assert "/opt/homebrew/bin/python3.13" not in code
+        assert "/opt/homebrew/bin/python3.12" not in code
+        assert "/opt/homebrew/bin/python3.11" not in code
+        assert "brew install python@3.12" not in code
+        assert "brew install python@3.14" in code
+
+    def test_install_sh_uses_stable_and_no_user_pip(self):
+        """install.sh 默认拉取 stable 分支并在 pip install 中带 --no-user。"""
+        code = _code_lines(SH)
+        assert '${TRADE_UPDATE_BRANCH:-stable}' in code
+        assert 'install --no-user -r requirements.txt' in code
+        assert 'install --no-user -e "." --no-deps' in code
+
+    def test_install_sh_plist_matches_update_py_conventions(self):
+        """install.sh 生成的 plist 与 update.py 一致：带 --start-reason launchd 与 trade-launchd.log。"""
+        code = _code_lines(SH)
+        assert "<string>--start-reason</string>" in code
+        assert "<string>launchd</string>" in code
+        assert "$TRADE_HOME/logs/trade-launchd.log" in code
+        assert "launchctl kickstart -k" in code
+        assert "launchctl unload" not in code
+
+    def test_install_prereqs_sh_homebrew_url_valid(self):
+        """install_prereqs.sh 的 Homebrew 安装 URL 不得缺少 /HEAD/ 斜杠。"""
+        prereqs_sh = (ROOT / "scripts" / "install_prereqs.sh").read_text(encoding="utf-8")
+        assert "Homebrew/installHEAD/install.sh" not in prereqs_sh
+        assert "Homebrew/install/HEAD/install.sh" in prereqs_sh

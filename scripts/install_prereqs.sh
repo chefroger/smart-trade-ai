@@ -89,7 +89,7 @@ install_macos() {
     # Homebrew（可选，但能简化后续安装）
     if ! command -v brew &>/dev/null; then
         log_warn "Homebrew 未安装（可选，不影响 Hermes 运行）"
-        log_info "安装 Homebrew: /bin/bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/Homebrew/installHEAD/install.sh)\""
+        log_info "安装 Homebrew: /bin/bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\""
     else
         log_ok "Homebrew 已安装"
     fi

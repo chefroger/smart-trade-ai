@@ -273,10 +273,11 @@ curl -fsSL https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scri
 # 2. 配置 LLM
 hermes setup      # 按提示选择 provider、填入 API Key
 
-# 3. 安装 Smart Trade AI（用上一步 Hermes 自带的 3.14 建 venv）
-git clone --branch main https://github.com/chefroger/smart-trade-ai.git ~/.trade/foreign-trade-assistant
+# 3. 安装 Smart Trade AI（用 PATH 或上一步 Hermes 自带的 Python 3.14 建 venv）
+git clone --branch stable https://github.com/chefroger/smart-trade-ai.git ~/.trade/foreign-trade-assistant
 cd ~/.trade/foreign-trade-assistant
-python3.14 -m venv ~/.trade/venv
+PY314="$(command -v python3.14 || find ~/.hermes/installs ~/.hermes/tools -maxdepth 6 -name python3.14 2>/dev/null | head -1)"
+"$PY314" -m venv ~/.trade/venv
 ~/.trade/venv/bin/python -m pip install --no-user -r requirements.txt
 ~/.trade/venv/bin/python -m pip install --no-user -e "." --no-deps
 

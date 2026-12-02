@@ -108,9 +108,9 @@ python3 -c "import platform; print(platform.machine())"
 如果输出 `arm64`，继续下一步。如果输出 `x86_64`，说明你用的是 Rosetta 转译的 Python，**必须先换成原生版本**：
 
 ```bash
-# 安装原生 arm64 Python
-brew install python@3.11
-# 确保用 Homebrew 的 Python
+# 安装原生 arm64 Python 3.14（仅在不用 Hermes 自带 3.14 时需要）
+brew install python@3.14
+# 确保用 Homebrew 的原生 arm64 Python
 export PATH="/opt/homebrew/bin:$PATH"
 ```
 
