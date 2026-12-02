@@ -1,5 +1,9 @@
 # CHANGELOG
 
+## v0.9.69 — 2026-12-02
+
+- `8c737b4` feat(install): 一键安装脚本支持空白机器自动安装官方 Hermes（macOS / Windows）并加固中文用户名兼容
+
 ## v0.9.68 — 2026-12-02
 
 - `e963355` fix(install): 修复 macOS 安装脚本与文档中的 7 处问题
