@@ -7,6 +7,7 @@
 
 ## Unreleased
 
+- **修复 DHS UFLPA 实体清单抓取 HTTP 403**：`trade/osint/sanctions/sources.py` 在收到 HTTP 403 时回退至同 SSRF 防护与代理配置的 TLS 1.2 opener 重试一次，解决 Akamai 拦截 Python 默认 TLS 1.3 指纹导致 UFLPA 名单无法下载的问题（7/7 官方源真实冒烟通过）。
 - **同步中英文 README 与项目实际现状**：补齐一键脚本自动装 Hermes 与 Windows 入口、内置 DeepSeek Search 默认搜索说明、供应商与 UFLPA 筛查、真实模块与测试数量及 `trade doctor` 检查项。
 - **安装脚本分支切换与状态未知兜底修复**：`install.sh` / `install-core.ps1` 在旧 `main` 检出重跑时自动安全切换到 `stable`；`install-core.ps1` 改用 `RawContentStream` 严格 UTF-8 解码下载的上游脚本；macOS 终端 `trade-update` 在 `launchctl list` 失败/超时时保守跳过 `bootout`（审计 H1）。
 

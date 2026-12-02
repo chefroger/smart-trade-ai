@@ -14,13 +14,15 @@ from __future__ import annotations
 
 import csv
 import io
+import ssl
 import sys
+import urllib.error
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
-from trade.osint.constants import _current_opener
+from trade.osint.constants import _build_opener, _current_opener
 
 
 @contextmanager
@@ -171,6 +173,15 @@ def redirect_allowed(entry_host: str, final_url: str) -> bool:
     return False
 
 
+def _tls12_opener():
+    """构建限制为 TLS 1.2 的 SSRF 安全 opener（供 Akamai 拦截 TLS 1.3 指纹时 403 回退）。"""
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    opener, _ = _build_opener(https_context=ctx)
+    return opener
+
+
 @contextmanager
 def _open_checked(url: str, timeout: int, *, on_final=None):
     """打开官方源并校验重定向终点；yield (response, entry_host, final_url)。
@@ -180,7 +191,15 @@ def _open_checked(url: str, timeout: int, *, on_final=None):
     """
     entry_host = _check_entry(url)
     opener = _current_opener()  # 复用 SSRF 复查 + 系统代理配置
-    with opener.open(_make_request(url), timeout=timeout) as response:
+    try:
+        ctx_mgr = opener.open(_make_request(url), timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        # 仅在 HTTP 403 时回退到 TLS 1.2 重试（如 Akamai 拦截 Python 默认 TLS 1.3 指纹）
+        if exc.code != 403:
+            raise
+        exc.close()
+        ctx_mgr = _tls12_opener().open(_make_request(url), timeout=timeout)
+    with ctx_mgr as response:
         final_url = response.geturl()
         if on_final is not None:
             on_final(final_url)

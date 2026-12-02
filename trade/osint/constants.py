@@ -235,7 +235,11 @@ class _SafeHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(_PinnedHTTPSConnection, req, context=self._context)
 
 
-def _build_opener(proxies: dict | None = None) -> tuple[urllib.request.OpenerDirector, dict]:
+def _build_opener(
+    proxies: dict | None = None,
+    *,
+    https_context=None,
+) -> tuple[urllib.request.OpenerDirector, dict]:
     """构建带 SSRF 复查的 opener，并返回它使用的代理快照。
 
     显式传入 ProxyHandler(proxies)，保证「实际走哪个代理」与
@@ -248,7 +252,9 @@ def _build_opener(proxies: dict | None = None) -> tuple[urllib.request.OpenerDir
         except Exception:
             proxies = {}
     opener = urllib.request.build_opener(
-        _SafeRedirectHandler(), _SafeHTTPHandler(), _SafeHTTPSHandler(),
+        _SafeRedirectHandler(),
+        _SafeHTTPHandler(),
+        _SafeHTTPSHandler(context=https_context),
         urllib.request.ProxyHandler(proxies),
     )
     return opener, proxies
