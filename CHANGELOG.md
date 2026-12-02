@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **修复 macOS 旧 plist 含 `EnvironmentVariables` 时日志路径写错层级**：改用 `plistlib` 操作顶层字典（异常时退回 `rsplit('</dict>', 1)`），不再把 `StandardOutPath`/`StandardErrorPath` 误插入 `EnvironmentVariables` 内部，并自动自愈已被旧版写错层级的 plist。
 - **终端 `trade-update` 在开机自启任务运行时不再执行 `bootout`**：CLI 升级路径改为检测 `launchctl list` 中 `com.trade.assistant` 的 PID 是否正在运行（不再误比对当前 CLI 进程 PID）；服务运行中只原子写入 plist 与待重载标记，补丁下次登录后生效。
 - **macOS 点「重启」不再重载 plist，统一走 `kickstart -k`**：存在待重载标记时不再触发 `launchctl bootout`/`bootstrap`，避免 `bootstrap` 失败后服务被卸载；补齐过的开机自启配置改为下次登录后生效。
 - **联网搜索提示补上部分失败次数**：`web_extract` 全部条目报错时记为失败；回答开头的提示在原有失败/部分超时之外，增加「部分失败 N 次」。
