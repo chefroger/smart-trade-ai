@@ -1,5 +1,9 @@
 # CHANGELOG
 
+## v0.9.68 — 2026-12-02
+
+- `e963355` fix(install): 修复 macOS 安装脚本与文档中的 7 处问题
+
 ## v0.9.67 — 2026-12-02
 
 - `5d9e626` fix(update): 修复 macOS plist 含 EnvironmentVariables 时日志键写错层级并自动自愈
