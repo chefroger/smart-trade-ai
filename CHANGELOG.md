@@ -1,12 +1,19 @@
 # CHANGELOG
 
+## Unreleased
+
+- **同步中英文 README 与项目实际现状**：补齐一键脚本自动装 Hermes 与 Windows 入口、内置 DeepSeek Search 默认搜索说明、供应商与 UFLPA 筛查、真实模块与测试数量及 `trade doctor` 检查项。
+- **安装脚本分支切换与状态未知兜底修复**：`install.sh` / `install-core.ps1` 在旧 `main` 检出重跑时自动安全切换到 `stable`；`install-core.ps1` 改用 `RawContentStream` 严格 UTF-8 解码下载的上游脚本；macOS 终端 `trade-update` 在 `launchctl list` 失败/超时时保守跳过 `bootout`（审计 H1）。
+
 ## v0.9.69 — 2026-12-02
 
 - `8c737b4` feat(install): 一键安装脚本支持空白机器自动安装官方 Hermes（macOS / Windows）并加固中文用户名兼容
+  - 未检测到 `hermes` 时自动调用上游官方安装器（`--non-interactive` / `-NonInteractive`）并刷新 `PATH`，复用其自带的 Python 3.14；Windows 版同步改跟 `stable`、`pip` 补 `--no-user`，并以 UTF-8 BOM + 子进程 `-File` + `chcp 65001` 加固中文用户名兼容性。
 
 ## v0.9.68 — 2026-12-02
 
 - `e963355` fix(install): 修复 macOS 安装脚本与文档中的 7 处问题
+  - `scripts/install.sh` 的 Apple Silicon Rosetta 纠偏改为只找原生 Python 3.14、默认克隆/拉取 `stable`、`pip install` 补 `--no-user`、`com.trade.assistant.plist` 补齐 `--start-reason launchd` 并统一日志路径为 `trade-launchd.log` 与 `launchctl kickstart -k`；修复 `scripts/install_prereqs.sh` Homebrew URL 缺斜杠；更新 `docs/index.md` 与中英文 `README`。
 
 ## v0.9.67 — 2026-12-02
 
@@ -30,10 +37,8 @@
 - `64a78b2` feat(supplier): W1 比价按单位与币种分组并排除黑名单/暂停最低价
 - `b848260` fix(chat): SSE 收到终止事件后 finally 不再误触发 _abort_running_agent
 
-## Unreleased
+### v0.9.67 详细说明
 
-- **一键安装脚本支持空白机器自动安装官方 Hermes Agent（macOS / Linux / Windows）**：未检测到 `hermes` 时自动调用上游官方安装器（`--non-interactive` / `-NonInteractive`）并刷新 `PATH`，随后直接复用其自带的 Python 3.14 完成 Trade 安装；Windows 版 `install-core.ps1` 同步改跟 `stable`、`pip` 补 `--no-user`，并在下载执行官方脚本（UTF-8 BOM + 子进程 `-File`）及非 ASCII 启动器兜底（`chcp 65001` + `PYTHONUTF8=1`）上加固中文用户名兼容性。
-- **修复 macOS 安装脚本与文档多处问题**：`scripts/install.sh` 的 Apple Silicon Rosetta 纠偏改为只找原生 Python 3.14（不再回退 3.11–3.13）、默认克隆/拉取 `stable` 分支、`pip install` 补 `--no-user`、生成的 `com.trade.assistant.plist` 补齐 `--start-reason launchd` 并统一日志路径为 `trade-launchd.log` 与 `launchctl kickstart -k` 管理命令；修复 `scripts/install_prereqs.sh` 中 Homebrew 安装链接少斜杠的问题；同步更新 `docs/index.md` 与中英文 `README` 的手动安装步骤。
 - **修复 macOS 旧 plist 含 `EnvironmentVariables` 时日志路径写错层级**：改用 `plistlib` 操作顶层字典（异常时退回 `rsplit('</dict>', 1)`），不再把 `StandardOutPath`/`StandardErrorPath` 误插入 `EnvironmentVariables` 内部，并自动自愈已被旧版写错层级的 plist。
 - **终端 `trade-update` 在开机自启任务运行时不再执行 `bootout`**：CLI 升级路径改为检测 `launchctl list` 中 `com.trade.assistant` 的 PID 是否正在运行（不再误比对当前 CLI 进程 PID）；服务运行中只原子写入 plist 与待重载标记，补丁下次登录后生效。
 - **macOS 点「重启」不再重载 plist，统一走 `kickstart -k`**：存在待重载标记时不再触发 `launchctl bootout`/`bootstrap`，避免 `bootstrap` 失败后服务被卸载；补齐过的开机自启配置改为下次登录后生效。

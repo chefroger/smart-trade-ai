@@ -130,8 +130,13 @@ function Install-HermesOfficial {
     $hermesTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("hermes-install-" + [guid]::NewGuid().ToString("N") + ".ps1")
     try {
         $resp = Invoke-WebRequest -UseBasicParsing -Uri $hermesUrl
-        $body = $resp.Content
-        $text = if ($body -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($body) } else { [string]$body }
+        # 优先从 RawContentStream 按 UTF-8 解码，避免 PS 5.1 对 text/plain 按 ISO-8859-1 错解码
+        if ($resp.RawContentStream -and $resp.RawContentStream.Length -gt 0) {
+            $text = [System.Text.Encoding]::UTF8.GetString($resp.RawContentStream.ToArray())
+        } else {
+            $body = $resp.Content
+            $text = if ($body -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($body) } else { [string]$body }
+        }
         $text = $text.TrimStart([char]0xFEFF)
         $utf8Bom = New-Object System.Text.UTF8Encoding($true)
         [System.IO.File]::WriteAllText($hermesTmp, $text, $utf8Bom)
@@ -318,10 +323,25 @@ function Invoke-CloneOrUpdate {
             Write-Host "  → 已有 $Name 检出，保持现状（固定版本 $Ref，不跟随上游分支）" -ForegroundColor Cyan
             return $true
         }
-        Write-Host "  → 更新已有仓库（$Ref）..." -ForegroundColor Cyan
-        git -C $Dest pull --ff-only origin $Ref
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "  ⚠ git pull 失败，继续使用现有代码" -ForegroundColor Yellow
+        $curBranch = (Invoke-NativeQuiet { git -C $Dest rev-parse --abbrev-ref HEAD 2>$null })
+        if ($LASTEXITCODE -eq 0 -and "$curBranch".Trim() -eq $Ref) {
+            Write-Host "  → 更新已有仓库（$Ref）..." -ForegroundColor Cyan
+            git -C $Dest pull --ff-only origin $Ref
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "  ⚠ git pull 失败，继续使用现有代码" -ForegroundColor Yellow
+            }
+        } else {
+            # 旧安装可能停在 main 分支，切换到目标分支（如 stable）时先浅拉取再切换
+            Write-Host "  → 切换已有仓库到 $Ref 分支..." -ForegroundColor Cyan
+            git -C $Dest fetch --depth 1 origin $Ref
+            if ($LASTEXITCODE -eq 0) {
+                git -C $Dest checkout -B $Ref FETCH_HEAD
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Host "  ⚠ 切换到 $Ref 分支失败，继续使用现有代码" -ForegroundColor Yellow
+                }
+            } else {
+                Write-Host "  ⚠ 拉取 $Ref 分支失败，继续使用现有代码" -ForegroundColor Yellow
+            }
         }
         return $true
     }

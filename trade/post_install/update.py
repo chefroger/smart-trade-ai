@@ -346,11 +346,11 @@ def _launchd_label_if_running(
             timeout=10,
         )
     except (OSError, subprocess.SubprocessError):
-        # launchctl 不可用或超时时降级为空，不阻塞升级
-        return ""
-    # launchctl list 返回非零时降级为空
+        # launchctl 不可用或超时时无法确认服务未运行：保守视为可能在跑，避免误 bootout
+        return label
+    # launchctl list 返回非零时同理保守视为可能在跑，避免卸载运行中服务
     if r.returncode != 0:
-        return ""
+        return label
     for line in (r.stdout or "").splitlines():
         cols = line.split("\t")
         # 沿用制表符分列、最后一列为 label 的口径
