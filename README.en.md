@@ -94,15 +94,15 @@ The installation process clones repositories from GitHub and downloads Python de
   $env:HTTPS_PROXY = "http://127.0.0.1:your-proxy-port"
   ```
 
-### Tavily Search API (Strongly Recommended)
+### Web Search (Built-in DeepSeek Search / Optional Tavily)
 
-Trade's search and due diligence features rely on Tavily's AI search engine. Sign up for a free account to get 1,000 free searches per month — more than enough for personal use:
+Trade includes **DeepSeek Search / Fetch** as its default web search backend (enabled automatically when Tavily is not configured; pay-per-request, with usage & cost shown in the sidebar — display only, never throttled). If you prefer a free monthly tier, you can optionally configure [Tavily](https://tavily.com) (1,000 free searches/month):
 
 1. Go to [tavily.com](https://tavily.com) and sign up
 2. Go to Dashboard → API Keys and copy your key
 3. Run `hermes setup`, find the Tavily option, and paste the key
 
-> Skipping this won't break chat, but search and due diligence quality will be noticeably degraded.
+> When configured, Tavily is used first; otherwise Trade automatically uses DeepSeek Search.
 
 ### If Trade Installation Fails
 
@@ -134,8 +134,16 @@ Hermes will handle cloning, installing dependencies, and registering skills auto
 
 ### Quickest: one command
 
+**macOS / Linux:**
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/chefroger/smart-trade-ai/main/scripts/install.sh | bash
+```
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/chefroger/smart-trade-ai/main/scripts/install.ps1 | iex
 ```
 
 The script handles everything end-to-end: if **Hermes Agent** is not installed yet, it automatically runs the official Hermes installer (which also brings Python 3.14) → Python 3.14 check → Smart Trade AI (`stable` branch) → 44 skills → database init → auto-start. If this is your first install, run `hermes setup` once afterwards to configure your LLM API key.
@@ -212,15 +220,15 @@ irm https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/ins
 hermes setup
 
 # 3. Install Smart Trade AI
-git clone --branch main https://github.com/chefroger/smart-trade-ai.git $env:LOCALAPPDATA\trade\foreign-trade-assistant
+git clone --branch stable https://github.com/chefroger/smart-trade-ai.git $env:LOCALAPPDATA\trade\foreign-trade-assistant
 cd $env:LOCALAPPDATA\trade\foreign-trade-assistant
 py -3.14 -m venv $env:LOCALAPPDATA\trade\venv
-$env:LOCALAPPDATA\trade\venv\Scripts\pip.exe install -r requirements.txt
-$env:LOCALAPPDATA\trade\venv\Scripts\pip.exe install -e "." --no-deps
-$env:LOCALAPPDATA\trade\venv\Scripts\python.exe -c "from trade.post_install import install_skills; install_skills()"
-$env:LOCALAPPDATA\trade\venv\Scripts\python.exe -c "from trade import database; database.init_db()"
+& "$env:LOCALAPPDATA\trade\venv\Scripts\python.exe" -m pip install --no-user -r requirements.txt
+& "$env:LOCALAPPDATA\trade\venv\Scripts\python.exe" -m pip install --no-user -e "." --no-deps
+& "$env:LOCALAPPDATA\trade\venv\Scripts\python.exe" -c "from trade.post_install import install_skills; install_skills()"
+& "$env:LOCALAPPDATA\trade\venv\Scripts\python.exe" -c "from trade import database; database.init_db()"
 
-$env:LOCALAPPDATA\trade\venv\Scripts\python.exe server.py
+& "$env:LOCALAPPDATA\trade\venv\Scripts\python.exe" server.py
 # → Open http://127.0.0.1:9119/trade
 ```
 
@@ -254,6 +262,7 @@ pip install pyinstaller
 | Cold Outreach | Product promotion emails / cold emails / follow-ups based on company product data |
 | Email Intelligence | 120+ platform email registration check (holehe), social profile discovery |
 | Client Management | A/B/C grading, detail panel, document library linking |
+| Supplier & Sourcing | Supplier profiles & status (active / paused / blacklisted), RFQs with per-unit/currency price comparison, purchase orders / consolidation, offline sanctions & UFLPA screening (warning only, never blocks) |
 | Document Analysis | Complete file-by-file parsing of PDF/Word/Excel/PPT, never skips or truncates |
 | Business Doc Generation | One-click quotes, proforma invoices, contracts (DOCX / XLSX / PPTX) |
 | Data Directory | Structured knowledge-base management: products / customers / quotes / contracts / certifications / logistics |
@@ -309,7 +318,7 @@ Bound to `127.0.0.1` by default. The session token is **only issued to loopback 
 
 If you really need to reach the UI from another device, set `TRADE_ALLOW_REMOTE_UI=1` before starting — **this lowers security**: any device that can reach the port will be able to obtain the token and act on your behalf. The safer options remain an SSH tunnel or a reverse proxy with an extra authentication layer.
 
-> **Disclaimer**: Alibaba, LinkedIn, Facebook, Instagram, TikTok, YouTube, WhatsApp and other platform names mentioned in this documentation are trademarks of their respective owners. This tool provides analysis assistance for these platforms and is not affiliated with them. Sanctions data is sourced from official OFAC/CSL/UN/EU/UK public datasets — results are for reference only and do not constitute legal advice. See [SECURITY.md](SECURITY.md) for details.
+> **Disclaimer**: Alibaba, LinkedIn, Facebook, Instagram, TikTok, YouTube, WhatsApp and other platform names mentioned in this documentation are trademarks of their respective owners. This tool provides analysis assistance for these platforms and is not affiliated with them. Sanctions and entity list data is sourced from official OFAC / CSL / UN / EU / UK / DHS UFLPA public datasets — warnings are for manual review only (never blocking) and do not constitute legal advice. See [SECURITY.md](SECURITY.md) for details.
 
 ---
 
@@ -317,7 +326,7 @@ If you really need to reach the UI from another device, set `TRADE_ALLOW_REMOTE_
 
 - **AI Engine**: [Hermes Agent](https://github.com/NousResearch/hermes-agent) (MIT licensed)
 - **Backend**: FastAPI + SQLite + uvicorn
-- **Frontend**: Vanilla JavaScript SPA (HTML/CSS/JS, zero build dependencies)
+- **Frontend**: Vanilla JavaScript SPA (`static/trade_chat.{html,css}` + 15 modular scripts under `static/js/`, zero build dependencies)
 - **LLM**: `deepseek-flash` recommended; compatible with OpenAI / Anthropic / GLM / Kimi / Ollama etc.
 - **Document Parsing**: hard dependencies `firecrawl-anydoc` + `pypdfium2`; PyMuPDF / python-docx / openpyxl / python-pptx are an optional `[docs]` extra
 
@@ -327,18 +336,19 @@ If you really need to reach the UI from another device, set `TRADE_ALLOW_REMOTE_
 
 ```
 trade/                     B2B business layer
-├── api/                   FastAPI routes (12 business domains + license/system)
-├── osint/                 Client due diligence module (6-layer verification)
+├── api/                   FastAPI routes (27 router modules: customers / suppliers / RFQs / purchase / orders / OSINT / mailboxes / usage / transfer / system, etc.)
+├── osint/                 Client due diligence & offline sanctions/UFLPA screening (6-layer verification)
 ├── company/transfer/      Single-company data export/import (cross-computer migration)
 ├── skill_router.py        Skill auto-matching engine
 ├── skill_registry.py      45-entry skill registry (pure data)
-├── bootstrap.py            Startup bootstrap (Hermes version check, env loading, skills sync)
-├── app.py                  FastAPI app factory
-└── ... + 40 business modules
+├── bootstrap.py           Startup bootstrap (Hermes version check, env loading, skills sync)
+├── app.py                 FastAPI app factory
+└── ... + 61 top-level business modules
 
 skills/                    45 skills (42 b2b-* + 2 auto-* + 1 chat-memory)
-tests/                     Python tests (87 files) + end-to-end document-reading rule tests
-tests_js/                  Frontend utility tests (node:test, zero dependencies; run by CI)
+static/                    Frontend SPA (HTML/CSS + 15 modules under static/js/)
+tests/                     Python tests (172 files, 3,350+ cases)
+tests_js/                  Frontend tests (49 files, 256 cases; zero-dep node:test, run by CI)
 server.py                  FastAPI entry point
 ```
 

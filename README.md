@@ -41,7 +41,7 @@ curl -fsSL https://raw.githubusercontent.com/chefroger/smart-trade-ai/main/scrip
 irm https://raw.githubusercontent.com/chefroger/smart-trade-ai/main/scripts/install.ps1 | iex
 ```
 
-脚本会自动检查 Python 3.14 环境、安装 Trade 本体和 44 个技能。**Hermes Agent 需要你先用官方安装器装好**（脚本会检查，缺了就提示你去装）。
+脚本会自动完成：未装 **Hermes Agent** 时自动调用官方安装器（自带 Python 3.14） → 检查 Python 3.14 环境 → 安装 Trade 本体（`stable` 分支）与 44 个活跃技能 → 初始化数据库与开机自启。首次使用前运行一次 `hermes setup` 填入 API Key 即可。
 
 装完后：
 
@@ -116,15 +116,15 @@ irm https://raw.githubusercontent.com/chefroger/smart-trade-ai/main/scripts/inst
   $env:HTTPS_PROXY = "http://127.0.0.1:你的代理端口"
   ```
 
-### Tavily Search API（强烈建议注册）
+### 联网搜索（内置 DeepSeek Search / 可选 Tavily）
 
-Trade 的搜索和客户尽职调查功能依赖 Tavily 的 AI 搜索引擎。注册免费账号即可获得每月 1000 次免费搜索额度，对个人使用完全够用：
+Trade 已内置 **DeepSeek Search / Fetch** 作为默认联网搜索后端（未配置 Tavily 时自动启用，按次计费，用量与费用在界面侧栏可见，仅展示不限制）。如果希望优先使用免费额度，也可以可选配置 [Tavily](https://tavily.com)（每月 1000 次免费搜索）：
 
 1. 访问 [tavily.com](https://tavily.com) 注册账号
 2. 在 Dashboard → API Keys 中复制你的 API Key
 3. 在终端执行 `hermes setup`，找到 Tavily 选项并填入 Key
 
-> 不注册不影响对话功能，但搜索和客户背调质量会受到明显影响。
+> 已配置 Tavily 时优先走 Tavily；未配置时自动使用 DeepSeek Search，不阻塞搜索与客户背调。
 
 ### 可选：背调数据源凭证
 
@@ -316,7 +316,7 @@ hermes setup
 # 3. 安装 Smart Trade AI（用 3.14 建独立虚拟环境）
 $TradeHome = "$env:LOCALAPPDATA\trade"
 python -V        # 必须是 Python 3.14.x，是 3.11~3.13 就先回去重装
-git clone --branch main https://github.com/chefroger/smart-trade-ai.git $TradeHome\foreign-trade-assistant
+git clone --branch stable https://github.com/chefroger/smart-trade-ai.git $TradeHome\foreign-trade-assistant
 cd $TradeHome\foreign-trade-assistant
 python -m venv $TradeHome\venv
 & "$TradeHome\venv\Scripts\python.exe" -m pip install --no-user -r requirements.txt
@@ -354,6 +354,7 @@ $TradeHome\venv\Scripts\python.exe server.py
 | 冷 Outreach 邮件 | 个性化开发信/推广信/跟进信，语言匹配+反垃圾规则+产品参数速查 |
 | 开发信仿写 | 分析优秀邮件样本的 AIDA 结构和语气，应用到自家产品生成新邮件 |
 | 客户管理 | 多维度分级（等级/买家类型/主营品类/匹配度）+ 详情面板+文档库关联+CSV 批量导入+去重 |
+| 供应商与采购 | 供应商档案与状态管理（活跃/暂停/黑名单）+ 采购询价单与按「单位+币种」比价 + 采购单/拼柜 + 离线制裁与 UFLPA 实体清单筛查（仅告警不拦截） |
 | 客户背调 | 6 层验证：邮箱平台检测→WHOIS→企业邮箱验证→制裁名单→技术栈→LinkedIn |
 | 客户画像 | 单一客户 15 维深度画像：决策链/采购偏好/社交风格/送礼建议等 |
 | 客户开发向导 | 三问启动 + 自动搜索 + 开发信生成，零门槛找客户 |
@@ -414,7 +415,7 @@ $TradeHome\venv\Scripts\python.exe server.py
 
 确需从其它设备访问界面时，可在启动前设置环境变量 `TRADE_ALLOW_REMOTE_UI=1` 显式放行 —— **这会降低安全性**：任何能访问该端口的设备都能取得 token 并冒充操作。更稳妥的远程方案仍是 SSH 隧道或反向代理 + 额外认证层，而不是直接改 bind 地址。
 
-> **免责声明**：文档中提及的 Alibaba、LinkedIn、Facebook、Instagram、TikTok、YouTube、WhatsApp 等均为其各自所有者的商标。本工具仅提供对这些平台数据的分析辅助，与上述平台无关联。制裁名单数据来源于 OFAC/CSL/UN/EU/UK 官方公开数据，结果仅供参考，不构成法律意见。详见 [SECURITY.md](SECURITY.md)。
+> **免责声明**：文档中提及的 Alibaba、LinkedIn、Facebook、Instagram、TikTok、YouTube、WhatsApp 等均为其各自所有者的商标。本工具仅提供对这些平台数据的分析辅助，与上述平台无关联。制裁与实体清单数据来源于 OFAC / CSL / UN / EU / UK / DHS UFLPA 官方公开数据，仅作人工核对提示、不拦截业务，结果仅供参考，不构成法律意见。详见 [SECURITY.md](SECURITY.md)。
 
 ---
 
@@ -422,7 +423,7 @@ $TradeHome\venv\Scripts\python.exe server.py
 
 - **AI 引擎**: [Hermes Agent](https://github.com/NousResearch/hermes-agent)（MIT 开源）
 - **后端**: FastAPI + SQLite + uvicorn
-- **前端**: 原生 JavaScript SPA（HTML/CSS/JS 三文件，零构建工具依赖）
+- **前端**: 原生 JavaScript SPA（`static/trade_chat.{html,css}` + `static/js/` 15 个模块化脚本，零构建工具依赖）
 - **LLM**: 推荐 `deepseek-flash`；兼容 OpenAI / Anthropic / GLM / Kimi / Ollama 等
 - **文档解析**: 硬依赖 `firecrawl-anydoc` + `pypdfium2`；PyMuPDF / python-docx / openpyxl / python-pptx 为可选 `[docs]` extra
 
@@ -432,18 +433,19 @@ $TradeHome\venv\Scripts\python.exe server.py
 
 ```
 trade/                     B2B 业务层
-├── api/                   FastAPI 路由（12 个业务域 + license/system）
-├── osint/                 客户背调模块（6 层检测）
+├── api/                   FastAPI 路由（27 个路由模块：客户/供应商/询价/采购/订单/背调/邮箱/用量/迁移/系统等）
+├── osint/                 客户背调与离线制裁/UFLPA 筛查模块（6 层检测）
 ├── company/transfer/      单公司数据打包导出/导入（跨电脑迁移）
 ├── skill_router.py        Skill 自动匹配引擎
 ├── skill_registry.py      45 个 skill 注册表（纯数据）
-├── bootstrap.py            启动引导（Hermes 版本检查、env 加载、Skills 同步）
-├── app.py                  FastAPI app factory
-└── ... + 40 个业务模块
+├── bootstrap.py           启动引导（Hermes 版本检查、env 加载、Skills 同步）
+├── app.py                 FastAPI app factory
+└── ... + 61 个顶层业务模块
 
 skills/                    45 个 skill（42 个 b2b-* + 2 个 auto-* + 1 个 chat-memory）
-tests/                     Python 测试（87 个文件）＋ 文档读取规则端到端实测
-tests_js/                  前端工具函数测试（node:test，零依赖；CI 会执行）
+static/                    前端 SPA（HTML/CSS + static/js/ 15 个模块）
+tests/                     Python 测试（172 个文件，3,350+ 用例）
+tests_js/                  前端测试（49 个文件，256 用例；node:test 零依赖，CI 自动执行）
 server.py                  FastAPI 入口
 ```
 
@@ -479,16 +481,17 @@ ruff check trade/ server.py                 # 代码检查
 trade doctor
 ```
 
-它会**端到端验活**七项，并指出是哪一项坏了：
+它会对核心运行链路做**端到端验活**，并指出具体哪一项异常：
 
 | 检查项 | 怎么验的 |
 |---|---|
-| Hermes 运行环境 | 真的构造一个 agent（能抓到"版本对但起不来"这类问题） |
+| Hermes 运行环境 | 检查版本共存并真的构造一个 agent（抓出「版本对但起不来」的问题） |
 | 急停状态（ESTOP） | 确认 Hermes 没有被 `hermes pause` 停掉（否则定时任务会静默不跑） |
 | 技能一致性 | 比对项目内置技能与 Hermes 已安装技能，列出缺失项 |
-| 安装脚本状态 | 检查 skills/模板是否已同步到用户目录 |
+| 核心依赖与可选能力 | 检查 `holehe`、Hindsight、`sqlite-vec`、模型价格表时效 |
+| 模型连通（L1/L2/L3） | DNS/TCP/TLS 证书 → `/models` 鉴权 → 真实生成约定回复 |
 | 图片识别（原生 vision） | 生成一张随机验证码图发给模型，看它能否读出来 |
-| Tavily 搜索 | 真的发一次搜索请求（不是只看 key 存不存在） |
+| 联网搜索 | 按当前实际生效后端（Tavily / DeepSeek Search）真实发一次搜索探针 |
 | Trade 自身 | 数据库可读写 + 真的走一次对话回合 |
 
 **首次启动会自动跑一次**；没通过则每次启动重试，直到修好（改完配置重启即自动恢复）。
@@ -649,7 +652,8 @@ git checkout -B stable origin/stable
 
 ```bash
 export HERMES_HOME="$HOME/.hermes"
-python server.py
+cd ~/.trade/foreign-trade-assistant
+~/.trade/venv/bin/python server.py
 ```
 
 **Windows：**
@@ -660,7 +664,7 @@ python server.py
 ```powershell
 $env:HERMES_HOME = "$env:LOCALAPPDATA\hermes"
 cd $env:LOCALAPPDATA\trade\foreign-trade-assistant
-$env:LOCALAPPDATA\trade\venv\Scripts\python.exe server.py
+& "$env:LOCALAPPDATA\trade\venv\Scripts\python.exe" server.py
 ```
 
 **Linux：**
@@ -670,7 +674,8 @@ $env:LOCALAPPDATA\trade\venv\Scripts\python.exe server.py
 
 ```bash
 export HERMES_HOME="$HOME/.hermes"
-python server.py
+cd ~/.trade/foreign-trade-assistant
+~/.trade/venv/bin/python server.py
 ```
 
 ### 升级后页面样式异常
