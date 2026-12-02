@@ -97,6 +97,69 @@ if (-not $env:HTTPS_PROXY -and -not $env:HTTP_PROXY) {
     } catch {}
 }
 
+# 查找已安装的 hermes 命令（不写死单一布局，避免上游目录结构调整导致静默找不到）
+function Find-HermesCommand {
+    param([string]$HomeDir)
+    foreach ($candidate in @("$HomeDir\hermes-agent\.hermes\bin\hermes.cmd",
+                             "$env:LOCALAPPDATA\hermes\hermes-agent\.hermes\bin\hermes.cmd",
+                             "$env:USERPROFILE\.local\bin\hermes.cmd",
+                             "$env:USERPROFILE\.local\bin\hermes.exe")) {
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+    $onPath = Get-Command hermes -ErrorAction SilentlyContinue
+    if ($onPath) { return $onPath.Source }
+    if (Test-Path -LiteralPath $HomeDir) {
+        # 用 -Filter 而不是 -Include：后者在 -Recurse 下要求路径以 \* 结尾，
+        # 否则过滤条件会被整体忽略。
+        $found = Get-ChildItem -LiteralPath $HomeDir -Filter "hermes.*" `
+            -Recurse -Depth 4 -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension -eq ".cmd" -or $_.Extension -eq ".exe" } |
+            Select-Object -First 1
+        if ($found) { return $found.FullName }
+    }
+    return $null
+}
+
+# 干净机器首次安装时，调用 Hermes 官方安装器（自动带上 Python 3.14，且只保留官方唯一一份 Hermes）。
+# 兼容中文用户名：下载后以 UTF-8(BOM) 落盘并用子进程 -File -NonInteractive 执行，
+# 避免 PowerShell 5.1 下 GBK 解码错或 irm|iex 污染当前会话变量。
+function Install-HermesOfficial {
+    $hermesUrl = "https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.ps1"
+    Write-Host "  → 未检测到 Hermes Agent，正在调用官方安装器自动安装（含 Python 3.14）..." -ForegroundColor Cyan
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
+    $hermesTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("hermes-install-" + [guid]::NewGuid().ToString("N") + ".ps1")
+    try {
+        $resp = Invoke-WebRequest -UseBasicParsing -Uri $hermesUrl
+        $body = $resp.Content
+        $text = if ($body -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($body) } else { [string]$body }
+        $text = $text.TrimStart([char]0xFEFF)
+        $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+        [System.IO.File]::WriteAllText($hermesTmp, $text, $utf8Bom)
+
+        $psArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $hermesTmp, "-NonInteractive")
+        if ($env:HERMES_HOME) { $psArgs += @("-HermesHome", $env:HERMES_HOME) }
+        & powershell @psArgs
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "  ✗ Hermes 自动安装失败（报错见上）。请排查网络/代理后手动执行：" -ForegroundColor Red
+            Write-Host "    irm $hermesUrl | iex"
+            throw "安装中止"
+        }
+    } finally {
+        if (Test-Path -LiteralPath $hermesTmp) {
+            Remove-Item -LiteralPath $hermesTmp -Force -ErrorAction SilentlyContinue
+        }
+    }
+    # 刷新当前进程的 PATH（Unicode 注册表 API，支持中文用户名），让刚装好的 hermes 与 git 立即生效
+    $mPath = [Environment]::GetEnvironmentVariable("PATH", "Machine")
+    $uPath = [Environment]::GetEnvironmentVariable("PATH", "User")
+    $env:PATH = (@($uPath, $mPath, $env:PATH) | Where-Object { $_ }) -join ";"
+    Write-Host "  ✓ Hermes Agent 官方安装完成" -ForegroundColor Green
+}
+
+if (-not (Find-HermesCommand $HermesHome)) {
+    Install-HermesOfficial
+}
+
 # 判据：解释器正好是 3.14（不是「>= 3.11」下限）
 $IsPython314 = { param($cmd) Invoke-NativeQuiet { & $cmd -c "import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 14) else 1)" 2>$null }; $LASTEXITCODE -eq 0 }
 
@@ -250,14 +313,13 @@ function Invoke-CloneOrUpdate {
     }
 
     if ($isRepo) {
-        # 固定版本模式（Ref != main，Hermes 用）：不 pull —— 在 tag 检出上 pull main
-        # 会把它拖到 main 尖端，固定就失去意义。已有检出保持原样。
-        if ($Ref -ne "main") {
-            Write-Host "  → 已有 $Name 检出，保持现状（固定版本 $Ref，不跟随 main）" -ForegroundColor Cyan
+        # 固定版本模式（非 main/stable 分支）：不 pull —— 在 tag 检出上 pull 会把它拖到分支尖端。
+        if ($Ref -ne "main" -and $Ref -ne "stable") {
+            Write-Host "  → 已有 $Name 检出，保持现状（固定版本 $Ref，不跟随上游分支）" -ForegroundColor Cyan
             return $true
         }
-        Write-Host "  → 更新已有仓库..." -ForegroundColor Cyan
-        git -C $Dest pull --ff-only origin main
+        Write-Host "  → 更新已有仓库（$Ref）..." -ForegroundColor Cyan
+        git -C $Dest pull --ff-only origin $Ref
         if ($LASTEXITCODE -ne 0) {
             Write-Host "  ⚠ git pull 失败，继续使用现有代码" -ForegroundColor Yellow
         }
@@ -296,28 +358,7 @@ Write-Host "Step 2/5: 检查 Hermes Agent" -ForegroundColor White
 #
 # 版本是否够新由 Trade 启动时判定；过旧会在界面里自动升级（trade/hermes_upgrade.py），
 # 所以这里只确认它存在，不在这里改动用户的 Hermes。
-$hermesCmd = $null
-foreach ($candidate in @("$env:LOCALAPPDATA\hermes\hermes-agent\.hermes\bin\hermes.cmd",
-                         "$env:USERPROFILE\.local\bin\hermes.cmd",
-                         "$env:USERPROFILE\.local\bin\hermes.exe")) {
-    if (Test-Path $candidate) { $hermesCmd = $candidate; break }
-}
-if (-not $hermesCmd) {
-    $onPath = Get-Command hermes -ErrorAction SilentlyContinue
-    if ($onPath) { $hermesCmd = $onPath.Source }
-}
-# 兜底：在 Hermes 根目录里**递归找** hermes.cmd / hermes.exe（限制深度）。
-# **刻意不写死布局** —— 上游换安装布局时，写死的路径会「静默找不到」，
-# 用户看到的只是「未找到 hermes 命令」，而实际上它就在硬盘上。
-if (-not $hermesCmd -and (Test-Path $HermesHome)) {
-    # 用 -Filter 而不是 -Include：后者在 -Recurse 下要求路径以 \* 结尾，
-    # 否则过滤条件会被**整体忽略**（返回目录里所有文件），第一个命中的是随机文件。
-    $found = Get-ChildItem -Path $HermesHome -Filter "hermes.*" `
-        -Recurse -Depth 4 -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Extension -eq ".cmd" -or $_.Extension -eq ".exe" } |
-        Select-Object -First 1
-    if ($found) { $hermesCmd = $found.FullName }
-}
+$hermesCmd = Find-HermesCommand $HermesHome
 
 if ($hermesCmd) {
     Write-Host "  ✓ 已找到 hermes 命令（$hermesCmd）" -ForegroundColor Green
@@ -389,21 +430,22 @@ function Invoke-RollbackCode {
     if ($VenvOld -and (Test-Path $VenvDir)) { Remove-Item -Recurse -Force $VenvDir }
 }
 
-if (-not (Invoke-CloneOrUpdate "foreign-trade-assistant" $TradeRepo $TradeDir)) { throw "安装中止" }
+$TradeBranch = if ($env:TRADE_UPDATE_BRANCH) { $env:TRADE_UPDATE_BRANCH } else { "stable" }
+if (-not (Invoke-CloneOrUpdate "foreign-trade-assistant" $TradeRepo $TradeDir $TradeBranch)) { throw "安装中止" }
 
 Push-Location $TradeDir
-# 装依赖 + trade 自身。
+# 装依赖 + trade 自身（加 --no-user 避免全局 pip.conf 配了 user=true 报错）。
 # 每个 pip 后都必须查 $LASTEXITCODE —— 原生命令非零退出不抛异常（见本文件前面的说明），
 # 不查就会在弱网/磁盘满时把失败当成成功，用户之后运行 trade 只得到
 # ModuleNotFoundError，且开机自启任务每次登录静默失败。
-& $PipCmd install -r requirements.txt
+& $PipCmd install --no-user -r requirements.txt
 if ($LASTEXITCODE -ne 0) {
     Write-Host "  ✗ 依赖安装失败（pip 的报错见上）。请检查网络后重新运行本脚本。" -ForegroundColor Red
     Invoke-RollbackCode
     Pop-Location
     throw "安装中止"
 }
-& $PipCmd install -e "." --no-deps
+& $PipCmd install --no-user -e "." --no-deps
 if ($LASTEXITCODE -ne 0) {
     Write-Host "  ✗ Foreign Trade Assistant 安装失败（pip 的报错见上）。" -ForegroundColor Red
     Invoke-RollbackCode
@@ -593,6 +635,8 @@ set HERMES_DISABLE_LAZY_INSTALLS=1
 `$env:HERMES_HOME = '$psHermesHome'
 `$env:TRADE_HOME = '$psTradeHome'
 `$env:HERMES_DISABLE_LAZY_INSTALLS = '1'
+`$env:PYTHONUTF8 = '1'
+`$env:PYTHONIOENCODING = 'utf-8'
 & '$psPyCmd' '$psServerPy' @args
 exit `$LASTEXITCODE
 "@
@@ -601,6 +645,7 @@ exit `$LASTEXITCODE
 
     @"
 @echo off
+chcp 65001 >nul
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0trade-launcher.ps1" %*
 "@ | Out-File -FilePath "$LocalBin\trade.cmd" -Encoding OEM
 }

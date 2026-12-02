@@ -63,7 +63,7 @@ echo -e "${BOLD}${CYAN}  Foreign Trade Assistant — 安装向导${NC}"
 echo ""
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Step 1: 检查 Python
+# Step 1: 检查 Python（若未装 Hermes，先调用官方安装器一并装好 Hermes 与 3.14）
 # ─────────────────────────────────────────────────────────────────────────────
 log_step "Step 1/5: 检查 Python 环境"
 
@@ -72,6 +72,39 @@ log_step "Step 1/5: 检查 Python 环境"
 # 而 Trade 是**进程内**嵌 Hermes 的，解释器必须与 Hermes 的托管环境同 ABI。
 # 在 3.11~3.13 上会变成「装得上、起不来」，所以这里不再接受 3.11~3.13。
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
+HERMES_INSTALL_URL="https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.sh"
+
+_has_hermes() {
+    command -v hermes &>/dev/null || [ -x "$HOME/.local/bin/hermes" ]
+}
+
+_auto_install_hermes() {
+    local tmp_script
+    log_info "未检测到 Hermes Agent，正在调用官方安装器自动安装（含 Python 3.14）..."
+    tmp_script="$(mktemp)"
+    if ! curl -fsSL "$HERMES_INSTALL_URL" -o "$tmp_script"; then
+        rm -f "$tmp_script"
+        log_err "无法下载 Hermes 官方安装脚本，请检查网络/代理后重试，或手动执行："
+        echo "    curl -fsSL ${HERMES_INSTALL_URL} | bash"
+        return 1
+    fi
+    if ! bash "$tmp_script" --non-interactive; then
+        rm -f "$tmp_script"
+        log_err "Hermes 自动安装失败（报错见上）。请排查网络/环境后手动执行："
+        echo "    curl -fsSL ${HERMES_INSTALL_URL} | bash"
+        return 1
+    fi
+    rm -f "$tmp_script"
+    export PATH="$HOME/.local/bin:$PATH"
+    log_ok "Hermes Agent 官方安装完成"
+    return 0
+}
+
+# 干净机器首次安装时，先用官方安装器装好 Hermes（它自带 Python 3.14），
+# 机器上仍然只保留官方唯一一份 Hermes，不克隆进 Trade 的 venv。
+if ! _has_hermes; then
+    _auto_install_hermes || exit 1
+fi
 
 # 判据：这个解释器的版本号**正好**是 3.14（不是「>= 3.11」那种下限写法）
 _is_py314() {
