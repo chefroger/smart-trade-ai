@@ -1630,8 +1630,8 @@ STOP RULE（防止无效搜索）:
 流程：
 ① 需求四问（任务/品类/地域/筛选；挖竞品补问型号规格材质）。
 ② **定位产业带**：查看 `references/industry_clusters.toml` 或 `web_search "{品类} 产业带/产业集群"` 现场查。
-③ 按模式搜源（中文换 2–3 个 query 角度）：找货源（`site:1688.com` 结果页+展会+海关）；挖竞品（HS 编码+产品词→ImportYeti 当前页/链接→展会名录→平台同款→官网/领英→**竞品对标表+差异化机会**）；找客户（招聘采购/QC+招投标）。
-④ 主体核对 + 调用 `classify_urls` 打标（找货源/挖竞品传 `purpose="supplier"`，找客户传 `purpose="customer"` 且非官网折叠「其他来源」）。
+③ 按模式搜源（中文换 2–3 个 query 角度；找买家默认用「产品 + 真实买家角色 + 地区」三段式，角色取进口商/分销商/批发商/零售商/私牌品牌/采购负责人）：找货源（`site:1688.com` 结果页+展会+海关）；挖竞品（HS 编码+产品词→ImportYeti 当前页/链接→展会名录→平台同款→官网/领英→**竞品对标表+差异化机会**）；找客户（三段式角色词+招聘采购/QC+招投标）。
+④ 主体核对 + 调用 `classify_urls` 打标 + **硬过滤**（命中目录站、聚合站、市场研究/报告站、媒体、招聘页、帖子页、同行供应商即剔除，输出留一行剔除计数与原因，不静默吞；找货源/挖竞品传 `purpose="supplier"`，找客户传 `purpose="customer"`）。过滤去重后新增有效企业 `< 4` 家时自动换备用买家角色词扩展，上限 5 组（按过滤后真实新增数算）。
 ⑤ 确认后调 `supplier_candidate_save` 入库（传 `supplier_type`/`type_evidence`/`queried_at`/`name_en`；有联系方式须带 http(s) `source_url`；返回 `possible_duplicates` 须交用户选，禁自行传 `force_new`）。
 
 跨技能：仅在**已知公司名→查美国进口痕迹**时用 `skill_view` 加载 `b2b-customs-data`；开发信加载 `b2b-cold-outreach`。

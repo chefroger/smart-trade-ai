@@ -66,6 +66,7 @@ injection_prompt: |
 
   **背调工具清单**：
   - 公司网站分析：About Us / Products / Client List / News
+  - 搜客/外延查询收敛与硬过滤（详见 `references/buyer_roles_and_filter.md`）：默认用「产品 + 真实买家角色 + 地区」三段式（角色取全球通用词：进口商 `importer` / 分销商 `distributor` / 批发商 `wholesaler` / 零售商 `retailer` / 私牌品牌 `private label brand` / 采购负责人 `procurement manager`）；结果清洗命中**目录站、聚合站、市场研究/报告站、媒体、招聘页、帖子页、同行供应商**即剔除并留一行剔除计数与原因，不静默吞；去重过滤后新增有效企业 `< 4` 家时自动换备用角色词扩展，上限 5 组（按过滤后真实新增数算）。
   - Google："{公司名} review"、"{公司名} scam"、"{公司名} lawsuit"
   - 领英：公司主页员工数/成立年份、联系人职位/工作履历
   - 海关数据：进出口记录、采购频率、主要供应商
@@ -274,6 +275,11 @@ injection_prompt: |
   - 搜索 `"{industry} market report {company name}"` — 了解该公司在行业中的位置
   - 搜索 `"top {industry} companies {country}"` — 看该公司是否出现在行业排名中
   - 搜索 `"{company name} vs"` — 找竞品对比文章
+
+  ### 2.5.5 买家角色收敛与外延结果硬过滤（通用规则，详见 `references/buyer_roles_and_filter.md`）
+  - **三段式默认查询模板**：`{产品} + {真实买家角色} + {地区}`；买家角色取全球通用词（进口商 `importer`、分销商 `distributor`、批发商 `wholesaler`、零售商 `retailer`、私牌品牌 `private label brand` / `brand owner`、采购负责人 `procurement manager` / `purchasing manager` / `sourcing director`），不写死国别或行业。
+  - **7 类硬过滤名单**：**目录站、聚合站、市场研究/报告站、媒体、招聘页、帖子页、同行供应商**。命中即剔除，并在结果末尾保留一行剔除计数与原因（例：`已过滤 N 条非买家/无效来源（目录站 X、聚合站 Y、研究/报告站 Z、媒体 M、招聘页 R、帖子页 P、同行供应商 S）`），不静默吞。
+  - **结果不足自动扩展**：去重并完成硬过滤后，新增有效企业 **< 4 家**时自动换备用买家角色词扩展查询，**上限 5 组**；扩展判断严格按过滤后的真实新增数计算，不许拿被剔除结果充数。
 
   ════════════════════════════════════════
   Phase 3: 深度背调 (Deep Verification)
