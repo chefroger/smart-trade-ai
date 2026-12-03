@@ -1,0 +1,80 @@
+name: Build Windows Installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      skip_installer:
+        description: "仅验证 PyInstaller onedir（跳过 Inno Setup）"
+        required: false
+        default: false
+        type: boolean
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Windows x64 Installer (PyInstaller onedir + Inno Setup)
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Ensure Inno Setup 6
+        if: ${{ !inputs.skip_installer }}
+        shell: pwsh
+        run: |
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y
+          }
+
+      - name: Build Windows onedir + Inno Setup installer
+        shell: pwsh
+        run: |
+          $argsList = @("-ExecutionPolicy", "Bypass", "-File", "scripts/build.ps1")
+          if ("${{ inputs.skip_installer }}" -eq "true") {
+            $argsList += "-SkipInstaller"
+          }
+          powershell @argsList
+
+      - name: Publish A6 build metrics summary
+        shell: pwsh
+        run: |
+          $m = Get-Content "dist/installer/build-metrics.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+          @"
+          ## Windows 安装包构建指标（A6）
+
+          | 指标 | 数值 |
+          |---|---|
+          | Trade 版本 | ``v$($m.trade_version)`` |
+          | 内置 Hermes 快照 | ``v$($m.hermes_version)`` (``$($m.hermes_commit.Substring(0, 10))``) |
+          | Hermes 裁剪前 / 裁剪后 | $($m.hermes_before_mb) MB → $($m.hermes_after_mb) MB |
+          | PyInstaller onedir 体积 | $($m.onedir_mb) MB |
+          | 安装包文件名 | ``$($m.installer_exe)`` |
+          | 安装包体积 | **$($m.installer_mb) MB** |
+          | SHA-256 | ``$($m.installer_sha256)`` |
+          | 构建耗时 | $($m.build_seconds)s |
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: smart-trade-ai-windows-installer
+          path: |
+            dist/installer/SmartTradeAI-Setup-*-win64.exe
+            dist/installer/build-metrics.json
+          if-no-files-found: error
+          retention-days: 14
