@@ -237,6 +237,14 @@ def fetch_github_tarball(commit: str, *, timeout: float = 120.0) -> bytes:
 
 def main(argv: list[str] | None = None) -> int:
     """命令行入口：准备裁剪版 Hermes 快照。"""
+    # Windows CI 默认 stdout 为 cp1252，输出中文进度会抛 UnicodeEncodeError；统一重设为 UTF-8
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
     parser = argparse.ArgumentParser(
         description="准备并裁剪 Smart Trade AI 内置 Hermes 冻结快照"
     )

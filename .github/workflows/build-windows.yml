@@ -19,6 +19,9 @@ jobs:
     name: Windows x64 Installer (PyInstaller onedir + Inno Setup)
     runs-on: windows-latest
     timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
 
     steps:
       - name: Checkout repository

@@ -23,6 +23,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# Windows 英文环境默认 cp1252，强制所有 Python 子进程统一 UTF-8 I/O
+$env:PYTHONUTF8 = "1"
+$env:PYTHONIOENCODING = "utf-8"
 $BuildStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
