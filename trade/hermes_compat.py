@@ -209,6 +209,30 @@ def hermes_python_compat() -> dict[str, Any]:
           reason: 给人看的判定依据（用于报错文案）
     """
     python_version = ".".join(str(part) for part in sys.version_info[:3])
+
+    # 打包态使用安装包内置的冻结 Hermes 快照：直接读包内 HERMES_VERSION，
+    # 不再引导用户去安装/升级外部 Hermes；即使版本文件缺失也按 fail-open 放行。
+    from trade.packaged import bundled_hermes_dir, is_packaged, read_bundled_hermes_version
+
+    if is_packaged():
+        bundled_dir = bundled_hermes_dir()
+        meta = read_bundled_hermes_version() or {}
+        bundled_ver = str(meta.get("version") or "").strip() or None
+        return {
+            "verdict": "ok" if bundled_dir is not None else "unknown",
+            "version": bundled_ver if _is_real_version(bundled_ver) else None,
+            "requires_python": None,
+            "python": python_version,
+            "checkout": str(bundled_dir) if bundled_dir is not None else None,
+            "reason": (
+                f"使用安装包内置 Hermes {bundled_ver or '（冻结快照）'}"
+                if bundled_dir is not None
+                else "打包态未定位到内置 Hermes 目录，按 fail-open 放行"
+            ),
+            "fix": "none",
+            "bundled": True,
+        }
+
     version, requires_python = _read_checkout_metadata()
     checkout = _checkout_pyproject()
 

@@ -295,6 +295,14 @@ def start_upgrade() -> dict[str, Any]:
     """
     global _thread, _log_total
 
+    # 打包态内置冻结 Hermes 快照：彻底关闭后台自升级，只返回明确说明（不改状态机、不启线程）
+    from trade.packaged import is_packaged
+
+    if is_packaged():
+        snapshot = status()
+        snapshot["rejected"] = "当前为独立安装包版本（已内置 Hermes），不支持后台自升级，请通过新版安装包更新。"
+        return snapshot
+
     # 幂等判断必须在**出锁之后**再调 status()：status() 自己也要拿同一把锁，
     # 而 threading.Lock 不可重入 —— 在锁内调用会把请求线程直接挂死（用户连点两次
     # 「重试」就会复现）。

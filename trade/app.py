@@ -876,11 +876,17 @@ def _create_system_router() -> APIRouter:
 
     @router.get("/system/update-preview")
     def api_update_preview(request: Request):
-        """返回本次更新将要钉选的远端 main 短 SHA（供确认框展示）。"""
+        """返回更新预览：开发态返回远端 main 短 SHA；打包态只比对版本号并给出下载链接。"""
         _tk = request.headers.get("X-Hermes-Session-Token", "")
         if _tk and not _check_system_rate_limit(_tk[:16]):
             from fastapi import HTTPException
             raise HTTPException(status_code=429, detail="系统端点请求过于频繁，请稍后重试。")
+
+        # 打包态不依赖 git，只做纯 HTTPS 版本比对并给出站内下载链接（fail-open）
+        from trade.packaged import check_packaged_update, is_packaged
+
+        if is_packaged():
+            return check_packaged_update(_resolve_reported_version())
 
         from trade.post_install.update import preview_update_target
         return preview_update_target()
@@ -896,6 +902,17 @@ def _create_system_router() -> APIRouter:
         if _tk and not _check_system_rate_limit(_tk[:16]):
             from fastapi import HTTPException
             raise HTTPException(status_code=429, detail="系统端点请求过于频繁，请稍后重试。")
+
+        # 打包态彻底关闭自动下载/替换，只提示前往下载页获取最新安装包
+        from trade.packaged import is_packaged, resolve_download_url
+
+        if is_packaged():
+            return {
+                "ok": False,
+                "packaged": True,
+                "download_url": resolve_download_url(),
+                "message": "独立安装包版本不支持在线自动替换，请前往下载页获取最新安装包。",
+            }
 
         # 更新 = 拉代码 + 装依赖 + 重启，前端 confirm() 只是浏览器层，任何持 token
         # 的脚本都能直接 POST。要求一个显式确认头，与删除公司同一套防误触语义
@@ -997,11 +1014,15 @@ def _create_system_router() -> APIRouter:
         from trade.bootstrap import hermes_compat_state, hermes_is_usable
         from trade.hermes_compat import compat_steps
         from trade.hermes_upgrade import status as upgrade_status
+        from trade.packaged import is_packaged, read_bundled_hermes_version
 
         state = hermes_compat_state()
         usable = hermes_is_usable()
+        packaged = is_packaged()
         return {
             "usable": usable,
+            "packaged": packaged,
+            "bundled_hermes": read_bundled_hermes_version() if packaged else None,
             "verdict": state.get("verdict"),
             "version": state.get("version"),
             "python": state.get("python"),
@@ -1273,10 +1294,15 @@ def create_app() -> FastAPI:
         except Exception:
             tool_guard = {"ok": False, "deployed": False, "enabled": False}
 
+        from trade.packaged import is_packaged, read_bundled_hermes_version
+
+        packaged = is_packaged()
         return {
             "status": "ok",
             "app": "Foreign Trade Assistant",
             "version": version,
+            "packaged": packaged,
+            "bundled_hermes": read_bundled_hermes_version() if packaged else None,
             "started_at": _STARTED_AT,
             "nonce": _STARTUP_NONCE,
             "doctor": doctor_result,
