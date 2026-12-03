@@ -215,50 +215,67 @@ def _current_company_id() -> int | None:
 
 
 def on_pre_tool_call(tool_name: str = "", args=None, **_kw):
-    """阻止跨公司操作已绑定的 cron job。"""
-    if tool_name != TOOL_NAME or not isinstance(args, dict):
+    """阻止跨公司操作已绑定的 cron job。
+
+    Hermes v0.23.6+ 对 pre_tool_call 实行异常即 fail-closed 拦截，
+    因此最外层必须兜底捕获并放行，避免数据库锁等内部异常阻断正常工具调用。
+    """
+    try:
+        # 非定时任务工具或参数结构非法时直接放行
+        if tool_name != TOOL_NAME or not isinstance(args, dict):
+            return None
+        action = str(args.get("action") or "").strip().lower()
+        # 仅对修改/运行/删除等涉及既有任务的动作校验公司归属
+        if action not in _OWNED_ACTIONS:
+            return None
+        job_id = str(args.get("job_id") or "").strip()
+        owner = job_company(job_id)
+        cid = _current_company_id()
+        # 已绑定归属且与当前会话公司不一致时拦截
+        if owner is not None and cid is not None and owner != cid:
+            return {
+                "action": "block",
+                "message": "trade 守卫：该定时任务属于其他公司，当前会话不能修改/运行它。",
+            }
         return None
-    action = str(args.get("action") or "").strip().lower()
-    if action not in _OWNED_ACTIONS:
+    except Exception as exc:
+        # 守卫内部异常必须 fail-open，防止 Hermes 将其转为 block 阻断用户操作
+        logger.warning("cron_binding pre_tool_call 异常（已放行）: %s", exc)
         return None
-    job_id = str(args.get("job_id") or "").strip()
-    owner = job_company(job_id)
-    cid = _current_company_id()
-    if owner is not None and cid is not None and owner != cid:
-        return {
-            "action": "block",
-            "message": "trade 守卫：该定时任务属于其他公司，当前会话不能修改/运行它。",
-        }
-    return None
 
 
 def on_post_tool_call(tool_name: str = "", args=None, result=None, **_kw) -> None:
     """创建/删除 cron job 后维护归属映射。永不抛异常。"""
-    if tool_name != TOOL_NAME or not isinstance(args, dict):
-        return
-    action = str(args.get("action") or "").strip().lower()
-    cid = _current_company_id()
-    if action == "create":
-        job_id = None
-        if isinstance(result, str):
-            try:
-                data = json.loads(result)
-                job_id = data.get("job_id") or (data.get("job") or {}).get("id")
-            except (ValueError, TypeError):
-                job_id = None
-        if job_id and cid:
-            bind_job(str(job_id), cid)
-    elif action == "remove":
-        job_id = None
-        # Hermes 支持按任务名删除并在返回 JSON 的 removed_job.id 中给出真实 ID
-        if isinstance(result, str):
-            try:
-                data = json.loads(result)
-                job_id = (data.get("removed_job") or {}).get("id")
-            except (ValueError, TypeError):
-                job_id = None
-        # 返回体未带真实 ID 时回退使用调用参数中的 job_id
-        if not job_id:
-            job_id = args.get("job_id")
-        if job_id:
-            unbind_job(str(job_id))
+    try:
+        # 非定时任务工具或参数结构非法时忽略
+        if tool_name != TOOL_NAME or not isinstance(args, dict):
+            return
+        action = str(args.get("action") or "").strip().lower()
+        cid = _current_company_id()
+        if action == "create":
+            job_id = None
+            if isinstance(result, str):
+                try:
+                    data = json.loads(result)
+                    job_id = data.get("job_id") or (data.get("job") or {}).get("id")
+                except (ValueError, TypeError):
+                    job_id = None
+            if job_id and cid:
+                bind_job(str(job_id), cid)
+        elif action == "remove":
+            job_id = None
+            # Hermes 支持按任务名删除并在返回 JSON 的 removed_job.id 中给出真实 ID
+            if isinstance(result, str):
+                try:
+                    data = json.loads(result)
+                    job_id = (data.get("removed_job") or {}).get("id")
+                except (ValueError, TypeError):
+                    job_id = None
+            # 返回体未带真实 ID 时回退使用调用参数中的 job_id
+            if not job_id:
+                job_id = args.get("job_id")
+            if job_id:
+                unbind_job(str(job_id))
+    except Exception as exc:
+        # 后置归属维护异常仅记日志，绝不影响主流程
+        logger.warning("cron_binding post_tool_call 异常（已忽略）: %s", exc)

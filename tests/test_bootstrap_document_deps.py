@@ -15,14 +15,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from trade import bootstrap
 
 
-def _fake_lazy_deps(calls):
-    """构造假的 tools.lazy_deps 模块。"""
-    module = types.ModuleType("tools.lazy_deps")
-    module.is_available = lambda feature: False
-    module.ensure = lambda feature, prompt=True: calls.append(("lazy", feature))
-    return module
-
-
 def _install_fake_tools(monkeypatch, lazy_module):
     """注册假的 ``tools`` 父包，让 ``from tools import lazy_deps`` 成功。"""
     package = types.ModuleType("tools")
@@ -62,17 +54,23 @@ def test_missing_pypdfium_is_reported(monkeypatch):
     assert [spec for _mod, spec in missing] == ["pypdfium2>=4.30.0,<6.0"]
 
 
-def test_install_prefers_hermes_lazy_deps_for_anydoc(monkeypatch):
-    """anydoc 走 Hermes 自己的安装机制，保持与其 pyproject 一致。"""
+def test_install_uses_pip_for_anydoc_without_calling_deprecated_lazy_deps(monkeypatch):
+    """上游 Hermes v0.23.6 已废弃 tools.lazy_deps.ensure；anydoc 应直接走 pip 不触发它。"""
     calls = []
-    _install_fake_tools(monkeypatch, _fake_lazy_deps(calls))
+    module = types.ModuleType("tools.lazy_deps")
+
+    def _deprecated_ensure(*_args, **_kwargs):
+        calls.append(("lazy", "should_not_be_called"))
+        raise ImportError("Dependencies are unknown to this old updater. Please relaunch Hermes.")
+
+    module.ensure = _deprecated_ensure
+    _install_fake_tools(monkeypatch, module)
     monkeypatch.setattr(bootstrap, "_importable", lambda name: name != "anydoc")
     monkeypatch.setattr(bootstrap, "_pip_install", lambda specs: calls.append(("pip", tuple(specs))))
 
     bootstrap._install_document_deps()
 
-    assert ("lazy", "tool.doc_extract") in calls
-    assert ("pip", ("pypdfium2>=4.30.0,<6.0",)) not in calls
+    assert calls == [("pip", ("firecrawl-anydoc==0.2.4",))]
 
 
 def test_install_uses_pip_for_pypdfium(monkeypatch):

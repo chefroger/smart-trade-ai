@@ -1529,9 +1529,8 @@ def background_github_skills_sync():
 
 # PDF / 旧版 Office 解析必需。两者缺失时 Hermes 不报错，而是把 PDF 当纯文本
 # 读成乱码，用户拿到的是垃圾内容；页数与扫描页检测也会退化成「未知」。
-# anydoc 走 Hermes 自己的懒加载机制（与其 pyproject 保持一致），
-# pypdfium2 不是 Hermes 的懒加载项，直接 pip 安装。
-_HERMES_DOC_FEATURE = "tool.doc_extract"
+# 上游 Hermes v0.23.6 已废弃 tools.lazy_deps.ensure（现为必抛 ImportError 的旧更新器 shim），
+# 因此统一由当前解释器直接 pip 安装，避免无意义的报错回退。
 _REQUIRED_DOC_MODULES: tuple[tuple[str, str], ...] = (
     ("anydoc", "firecrawl-anydoc==0.2.4"),
     ("pypdfium2", "pypdfium2>=4.30.0,<6.0"),
@@ -1566,21 +1565,7 @@ def _install_document_deps() -> None:
     missing = _document_deps_missing()
     if not missing:
         return
-    modules = {module for module, _ in missing}
-    # anydoc 优先交给 Hermes，复用它的 venv/uv 与约束逻辑。
-    pip_specs: list[str] = []
-    for module, spec in missing:
-        if module == "anydoc":
-            try:
-                from tools import lazy_deps
-                lazy_deps.ensure(_HERMES_DOC_FEATURE, prompt=False)
-                modules.discard("anydoc")
-                continue
-            except Exception as exc:
-                print(f"  Documents: Hermes 安装 {spec} 失败（{exc}），改用 pip")
-        pip_specs.append(spec)
-    if not pip_specs:
-        return
+    pip_specs = [spec for _module, spec in missing]
     try:
         _pip_install(pip_specs)
     except Exception as exc:
@@ -1690,8 +1675,7 @@ def setup():
         else:
             print("  ⚠️ Hermes 不可用，本次以降级模式启动：界面会引导你升级 Hermes。")
         # 剩下这几步本意是「不碰 Hermes、照常跑以保持功能完整」，但它们**间接**仍会
-        # 摸到 Hermes（`_local_skills_sync` 要 `hermes_constants` 解析数据目录、
-        # `ensure_document_deps` 会试 Hermes 的 lazy_deps）。这里逐个兜住：
+        # 摸到 Hermes（例如 `_local_skills_sync` 要 `hermes_constants` 解析数据目录）。这里逐个兜住：
         # 降级模式唯一不可违反的不变量是**服务必须起得来** —— 任一可选项失败都绝不能
         # 把升级界面挡在门外，那会让用户彻底无从下手。
         for _optional_step in (sync_b2b_skills, sync_chat_memory_plugin, ensure_chat_memory_plugin_enabled, ensure_background_review_disabled, ensure_web_search_backend_configured, lambda: verify_tool_guard_ready(announce=True), ensure_document_deps, ensure_desktop_integration):

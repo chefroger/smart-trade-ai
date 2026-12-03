@@ -201,6 +201,33 @@ class TestHooks:
         )
         assert cb.job_company("job-a") is None
 
+    def test_pre_tool_call_fail_open_on_exception(self, env, monkeypatch):
+        """内部异常时 pre_tool_call 必须放行（返回 None），避免 Hermes v0.23.6+ 触发 fail-closed 拦截。"""
+        import trade.cron_binding as cb
+
+        def _boom(_job_id):
+            raise RuntimeError("sqlite busy")
+
+        monkeypatch.setattr(cb, "job_company", _boom)
+        verdict = cb.on_pre_tool_call(
+            "cronjob_manage", {"action": "remove", "job_id": "job-a"},
+        )
+        assert verdict is None
+
+    def test_post_tool_call_fail_open_on_exception(self, env, monkeypatch):
+        """内部异常时 post_tool_call 必须静默吞掉，绝不影响主流程。"""
+        import trade.cron_binding as cb
+
+        def _boom():
+            raise RuntimeError("ctx error")
+
+        monkeypatch.setattr(cb, "_current_company_id", _boom)
+        cb.on_post_tool_call(
+            tool_name="cronjob_manage",
+            args={"action": "create"},
+            result=json.dumps({"job_id": "job-x"}),
+        )
+
 
 class TestHermesCronOutputAndInference:
     """验证 Prompt 归属推断、已启用过滤、Hermes 包装头剥离及历史产出回显。"""
