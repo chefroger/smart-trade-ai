@@ -851,3 +851,104 @@ class TestUflpaSource:
         assert "2026-11-01" not in names
         assert "Alpha Solar Co., Ltd." in names
         assert "Beta Cotton Mill" in names
+
+
+class TestTls12FallbackOn403:
+    """Akamai 托管的官方源（如 DHS UFLPA）拦截 Python 默认 TLS 1.3 指纹返回 403 时，
+    仅在 403 时回退到同 SSRF 防护的 TLS 1.2 opener 重试，且不放宽任何安全约束。
+    """
+
+    @staticmethod
+    def _fake_resp(url: str, body: bytes):
+        class _Resp:
+            def __init__(self):
+                self.headers = {}
+                self._done = False
+
+            def geturl(self):
+                return url
+
+            def read(self, _n=-1):
+                if self._done:
+                    return b""
+                self._done = True
+                return body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        return _Resp()
+
+    def test_403_triggers_tls12_fallback_and_keeps_redirect_check(self, monkeypatch):
+        import io
+        import urllib.error
+
+        from trade.osint.sanctions import sources
+
+        url = "https://www.dhs.gov/uflpa-entity-list"
+        calls = {"primary": 0, "tls12": 0}
+
+        class _Fail403Opener:
+            def open(self, _req, timeout=None):
+                calls["primary"] += 1
+                raise urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO(b"403"))
+
+        class _OkOpener:
+            def open(self, _req, timeout=None):
+                calls["tls12"] += 1
+                return TestTls12FallbackOn403._fake_resp(url, b"<table>ok</table>")
+
+        monkeypatch.setattr(sources, "_current_opener", lambda: _Fail403Opener())
+        monkeypatch.setattr(sources, "_tls12_opener", lambda: _OkOpener())
+
+        data = sources.download_official(url)
+        assert data == b"<table>ok</table>"
+        assert calls == {"primary": 1, "tls12": 1}
+
+        # 回退路径仍必须拒绝跳到非白名单主机
+        class _BadRedirectOpener:
+            def open(self, _req, timeout=None):
+                return TestTls12FallbackOn403._fake_resp("https://evil.example.com/x", b"bad")
+
+        monkeypatch.setattr(sources, "_tls12_opener", lambda: _BadRedirectOpener())
+        with pytest.raises(ValueError, match="重定向到非允许的名单主机"):
+            sources.download_official(url)
+
+    def test_non_403_http_error_does_not_fallback(self, monkeypatch):
+        import io
+        import urllib.error
+
+        from trade.osint.sanctions import sources
+
+        url = "https://www.dhs.gov/uflpa-entity-list"
+        tls12_called = []
+
+        class _Fail500Opener:
+            def open(self, _req, timeout=None):
+                raise urllib.error.HTTPError(url, 500, "Server Error", {}, io.BytesIO(b"err"))
+
+        monkeypatch.setattr(sources, "_current_opener", lambda: _Fail500Opener())
+        monkeypatch.setattr(sources, "_tls12_opener", lambda: tls12_called.append(True))
+
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            sources.download_official(url)
+        assert exc_info.value.code == 500
+        assert tls12_called == []
+
+    def test_tls12_opener_enforces_tls12_and_ssrf_handlers(self):
+        import ssl
+
+        from trade.osint.constants import _SafeHTTPSHandler, _SafeRedirectHandler
+        from trade.osint.sanctions import sources
+
+        opener = sources._tls12_opener()
+        https_handlers = [h for h in opener.handlers if isinstance(h, _SafeHTTPSHandler)]
+        assert len(https_handlers) == 1
+        ctx = https_handlers[0]._context
+        assert ctx is not None
+        assert ctx.minimum_version == ssl.TLSVersion.TLSv1_2
+        assert ctx.maximum_version == ssl.TLSVersion.TLSv1_2
+        assert any(isinstance(h, _SafeRedirectHandler) for h in opener.handlers)
