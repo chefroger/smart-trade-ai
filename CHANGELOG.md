@@ -1,5 +1,9 @@
 # CHANGELOG
 
+## v0.9.71 — 2026-12-03
+
+- `59a63ef` fix(sanctions): 修复 DHS UFLPA 实体清单抓取 HTTP 403（403 时回退 TLS 1.2 opener）
+
 ## v0.9.70 — 2026-12-02
 
 - `a045662` fix(install): 修复安装脚本分支切换、PS5.1 UTF-8 解码、H1 未知状态兜底与 CHANGELOG 排版
