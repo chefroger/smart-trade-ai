@@ -246,19 +246,28 @@ class TestHermesActivationRestore:
 
 
 class TestFrozenRuntimeDiscovery:
-    """打包版不内嵌 Hermes：frozen 时必须能找到用户自己的 checkout。"""
+    """打包版内置 Hermes 冻结快照：frozen 时只使用包内快照，不读机器上另装的 Hermes。"""
 
-    def test_frozen_app_adds_user_hermes_checkout(self, tmp_path, monkeypatch):
-        _make_checkout(tmp_path / "hermes-agent")
-        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-        monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS", raising=False)
+    def test_frozen_app_adds_bundled_hermes_and_ignores_machine_checkout(
+        self, tmp_path, monkeypatch
+    ):
+        user_home = tmp_path / "user_hermes"
+        _make_checkout(user_home / "hermes-agent")
+        meipass = tmp_path / "meipass"
+        _make_checkout(meipass / "hermes-agent")
+
+        monkeypatch.setenv("HERMES_HOME", str(user_home))
+        monkeypatch.delenv("TRADE_PACKAGED", raising=False)
+        monkeypatch.delenv("TRADE_PACKAGED_ROOT", raising=False)
         monkeypatch.setattr(sys, "frozen", True, raising=False)
-        checkout = str((tmp_path / "hermes-agent").resolve())
-        assert checkout not in sys.path
+        monkeypatch.setattr(sys, "_MEIPASS", str(meipass), raising=False)
 
+        bundled = str((meipass / "hermes-agent").resolve())
+        machine = str((user_home / "hermes-agent").resolve())
+        orig_path = list(sys.path)
         try:
             bootstrap._adjust_sys_path()
-            assert checkout in sys.path, "打包版没有把用户 Hermes 加进 sys.path"
+            assert bundled in sys.path, "打包版没有把包内 Hermes 加进 sys.path"
+            assert machine not in sys.path, "打包版不应加载机器上另装的 Hermes"
         finally:
-            if checkout in sys.path:
-                sys.path.remove(checkout)
+            sys.path[:] = orig_path
