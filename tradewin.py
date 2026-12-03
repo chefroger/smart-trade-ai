@@ -157,7 +157,16 @@ def _open_or_report_existing(lock_path: Path, host: str) -> int:
     return 0
 
 
+def _ensure_stdio_streams() -> None:
+    """Windows 无控制台（console=False）打包态下 sys.stdout/stderr 可能为 None，重定向到 devnull 防崩溃。"""
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+
+
 def main(reason: str = "desktop"):
+    _ensure_stdio_streams()
     # 1. Bootstrap（路径、版本检查、env 加载、skills 同步）
     from trade.bootstrap import setup
     setup()

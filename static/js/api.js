@@ -743,6 +743,15 @@ async function _confirmTradeUpdate() {
         });
         if (r.ok) {
             const d = await r.json();
+            // 打包态只提示版本与下载链接，不触发任何自动下载/替换
+            if (d && d.packaged) {
+                const msg = d.message || (d.has_update
+                    ? '发现新版本，请前往下载页获取最新安装包。'
+                    : '当前已是最新版本。');
+                const full = d.download_url ? (msg + '\n下载地址：' + d.download_url) : msg;
+                toast(full, {sticky: Boolean(d.has_update)});
+                return false;
+            }
             if (d.ok && d.sha) {
                 _pendingUpdateTarget = d.sha;
                 target = d.short || d.sha.slice(0, 8);

@@ -1,31 +1,25 @@
 # -*- mode: python ; coding: utf-8 -*-
-# PyInstaller spec — Foreign Trade Assistant standalone app
+# PyInstaller spec — Smart Trade AI (onedir, UPX disabled, bundled Hermes snapshot)
 #
-# Build:
-#   pip install pyinstaller
-#   pyinstaller pyinstaller.spec
+# Build (Windows):
+#   1. python scripts/prepare_hermes_snapshot.py --fetch --output build/hermes-snapshot
+#   2. pyinstaller --clean --noconfirm pyinstaller.spec
 #
-# Output: dist/Foreign Trade Assistant.app (macOS) / dist/ (Windows)
+# Output:
+#   Windows: dist/SmartTradeAI/SmartTradeAI.exe  (onedir, ready for Inno Setup)
+#   macOS:   dist/SmartTradeAI.app
 
+import os
 import sys
 from pathlib import Path
 
+from PyInstaller.utils.hooks import collect_submodules
+
 _block_cipher = None
 
-# project root
-ROOT = Path(SPECPATH)  # SPECPATH = directory where this .spec file lives
+ROOT = Path(SPECPATH)  # noqa: F821 — PyInstaller 注入的 spec 所在目录
 
-# files to bundle with the app — 整个 static/ 目录（html + js + css + 图标）。
-# 以前只捆了 trade_chat.html，HTML 里引用的 /static/ 脚本必然 404，
-# 打出来的包界面是空的（2026-10-25 审计 P1-11）。
-_static_files = []
-_static_dir = ROOT / "static"
-if _static_dir.is_dir():
-    for _f in _static_dir.rglob("*"):
-        if _f.is_file():
-            _static_files.append((str(_f), str(_f.parent.relative_to(ROOT))))
-
-# 版本号从 pyproject.toml 读，避免与主工程漂移
+# 版本号从 pyproject.toml 读取，避免与主工程漂移
 _app_version = "0.0.0"
 try:
     import tomllib
@@ -34,68 +28,172 @@ try:
         _app_version = tomllib.load(_pf)["project"]["version"]
 except Exception:
     pass
-_skill_files = []
+
+
+def _collect_tree(src_root: Path, dest_prefix: str, *, skip_pyc: bool = True) -> list[tuple[str, str]]:
+    """递归收集目录下的所有文件为 PyInstaller datas 列表。"""
+    items: list[tuple[str, str]] = []
+    if not src_root.is_dir():
+        return items
+    for file_path in src_root.rglob("*"):
+        if not file_path.is_file():
+            continue
+        if skip_pyc and (
+            "__pycache__" in file_path.parts or file_path.suffix.lower() in {".pyc", ".pyo"}
+        ):
+            continue
+        rel_parent = file_path.parent.relative_to(src_root)
+        dest_dir = dest_prefix if str(rel_parent) == "." else f"{dest_prefix}/{rel_parent.as_posix()}"
+        items.append((str(file_path), dest_dir))
+    return items
+
+
+# ── 资源文件收集 ──────────────────────────────────────────────────────────
+
+_datas: list[tuple[str, str]] = []
+
+# 1. pyproject.toml（供 /api/status 读取当前版本号）
+if (ROOT / "pyproject.toml").is_file():
+    _datas.append((str(ROOT / "pyproject.toml"), "."))
+
+# 2. 整个 static/ 目录（HTML / JS / CSS / 图标）
+_datas.extend(_collect_tree(ROOT / "static", "static"))
+
+# 3. skills/ 目录（b2b-* / auto-* / chat-memory，跳过已停用的 auto-smtp-email）
+_blocked_skills = {"auto-smtp-email"}
 _skills_dir = ROOT / "skills"
 if _skills_dir.is_dir():
-    for _skill_d in _skills_dir.iterdir():
-        if _skill_d.is_dir() and _skill_d.name.startswith("b2b-"):
+    for _skill_d in sorted(_skills_dir.iterdir()):
+        if not _skill_d.is_dir() or _skill_d.name in _blocked_skills:
+            continue
+        if (
+            _skill_d.name.startswith("b2b-")
+            or _skill_d.name.startswith("auto-")
+            or _skill_d.name == "chat-memory"
+        ):
             _skill_md = _skill_d / "SKILL.md"
             if _skill_md.is_file():
-                _skill_files.append((str(_skill_md), f"skills/{_skill_d.name}"))
-# also add chat-memory skill
-_chat_skill = _skills_dir / "chat-memory" / "SKILL.md"
-if _chat_skill.is_file():
-    _skill_files.append((str(_chat_skill), "skills/chat-memory"))
+                _datas.append((str(_skill_md), f"skills/{_skill_d.name}"))
 
-_template_files = []
-_template_dir = ROOT / ".trade-template"
-if _template_dir.is_dir():
-    for _f in _template_dir.rglob("*"):
-        if _f.is_file():
-            _dest = str(_f.relative_to(ROOT))
-            _template_files.append((str(_f), str(_f.parent.relative_to(ROOT))))
+# 4. .trade-template/ 公司工作目录模板
+_datas.extend(_collect_tree(ROOT / ".trade-template", ".trade-template"))
 
-# hidden imports that PyInstaller may miss
-_hidden_imports = [
-    "trade", "trade.api", "trade.api.companies", "trade.api.onboarding",
-    "trade.api.libraries", "trade.api.customers", "trade.api.conversations",
-    "trade.api.chat", "trade.api.memory", "trade.api.deps",
-    "trade.osint", "trade.osint.constants", "trade.osint.whois",
-    "trade.osint.email_verify", "trade.osint.sanctions",
-    "trade.osint.tech_stack", "trade.osint.linkedin_verify",
-    "trade.osint.scoring", "trade.osint.orchestrator",
-    "trade.database", "trade.company", "trade.library",
-    "trade.customer", "trade.chat_memory", "trade.memory",
-    "trade.helpers", "trade.prompt", "trade.prompts",
-    "trade.skill_router", "trade.skill_registry",
-    "trade.onboarding", "trade.email_intel", "trade.post_install",
-    "hermes_cli", "hermes_cli.config", "hermes_cli.auth",
-    "hermes_cli.env_loader", "hermes_cli.models",
-    "hermes_constants", "run_agent",
-    "openai", "anthropic",  # LLM Provider SDKs — required, not optional
-    "pymupdf", "anydoc", "pypdfium2",  # 文档解析 / 图纸渲染（扫描件走 vision）
-    "psutil", "dnspython",  # Process management / DNS lookups
-    "fastapi", "uvicorn", "uvicorn.loops", "uvicorn.loops.auto",
-    "uvicorn.protocols", "uvicorn.protocols.http",
-    "uvicorn.protocols.http.auto", "uvicorn.protocols.websockets",
-    "uvicorn.protocols.websockets.auto",
-    "starlette", "pydantic", "anyio", "yaml",
-]
+# 5. trade 自带的 Hermes 插件源码（供 sync_chat_memory_plugin 幂等部署到 ~/.hermes/plugins/）
+_datas.extend(
+    _collect_tree(
+        ROOT / "trade" / "hermes_chat_memory_plugin",
+        "trade/hermes_chat_memory_plugin",
+    )
+)
+
+# 6. 内置裁剪版 Hermes 冻结快照（构建前由 scripts/prepare_hermes_snapshot.py 生成）
+_hermes_snapshot = Path(
+    os.environ.get("TRADE_HERMES_SNAPSHOT_DIR", str(ROOT / "build" / "hermes-snapshot"))
+).resolve()
+if (_hermes_snapshot / "hermes_cli").is_dir():
+    _datas.extend(_collect_tree(_hermes_snapshot, "hermes-agent"))
+elif os.environ.get("TRADE_REQUIRE_HERMES_SNAPSHOT", "").strip().lower() in {"1", "true", "yes"}:
+    raise SystemExit(
+        f"缺少内置 Hermes 快照目录（{_hermes_snapshot}），"
+        "请先运行 python scripts/prepare_hermes_snapshot.py --fetch"
+    )
+
+# ── Hidden imports ───────────────────────────────────────────────────────
+
+_hidden_imports = sorted(
+    set(collect_submodules("trade"))
+    | {
+        # 桌面 WebView（Windows Edge WebView2 / pythonnet）
+        "webview",
+        "webview.platforms.edgechromium",
+        "webview.platforms.winforms",
+        "clr",
+        "clr_loader",
+        "pythonnet",
+        # FastAPI / Uvicorn
+        "fastapi",
+        "starlette",
+        "pydantic",
+        "anyio",
+        "uvicorn",
+        "uvicorn.logging",
+        "uvicorn.loops",
+        "uvicorn.loops.auto",
+        "uvicorn.protocols",
+        "uvicorn.protocols.http",
+        "uvicorn.protocols.http.auto",
+        "uvicorn.protocols.websockets",
+        "uvicorn.protocols.websockets.auto",
+        "uvicorn.lifespan",
+        "uvicorn.lifespan.on",
+        # LLM & HTTP & 文档解析 & 核心依赖
+        "openai",
+        "anthropic",
+        "httpx",
+        "socksio",
+        "anydoc",
+        "pypdfium2",
+        "fitz",
+        "pymupdf",
+        "bs4",
+        "docx",
+        "openpyxl",
+        "psutil",
+        "dns",
+        "dns.resolver",
+        "cryptography",
+        "yaml",
+        "packaging",
+        "packaging.version",
+        "packaging.specifiers",
+        "holehe",
+        "rich",
+        "prompt_toolkit",
+        "tiktoken",
+        "tiktoken_ext",
+        "tiktoken_ext.openai_public",
+        "tenacity",
+        "jsonschema",
+        "dotenv",
+    }
+)
+
+# Windows / macOS 图标自动选用
+_icon_path: str | None = None
+if sys.platform == "win32":
+    if (ROOT / "static" / "icon.ico").is_file():
+        _icon_path = str(ROOT / "static" / "icon.ico")
+elif sys.platform == "darwin":
+    if (ROOT / "static" / "icon.icns").is_file():
+        _icon_path = str(ROOT / "static" / "icon.icns")
 
 a = Analysis(
-    [str(ROOT / "server.py")],
-    pathex=[str(ROOT), str(ROOT / "trade")],
+    [str(ROOT / "tradewin.py")],
+    pathex=[str(ROOT)],
     binaries=[],
-    datas=_static_files + _skill_files + _template_files,
+    datas=_datas,
     hiddenimports=_hidden_imports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
-        "tkinter", "matplotlib", "pandas", "numpy", "scipy",
-        "PIL", "cv2", "tensorflow", "torch", "sklearn",
-        "jedi", "ipython", "jupyter", "notebook",
-        "pytest", "coverage", "flake8",
+        "tkinter",
+        "matplotlib",
+        "pandas",
+        "numpy",
+        "scipy",
+        "cv2",
+        "tensorflow",
+        "torch",
+        "sklearn",
+        "jedi",
+        "ipython",
+        "jupyter",
+        "notebook",
+        "pytest",
+        "coverage",
+        "flake8",
+        "ruff",
     ],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
@@ -105,37 +203,48 @@ a = Analysis(
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=_block_cipher)
 
+# onedir 模式（exclude_binaries=True）+ 关 UPX + 无终端窗口（console=False）
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.zipfiles,
-    a.datas,
     [],
-    name="Foreign Trade Assistant",
+    exclude_binaries=True,
+    name="SmartTradeAI",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=str(ROOT / "static" / "icon.icns") if (ROOT / "static" / "icon.icns").is_file() else None,
+    icon=_icon_path,
 )
 
-app = BUNDLE(
+coll = COLLECT(
     exe,
-    name="Foreign Trade Assistant.app",
-    icon=str(ROOT / "static" / "icon.icns") if (ROOT / "static" / "icon.icns").is_file() else None,
-    bundle_identifier="com.foreign-trade.assistant",
-    info_plist={
-        "NSHighResolutionCapable": True,
-        "CFBundleShortVersionString": _app_version,
-        "CFBundleName": "Foreign Trade Assistant",
-        "LSBackgroundOnly": False,
-        "NSSupportsAutomaticGraphicsSwitching": True,
-    },
+    a.binaries,
+    a.zipfiles,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name="SmartTradeAI",
 )
+
+if sys.platform == "darwin":
+    app = BUNDLE(
+        coll,
+        name="SmartTradeAI.app",
+        icon=_icon_path,
+        bundle_identifier="com.smart-trade-ai.desktop",
+        info_plist={
+            "NSHighResolutionCapable": True,
+            "CFBundleShortVersionString": _app_version,
+            "CFBundleName": "Smart Trade AI",
+            "LSBackgroundOnly": False,
+            "NSSupportsAutomaticGraphicsSwitching": True,
+        },
+    )

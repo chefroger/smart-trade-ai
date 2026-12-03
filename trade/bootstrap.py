@@ -51,6 +51,14 @@ def _resolve_hermes_checkout() -> str:
         """是否为可用的 Hermes checkout（含 hermes_cli 包）。"""
         return (path / "hermes_cli").is_dir()
 
+    # 打包态（PyInstaller onedir 安装包）：只使用安装包内随附的冻结 Hermes 快照，
+    # 绝不读取机器上另装的 Hermes，避免两份代码/依赖混用导致版本冲突。
+    from trade.packaged import bundled_hermes_dir, is_packaged
+
+    if is_packaged():
+        bundled = bundled_hermes_dir()
+        return str(bundled) if bundled is not None else ""
+
     candidates: list[Path] = []
     _hermes_home = os.environ.get("HERMES_HOME", "").strip()
     if _hermes_home:
@@ -71,17 +79,15 @@ def _resolve_hermes_checkout() -> str:
 
 
 def _adjust_sys_path():
-    # PyInstaller 打包后 sys.frozen=True：Trade 代码已在包内，但 **Hermes 不再
-    # 内嵌**（PyPI 的 hermes-agent 只有 0.15.2，官方最新装不进来）。打包版必须
-    # 在运行时找到用户自己那份 `~/.hermes/hermes-agent` 并加进 sys.path；
-    # 后续 prepare_hermes_import_paths() 会 import hermes_bootstrap 触发 pm
-    # 激活，把托管环境的依赖带进来（2026-11-23 决定）。
-    if getattr(sys, "frozen", False):
+    # 打包态（PyInstaller onedir）：Hermes 冻结快照已随包内置在 _MEIPASS/hermes-agent，
+    # 只需把包内快照加入 sys.path；绝不把 HERMES_HOME 改指到只读安装目录——
+    # 用户配置/记忆必须继续沿用用户目录 ~/.hermes（老用户数据零迁移、不覆盖）。
+    from trade.packaged import is_packaged
+
+    if getattr(sys, "frozen", False) or is_packaged():
         _hermes_checkout = _resolve_hermes_checkout()
         if _hermes_checkout and _hermes_checkout not in sys.path:
             sys.path.insert(0, _hermes_checkout)
-        if not os.environ.get("HERMES_HOME") and _hermes_checkout:
-            os.environ["HERMES_HOME"] = str(Path(_hermes_checkout).parent)
         return
     _trade_root = str(Path(__file__).resolve().parent.parent)
     if _trade_root not in sys.path:
@@ -502,6 +508,13 @@ def _activate_hermes_env_and_restore_trade_paths() -> None:
 
     只在 Hermes 可用时调用 —— 降级模式（版本过旧）下绝不该 import Hermes。
     """
+    # 打包态下全部依赖已打进 PyInstaller _internal/，机器上可能根本没有 ~/.hermes/installs/；
+    # 若此时 import hermes_bootstrap 会触发 pm.activate_dependencies() 并直接 SystemExit(1)。
+    from trade.packaged import is_packaged
+
+    if is_packaged():
+        return
+
     trade_site = _trade_site_packages()
     try:
         import hermes_bootstrap  # noqa: F401 — 导入的副作用即目的
@@ -1493,6 +1506,12 @@ def background_github_skills_sync():
     失败不影响服务运行，仅记录日志。
     更新后 skill_router 的 mtime 缓存自动失效，下次请求热加载新内容，无需重启。
     """
+    # 打包态坚持离线可用原则，不在后台偷偷连 GitHub 拉取文件
+    from trade.packaged import is_packaged
+
+    if is_packaged():
+        return
+
     import datetime as _dt
     import threading
     import time as _time
@@ -1578,6 +1597,12 @@ def ensure_document_deps():
     Hermes 把 anydoc 列为 core 依赖，但精简安装或旧环境可能缺失；
     pypdfium2 是页数与扫描页检测的回退路径。缺失时后台补齐，不阻塞启动。
     """
+    # 打包态已内置文档解析依赖，且 sys.executable 是桌面主程序本身，绝不能跑 -m pip
+    from trade.packaged import is_packaged
+
+    if is_packaged():
+        return
+
     missing = _document_deps_missing()
     if not missing:
         return
@@ -1775,6 +1800,11 @@ def ensure_desktop_integration() -> None:
       - `TRADE_SKIP_AUTOSTART_SETUP=1` 可整体关掉（不想被改系统设置的用户）
     """
     if os.name != "nt":
+        return
+    # 打包态的桌面快捷方式与菜单入口由 Inno Setup 负责，不覆盖安装器创建的快捷方式
+    from trade.packaged import is_packaged
+
+    if is_packaged():
         return
     if os.environ.get("TRADE_SKIP_AUTOSTART_SETUP", "").strip() == "1":
         return
