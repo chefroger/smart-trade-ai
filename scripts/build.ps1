@@ -118,23 +118,27 @@ if (-not (Test-Path (Join-Path $BuildVenv "Scripts\python.exe"))) {
     & $BasePython -m venv $BuildVenv
 }
 $VenvPython = Join-Path $BuildVenv "Scripts\python.exe"
-& $VenvPython -m pip install --upgrade pip wheel setuptools
-if ($LASTEXITCODE -ne 0) { throw "升级 pip 失败" }
+& $VenvPython -m pip install --upgrade pip wheel setuptools uv
+if ($LASTEXITCODE -ne 0) { throw "升级 pip/uv 失败" }
 
-# 先安装 Hermes 冻结快照声明的 Python 3.14 运行时依赖（确保 openai==2.54.0 等上游版本胜出）
+# 先安装 Hermes 冻结快照声明的 Python 3.14 运行时依赖与 [tool.uv] override-dependencies
+# （例如 browser-harness 0.1.13 锁 pillow==12.3.0，Hermes 靠 uv override 统一为 Pillow==13.0.0）
 $HermesDepsFile = Join-Path $RepoRoot "build\hermes-deps.txt"
+$HermesOverridesFile = Join-Path $RepoRoot "build\hermes-overrides.txt"
 $ExtractDepsPy = @"
 import pathlib, tomllib
 data = tomllib.loads(pathlib.Path(r'$SnapshotDir\pyproject.toml').read_text(encoding='utf-8'))
 deps = data.get('project', {}).get('dependencies', [])
+overrides = data.get('tool', {}).get('uv', {}).get('override-dependencies', [])
 pathlib.Path(r'$HermesDepsFile').write_text('\n'.join(deps) + '\n', encoding='utf-8')
+pathlib.Path(r'$HermesOverridesFile').write_text('\n'.join(overrides) + '\n', encoding='utf-8')
 "@
 & $VenvPython -c $ExtractDepsPy
 if ($LASTEXITCODE -ne 0) { throw "解析 Hermes 依赖列表失败" }
-& $VenvPython -m pip install -r $HermesDepsFile
+& $VenvPython -m uv pip install --python $VenvPython --override $HermesOverridesFile -r $HermesDepsFile
 if ($LASTEXITCODE -ne 0) { throw "安装 Hermes 依赖失败" }
 
-# 安装 Trade 自身运行依赖（剔除与 Hermes 冲突的 openai/anthropic pin，复用 Hermes 版本）
+# 安装 Trade 自身运行依赖（剔除与 Hermes 冲突的 openai/anthropic pin，沿用 Hermes override）
 $TradeDepsFile = Join-Path $RepoRoot "build\trade-deps.txt"
 $ExtractTradeDepsPy = @"
 import pathlib, tomllib
@@ -147,13 +151,13 @@ pathlib.Path(r'$TradeDepsFile').write_text('\n'.join(deps + desktop + docs) + '\
 "@
 & $VenvPython -c $ExtractTradeDepsPy
 if ($LASTEXITCODE -ne 0) { throw "解析 Trade 依赖列表失败" }
-& $VenvPython -m pip install -r $TradeDepsFile
+& $VenvPython -m uv pip install --python $VenvPython --override $HermesOverridesFile -r $TradeDepsFile
 if ($LASTEXITCODE -ne 0) { throw "安装 Trade 依赖失败" }
 
 # 安装 Trade 包本体（--no-deps）与构建期依赖 PyInstaller
-& $VenvPython -m pip install --no-deps -e .
+& $VenvPython -m uv pip install --python $VenvPython --no-deps -e .
 if ($LASTEXITCODE -ne 0) { throw "安装 Trade 本体失败" }
-& $VenvPython -m pip install "pyinstaller>=6.10,<7"
+& $VenvPython -m uv pip install --python $VenvPython "pyinstaller>=6.10,<7"
 if ($LASTEXITCODE -ne 0) { throw "安装 PyInstaller 失败" }
 
 # ── 4. PyInstaller onedir 打包（关 UPX、无终端窗口）─────────────────────────
