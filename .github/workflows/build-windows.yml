@@ -8,11 +8,16 @@ on:
         required: false
         default: false
         type: boolean
+      release_tag:
+        description: "可选：构建完成后直接上传安装包到指定 GitHub Release tag（如 v0.9.72）"
+        required: false
+        default: ""
+        type: string
   release:
     types: [published]
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-windows:
@@ -81,3 +86,16 @@ jobs:
             dist/installer/build-metrics.json
           if-no-files-found: error
           retention-days: 14
+
+      - name: Attach installer to GitHub Release
+        if: ${{ !inputs.skip_installer && (github.event_name == 'release' || inputs.release_tag != '') }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "release") { "${{ github.ref_name }}" } else { "${{ inputs.release_tag }}" }
+          $m = Get-Content "dist/installer/build-metrics.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+          $exePath = "dist/installer/$($m.installer_exe)"
+          $shaFile = "dist/installer/SHA256SUMS.txt"
+          "$($m.installer_sha256)  $($m.installer_exe)" | Set-Content -Path $shaFile -Encoding UTF8
+          gh release upload $tag $exePath $shaFile --clobber
