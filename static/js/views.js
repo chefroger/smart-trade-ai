@@ -836,7 +836,7 @@ async function onboardingStartOSINT() {
         var resp = await fetch('/api/trade/chat/stream', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'X-Hermes-Session-Token': TOKEN, 'X-Company-ID': String(currentCompanyId) },
-            body: JSON.stringify({ query: prompt }),
+            body: JSON.stringify({ query: prompt, onboarding: true }),
             signal: _onboardingStreamCtl.signal
         });
         if (!resp.ok) {

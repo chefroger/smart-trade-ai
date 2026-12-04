@@ -100,8 +100,42 @@ elif os.environ.get("TRADE_REQUIRE_HERMES_SNAPSHOT", "").strip().lower() in {"1"
 
 # ── Hidden imports ───────────────────────────────────────────────────────
 
+# 把 Hermes 快照加入 pathex 与 hiddenimports，让 PyInstaller 静态分析自动追踪
+# run_agent / agent / hermes_cli / tools 的全部第三方依赖（避免打包后 ModuleNotFoundError）
+_pathex = [str(ROOT)]
+_hermes_hidden: set[str] = set()
+if (_hermes_snapshot / "hermes_cli").is_dir():
+    _pathex.append(str(_hermes_snapshot))
+    _hermes_hidden.update({
+        "run_agent",
+        "hermes_constants",
+        "hermes_cli",
+        "hermes_cli.config",
+        "hermes_cli.auth",
+        "hermes_cli.env_loader",
+        "hermes_cli.models",
+        "hermes_cli.provider_catalog",
+        "hermes_cli.version_info",
+        "hermes_cli.gateway",
+        "hermes_cli.plugins",
+        "hermes_cli.plugins_context",
+        "hermes_cli.plugins_discovery",
+        "hermes_cli.plugins_dispatch",
+        "agent",
+        "agent.auxiliary_client",
+        "agent.web_search_provider",
+        "agent.web_search_registry",
+        "agent.estop",
+        "tools",
+        "tools.web_tools",
+        "tools.toolsets",
+        "approval",
+        "approval.gate",
+    })
+
 _hidden_imports = sorted(
     set(collect_submodules("trade"))
+    | _hermes_hidden
     | {
         # 桌面 WebView（Windows Edge WebView2 / pythonnet）
         "webview",
@@ -114,6 +148,7 @@ _hidden_imports = sorted(
         "fastapi",
         "starlette",
         "pydantic",
+        "pydantic_settings",
         "anyio",
         "uvicorn",
         "uvicorn.logging",
@@ -126,11 +161,33 @@ _hidden_imports = sorted(
         "uvicorn.protocols.websockets.auto",
         "uvicorn.lifespan",
         "uvicorn.lifespan.on",
-        # LLM & HTTP & 文档解析 & 核心依赖
+        # LLM & HTTP & 文档解析 & Hermes 核心第三方依赖
         "openai",
         "anthropic",
         "httpx",
+        "httpx_sse",
         "socksio",
+        "aiohttp",
+        "requests",
+        "urllib3",
+        "certifi",
+        "charset_normalizer",
+        "idna",
+        "websockets",
+        "jinja2",
+        "markupsafe",
+        "croniter",
+        "dateutil",
+        "fire",
+        "termcolor",
+        "PIL",
+        "PIL.Image",
+        "pillow_heif",
+        "qrcode",
+        "browser_harness",
+        "cdp_use",
+        "fetch_use",
+        "mcp",
         "anydoc",
         "pypdfium2",
         "fitz",
@@ -142,19 +199,32 @@ _hidden_imports = sorted(
         "dns",
         "dns.resolver",
         "cryptography",
+        "cffi",
         "yaml",
         "packaging",
         "packaging.version",
         "packaging.specifiers",
         "holehe",
         "rich",
+        "markdown_it",
+        "pygments",
         "prompt_toolkit",
+        "wcwidth",
         "tiktoken",
         "tiktoken_ext",
         "tiktoken_ext.openai_public",
         "tenacity",
         "jsonschema",
         "dotenv",
+        "distro",
+        "jiter",
+        "regex",
+        "attrs",
+        "yarl",
+        "multidict",
+        "frozenlist",
+        "aiosignal",
+        "propcache",
     }
 )
 
@@ -169,7 +239,7 @@ elif sys.platform == "darwin":
 
 a = Analysis(
     [str(ROOT / "tradewin.py")],
-    pathex=[str(ROOT)],
+    pathex=_pathex,
     binaries=[],
     datas=_datas,
     hiddenimports=_hidden_imports,

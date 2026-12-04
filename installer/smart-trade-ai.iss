@@ -30,8 +30,8 @@ AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
 AppPublisher={#AppPublisher}
-; 固定安装目录：用户级目录免 UAC 提权，且覆盖安装稳定复用同一目录
-DefaultDirName={localappdata}\Programs\Smart Trade AI
+; 固定安装目录：归入 Trade 既有 %LOCALAPPDATA%\trade\app（程序在 app\，数据在 data\，互不干扰）
+DefaultDirName={localappdata}\trade\app
 DisableDirPage=yes
 UsePreviousAppDir=yes
 DefaultGroupName={#AppName}
@@ -78,14 +78,124 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "
 Filename: "{app}\{#AppExeName}"; Description: "立即启动 {#AppName}（Launch {#AppName}）"; Flags: nowait postinstall skipifsilent
 
 [Code]
-// 卸载后默认完整保留用户数据目录（~/.trade、%LOCALAPPDATA%\trade、~/.hermes、%LOCALAPPDATA%\hermes）。
+var
+  ApiKeyPage: TInputQueryWizardPage;
+
+// 安装向导新增 API Key 配置页（DeepSeek + Tavily，可留空跳过；填写后自动写入 ~/.hermes/.env）
+procedure InitializeWizard();
+begin
+  ApiKeyPage := CreateInputQueryPage(
+    wpWelcome,
+    '配置 AI 模型与搜索 API Key（可选）',
+    '填写后首次启动即可直接对话；如果暂时没有，也可以留空跳过稍后再配。',
+    '密钥仅保存在本机 %USERPROFILE%\.hermes\.env 中，不会上传至第三方服务器。'
+  );
+  ApiKeyPage.Add('DeepSeek API Key（用于 AI 对话与分析，推荐填写）:', False);
+  ApiKeyPage.Add('Tavily API Key（用于联网搜索与 LinkedIn 核验，可选）:', False);
+end;
+
+// 幂等更新 .env 中的单个键值（保留老用户已有其余配置行）
+procedure UpsertEnvKey(const FilePath, KeyName, KeyValue: String);
+var
+  Lines: TArrayOfString;
+  OutLines: TArrayOfString;
+  I: Integer;
+  Prefix: String;
+  Found: Boolean;
+begin
+  Prefix := KeyName + '=';
+  Found := False;
+  if FileExists(FilePath) and LoadStringsFromFile(FilePath, Lines) then
+  begin
+    SetArrayLength(OutLines, GetArrayLength(Lines));
+    for I := 0 to GetArrayLength(Lines) - 1 do
+    begin
+      if Pos(Prefix, Trim(Lines[I])) = 1 then
+      begin
+        OutLines[I] := Prefix + KeyValue;
+        Found := True;
+      end
+      else
+        OutLines[I] := Lines[I];
+    end;
+    if not Found then
+    begin
+      SetArrayLength(OutLines, GetArrayLength(OutLines) + 1);
+      OutLines[GetArrayLength(OutLines) - 1] := Prefix + KeyValue;
+    end;
+    SaveStringsToUTF8File(FilePath, OutLines, False);
+  end
+  else
+  begin
+    SetArrayLength(OutLines, 1);
+    OutLines[0] := Prefix + KeyValue;
+    SaveStringsToUTF8File(FilePath, OutLines, False);
+  end;
+end;
+
+procedure WriteKeysToHermesDir(const HermesDir, DeepSeekKey, TavilyKey: String);
+var
+  EnvPath: String;
+  ConfigPath: String;
+  DefaultConfig: TArrayOfString;
+begin
+  ForceDirectories(HermesDir);
+  EnvPath := AddBackslash(HermesDir) + '.env';
+
+  if DeepSeekKey <> '' then
+    UpsertEnvKey(EnvPath, 'DEEPSEEK_API_KEY', DeepSeekKey);
+  if TavilyKey <> '' then
+    UpsertEnvKey(EnvPath, 'TAVILY_API_KEY', TavilyKey);
+
+  // 若首次安装尚无 config.yaml 且已填 DeepSeek Key，自动写入默认模型配置以便首启直接可聊
+  ConfigPath := AddBackslash(HermesDir) + 'config.yaml';
+  if (DeepSeekKey <> '') and (not FileExists(ConfigPath)) then
+  begin
+    SetArrayLength(DefaultConfig, 3);
+    DefaultConfig[0] := 'model:';
+    DefaultConfig[1] := '  provider: deepseek';
+    DefaultConfig[2] := '  default: deepseek-chat';
+    SaveStringsToUTF8File(ConfigPath, DefaultConfig, False);
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  DeepSeekKey: String;
+  TavilyKey: String;
+  CustomHome: String;
+begin
+  if CurStep <> ssPostInstall then
+    Exit;
+
+  if ApiKeyPage = nil then
+    Exit;
+
+  DeepSeekKey := Trim(ApiKeyPage.Values[0]);
+  TavilyKey := Trim(ApiKeyPage.Values[1]);
+  if (DeepSeekKey = '') and (TavilyKey = '') then
+    Exit;
+
+  CustomHome := Trim(GetEnv('HERMES_HOME'));
+  if CustomHome <> '' then
+  begin
+    WriteKeysToHermesDir(CustomHome, DeepSeekKey, TavilyKey);
+    Exit;
+  end;
+
+  // Windows 下同时兼容 %LOCALAPPDATA%\hermes（Trade 默认）与 %USERPROFILE%\.hermes（上游默认）
+  WriteKeysToHermesDir(AddBackslash(ExpandConstant('{localappdata}')) + 'hermes', DeepSeekKey, TavilyKey);
+  WriteKeysToHermesDir(AddBackslash(GetEnv('USERPROFILE')) + '.hermes', DeepSeekKey, TavilyKey);
+end;
+
+// 卸载后默认完整保留用户数据目录（~/.trade、%LOCALAPPDATA%\trade\data、~/.hermes、%LOCALAPPDATA%\hermes）。
 // 仅在非静默卸载、且用户于二次确认框中明确点击「是」时才删除用户数据；默认按钮为「否（保留）」。
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   UserProfileDir: String;
   LocalAppDataDir: String;
   TradeDotDir: String;
-  TradeLocalDir: String;
+  TradeLocalDataDir: String;
   HermesDotDir: String;
   HermesLocalDir: String;
   HasAnyData: Boolean;
@@ -102,12 +212,12 @@ begin
   LocalAppDataDir := ExpandConstant('{localappdata}');
 
   TradeDotDir := AddBackslash(UserProfileDir) + '.trade';
-  TradeLocalDir := AddBackslash(LocalAppDataDir) + 'trade';
+  TradeLocalDataDir := AddBackslash(LocalAppDataDir) + 'trade\data';
   HermesDotDir := AddBackslash(UserProfileDir) + '.hermes';
   HermesLocalDir := AddBackslash(LocalAppDataDir) + 'hermes';
 
   HasAnyData :=
-    DirExists(TradeDotDir) or DirExists(TradeLocalDir) or
+    DirExists(TradeDotDir) or DirExists(TradeLocalDataDir) or
     DirExists(HermesDotDir) or DirExists(HermesLocalDir);
 
   if not HasAnyData then
@@ -116,7 +226,7 @@ begin
   PromptText :=
     '卸载程序已默认保留您的客户数据、聊天记忆与模型配置：' + #13#10 +
     '  - ' + TradeDotDir + #13#10 +
-    '  - ' + TradeLocalDir + #13#10 +
+    '  - ' + TradeLocalDataDir + #13#10 +
     '  - ' + HermesDotDir + #13#10 +
     '  - ' + HermesLocalDir + #13#10 + #13#10 +
     '是否要一并删除上述全部个人数据？（推荐选「否」以保留数据，重装或升级后可直接继续使用）';
@@ -124,7 +234,7 @@ begin
   if MsgBox(PromptText, mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
   begin
     if DirExists(TradeDotDir) then DelTree(TradeDotDir, True, True, True);
-    if DirExists(TradeLocalDir) then DelTree(TradeLocalDir, True, True, True);
+    if DirExists(TradeLocalDataDir) then DelTree(TradeLocalDataDir, True, True, True);
     if DirExists(HermesDotDir) then DelTree(HermesDotDir, True, True, True);
     if DirExists(HermesLocalDir) then DelTree(HermesLocalDir, True, True, True);
   end;

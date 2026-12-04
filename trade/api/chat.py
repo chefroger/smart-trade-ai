@@ -880,11 +880,48 @@ _PAID_CHAT_CONTEXTS: dict[str, str] = {
 }
 
 
-def _require_paid_chat_skill(query: str, context: str = "") -> None:
+_ONBOARDING_OSINT_TRIAL_KIND = "onboarding_osint"
+
+
+def _consume_onboarding_osint_trial(company_id: int) -> bool:
+    """检查并消耗首次引导的 1 次免费 OSINT 背调体验额度。
+
+    复用来回存在的 ``trial_events`` 表（免迁移），整机仅放行 1 次，
+    既解决新用户引导第 2 步撞 402 付费门禁的冲突，又不破坏正式 OSINT 付费边界。
+    """
+    try:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM trial_events WHERE kind = ?",
+                (_ONBOARDING_OSINT_TRIAL_KIND,),
+            ).fetchone()
+            if row and int(row[0] or 0) > 0:
+                return False
+            conn.execute(
+                "INSERT INTO trial_events (ts, company_id, kind) VALUES (?, ?, ?)",
+                (time.time(), int(company_id or 0), _ONBOARDING_OSINT_TRIAL_KIND),
+            )
+            conn.commit()
+            return True
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+
+def _require_paid_chat_skill(
+    query: str,
+    context: str = "",
+    *,
+    company_id: int = 0,
+    is_onboarding: bool = False,
+) -> None:
     """拦截试用用户通过统一对话触发客户背调（osint）或文档生成（docgen）。
 
     与 transfer._require_paid_feature 保持一致：仅当许可证状态明确非 active
     时返回 402；许可证读取异常时 fail-open 放行（可用性优先）。
+    首次引导流程（is_onboarding=True）允许 1 次免费客户背调体验。
     """
     from trade import skill_router as _sr
 
@@ -911,8 +948,10 @@ def _require_paid_chat_skill(query: str, context: str = "") -> None:
     except Exception:  # noqa: BLE001 — 读不到许可证状态时不阻断付费用户
         return
 
-    # 试用或未激活状态统一返回 402，由前端弹窗引导激活
+    # 试用或未激活状态：首次引导放行 1 次客户背调体验，其余返回 402 引导激活
     if state != "active":
+        if is_onboarding and feature_label == "客户背调" and _consume_onboarding_osint_trial(company_id):
+            return
         raise HTTPException(
             status_code=402,
             detail=f"{feature_label}为付费功能，激活后可用。",
@@ -937,7 +976,12 @@ async def trade_chat(
     if not _check_chat_rate_limit(cid):
         raise HTTPException(status_code=429, detail="请求过于频繁，请稍后重试。")
     _validate_scope(payload, cid)
-    _require_paid_chat_skill(query, payload.context or "")
+    _require_paid_chat_skill(
+        query,
+        payload.context or "",
+        company_id=cid,
+        is_onboarding=bool(payload.onboarding),
+    )
 
     # 读取上次使用的 skill 名称（用于跳过重复注入）
     with _skill_cache_lock:
@@ -1135,7 +1179,8 @@ async def trade_chat(
                     time.sleep(2 ** attempt)
                     continue
                 return "Agent 返回了空响应。", "failed"
-            except ImportError:
+            except ImportError as exc:
+                _log.error("AI Agent 模块导入失败: %s", exc, exc_info=True)
                 return "⚠️ AI Agent 模块未加载。", "failed"
             except RuntimeError as e:
                 last_error = str(e)
@@ -1304,7 +1349,12 @@ async def trade_chat_stream(
     if not _check_chat_rate_limit(cid):
         raise HTTPException(status_code=429, detail="请求过于频繁，请稍后重试。")
     _validate_scope(payload, cid)
-    _require_paid_chat_skill(query, payload.context or "")
+    _require_paid_chat_skill(
+        query,
+        payload.context or "",
+        company_id=cid,
+        is_onboarding=bool(payload.onboarding),
+    )
 
     # 读取上次使用的 skill 名称（用于跳过重复注入）
     with _skill_cache_lock:
@@ -1788,7 +1838,8 @@ async def trade_chat_stream(
                         continue
 
                 return _finalize(result, elapsed)
-            except ImportError:
+            except ImportError as exc:
+                _log.error("AI Agent 模块导入失败 (stream): %s", exc, exc_info=True)
                 _emit_threadsafe("error", {"message": "AI Agent 模块未加载。"})
                 return None
             except RuntimeError as e:

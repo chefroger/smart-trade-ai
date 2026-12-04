@@ -272,3 +272,42 @@ async def test_api_endpoints_in_packaged_mode(tmp_path, monkeypatch):
     assert upd["ok"] is False
     assert upd["packaged"] is True
     assert upd["download_url"]
+
+
+def test_onboarding_osint_allows_one_free_trial_then_blocks(monkeypatch):
+    """试用用户首次引导允许 1 次免费 OSINT 背调，第 2 次恢复 402 付费门禁。"""
+    from fastapi import HTTPException
+
+    from trade import database, skill_router
+    from trade import license as lic_mod
+    from trade.api import chat as chat_api
+
+    database.init_db()
+    conn = database.get_connection()
+    try:
+        conn.execute("DELETE FROM trial_events WHERE kind = 'onboarding_osint'")
+        conn.commit()
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(lic_mod, "license_state", lambda: ("trial", "试用中"))
+    monkeypatch.setattr(skill_router, "match_skill_routed", lambda _q: {"name": "b2b-osint"})
+
+    # 第 1 次引导背调：放行
+    chat_api._require_paid_chat_skill(
+        "请对 acme.com 做背景调查", "", company_id=1, is_onboarding=True
+    )
+
+    # 第 2 次引导背调：已用完 1 次体验额度，必须拦截 402
+    with pytest.raises(HTTPException) as exc_info:
+        chat_api._require_paid_chat_skill(
+            "请对 another.com 做背景调查", "", company_id=1, is_onboarding=True
+        )
+    assert exc_info.value.status_code == 402
+
+    # 普通聊天触发背调（非引导）：直接拦截 402
+    with pytest.raises(HTTPException) as exc_info2:
+        chat_api._require_paid_chat_skill(
+            "请对 third.com 做背景调查", "", company_id=1, is_onboarding=False
+        )
+    assert exc_info2.value.status_code == 402

@@ -178,6 +178,16 @@ if (-not (Test-Path $MainExe)) {
 if (-not (Test-Path $BundledVersionFile)) {
     throw "打包产物缺少内置 HERMES_VERSION：$BundledVersionFile"
 }
+# 冻结包真实导入冒烟：验证包内 from run_agent import AIAgent 不缺任何依赖
+$SelfTestLog = Join-Path $RepoRoot "build\self-test-imports.txt"
+if (Test-Path $SelfTestLog) { Remove-Item $SelfTestLog -Force }
+$SelfTestProc = Start-Process -FilePath $MainExe -ArgumentList @("--self-test-imports", $SelfTestLog) -Wait -PassThru -NoNewWindow
+if (Test-Path $SelfTestLog) {
+    Get-Content $SelfTestLog -Encoding UTF8 | ForEach-Object { Write-Host "  [self-test] $_" }
+}
+if ($SelfTestProc.ExitCode -ne 0) {
+    throw "冻结包导入自检失败（退出码 $($SelfTestProc.ExitCode)），禁止继续产出有缺依赖的安装包。"
+}
 $OnedirMB = Get-DirectorySizeMB $OnedirPath
 Write-Host "  onedir 目录体积: $OnedirMB MB"
 

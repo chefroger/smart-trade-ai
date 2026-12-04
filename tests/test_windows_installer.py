@@ -18,14 +18,19 @@ class TestInnoSetupContract:
         return path.read_text(encoding="utf-8")
 
     def test_fixed_dir_shortcuts_and_versioned_output(self):
-        """固定安装目录、无终端 GUI 快捷方式、产物名带版本号、卸载入口齐全。"""
+        """固定安装目录（trade\\app）、无终端 GUI 快捷方式、产物名带版本号、卸载入口齐全。"""
         iss = self._read_iss()
+        assert "DefaultDirName={localappdata}\\trade\\app" in iss
         assert "DisableDirPage=yes" in iss
         assert "UsePreviousAppDir=yes" in iss
         assert "OutputBaseFilename=SmartTradeAI-Setup-{#AppVersion}-win64" in iss
         assert "{autodesktop}\\{#AppName}" in iss
         assert "{autoprograms}\\{#AppName}\\{#AppName}" in iss
         assert "{uninstallexe}" in iss
+        # 安装向导必须提供 DeepSeek / Tavily API Key 输入页
+        assert "CreateInputQueryPage" in iss
+        assert "DEEPSEEK_API_KEY" in iss
+        assert "TAVILY_API_KEY" in iss
         # 必须直指 GUI 主程序，不能经 cmd/powershell 壳启动（仅检查非注释指令行）
         active_lines = "\n".join(
             ln for ln in iss.splitlines() if not ln.lstrip().startswith((";", "//"))

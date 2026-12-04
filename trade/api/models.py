@@ -270,6 +270,7 @@ class ChatRequest(BaseModel):
     customer_id: int | None = Field(None, description="关联的客户 ID")
     context: str = Field("", description="聊天上下文 (daily/lead/platform/...)")
     language: str = Field("zh", description="界面语言 zh/en")
+    onboarding: bool = Field(False, description="是否来自首次引导流程（允许 1 次免费 OSINT 背调体验）")
 
     @field_validator("library_id", "customer_id", mode="before")
     @classmethod

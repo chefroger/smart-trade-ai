@@ -252,8 +252,52 @@ def main(reason: str = "desktop"):
     sys.exit(0)
 
 
+def _run_self_test_imports(report_path: str | None = None) -> int:
+    """构建期冻结包导入冒烟自检：验证包内 Hermes AIAgent 与核心模块可无误导入。
+
+    Windows console=False 模式下子进程标准输出不可见，因此支持把自检结果写入
+    ``report_path`` 供 scripts/build.ps1 打印与断言；任何缺失依赖都会立刻拦截出包。
+    """
+    import traceback
+
+    lines: list[str] = []
+    ok = True
+    try:
+        from trade.bootstrap import prepare_hermes_import_paths
+
+        usable = prepare_hermes_import_paths()
+        lines.append(f"prepare_hermes_import_paths={usable}")
+        from hermes_cli.config import load_config  # noqa: F401
+        from hermes_constants import get_hermes_home  # noqa: F401
+        from run_agent import AIAgent  # noqa: F401
+
+        import trade.app  # noqa: F401
+        import trade.hermes_chat_memory_plugin  # noqa: F401
+
+        lines.append("SELF_TEST_IMPORTS_OK")
+    except Exception:
+        ok = False
+        lines.append("SELF_TEST_IMPORTS_FAILED")
+        lines.append(traceback.format_exc())
+
+    output = "\n".join(lines) + "\n"
+    if report_path:
+        try:
+            Path(report_path).write_text(output, encoding="utf-8")
+        except OSError:
+            pass
+    try:
+        (sys.stdout if ok else sys.stderr).write(output)
+    except Exception:
+        pass
+    return 0 if ok else 1
+
+
 if __name__ == "__main__":
     multiprocessing.freeze_support()
+    if len(sys.argv) >= 2 and sys.argv[1] == "--self-test-imports":
+        _report = sys.argv[2] if len(sys.argv) >= 3 else None
+        sys.exit(_run_self_test_imports(_report))
     # 必须把 main() 的返回码交给进程：读不到端口时 main 返回 1，
     # 直接调用会让退出码恒为 0，依赖退出码判断的脚本会误读为成功。
     sys.exit(main())
