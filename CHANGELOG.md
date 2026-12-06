@@ -1,5 +1,23 @@
 # CHANGELOG
 
+## v0.9.73 — 2026-12-04
+
+- `f1a1ffb` fix: 修复 Windows 离线安装包 4 项真机问题
+  - 将内置 Hermes 快照纳入 `pyinstaller.spec` 的 `pathex` 与第三方依赖分析，新增 `SmartTradeAI.exe --self-test-imports` 构建期冻结导入冒烟门禁，彻底修复聊天提示「AI Agent 模块未加载」；
+  - Inno Setup 安装向导新增 `DeepSeek API Key`（推荐）与 `Tavily API Key`（可选）输入页，安全写入本机 `.hermes/.env` 并在首次安装时自动初始化默认 DeepSeek 模型配置；
+  - 安装目录规范至 `%LOCALAPPDATA%\trade\app`（程序在 `app\`、用户数据在 `data\`，互不干扰）；
+  - 新手引导第 2 步放行 1 次免费 OSINT 背调体验，后续普通对话保持既有 402 付费门禁不变。
+
+## v0.9.72 — 2026-12-04
+
+- `27b8205` chore(ci): Windows 安装包构建完成后自动附加至 GitHub Release（含 `SHA256SUMS.txt`）
+- `c6290ed` fix: Windows 构建脚本改用 `uv --override` 对齐 Hermes v0.23.6 的依赖覆写
+- `911972a` fix: 强制 Windows 构建链路使用 UTF-8 避免 cp1252 中文日志报错
+- `bab87f0` feat: 新增 Windows Inno Setup 安装器、`scripts/build.ps1` 与 `windows-latest` 自动出包流水线（PR #50）
+- `7662df7` feat: 内置 Hermes v0.23.6 冻结快照与 Windows 打包态接线（PR #49）
+- `e0de33c` fix: 适配 Hermes v0.23.6 废弃 `lazy_deps` 并加固 `cron_binding` 钩子 fail-open
+- `c1b5574` feat(skills): W1 搜客方法论（买家角色收敛 + 7 类硬过滤 + 不足 4 家自动扩展）（PR #48）
+
 ## v0.9.71 — 2026-12-03
 
 - `59a63ef` fix(sanctions): 修复 DHS UFLPA 实体清单抓取 HTTP 403（403 时回退 TLS 1.2 opener）

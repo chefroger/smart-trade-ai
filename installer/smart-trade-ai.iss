@@ -41,8 +41,8 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\dist\installer
 OutputBaseFilename=SmartTradeAI-Setup-{#AppVersion}-win64
-; PyInstaller 侧已关 UPX，此处用标准 LZMA2 压缩安装包
-Compression=lzma2/normal
+; PyInstaller 侧已关 UPX，此处用 LZMA2 ultra64 极致压缩以显著减小安装包体积
+Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=force

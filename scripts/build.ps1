@@ -190,6 +190,17 @@ if ($SelfTestProc.ExitCode -ne 0) {
 }
 $OnedirMB = Get-DirectorySizeMB $OnedirPath
 Write-Host "  onedir 目录体积: $OnedirMB MB"
+# 打印 _internal 体积 Top 15 子项，便于持续追踪安装包体积构成
+$InternalDir = Join-Path $OnedirPath "_internal"
+if (Test-Path $InternalDir) {
+    Write-Host "  _internal 体积 Top 15:"
+    Get-ChildItem -Path $InternalDir -ErrorAction SilentlyContinue | ForEach-Object {
+        $sz = if ($_.PSIsContainer) { Get-DirectorySizeMB $_.FullName } else { [Math]::Round($_.Length / 1MB, 2) }
+        [PSCustomObject]@{ Name = $_.Name; MB = $sz }
+    } | Sort-Object -Property MB -Descending | Select-Object -First 15 | ForEach-Object {
+        Write-Host ("    {0,-32} {1,7:N2} MB" -f $_.Name, $_.MB)
+    }
+}
 
 # ── 5. Inno Setup 编译安装器 ────────────────────────────────────────────────
 $InstallerExe = ""
