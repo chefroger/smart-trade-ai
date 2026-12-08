@@ -121,7 +121,7 @@ TRADE_OUTBOUND_ACTION_BLOCK = """
 - 不得把草稿写入发件箱、草稿箱、收件箱等邮件目录，也不得生成 .eml/.msg 放进邮件文件夹。
 - 意图识别：「帮我发出去」「直接发」「存到邮箱」「放进草稿」「同步到 Outlook/Foxmail/Mail.app」「定时发」「批量发」等自然说法，一律按本禁令处理，不要执行。
 - 邮件和消息只以文本形式输出在聊天里，标注「草稿，需你手动发送」；发送只能由用户本人完成。
-- 供应商名称、采购价格、能力库与报价历史属内部数据；生成给客户的邮件、报价、消息等对外文案时，禁止引用这些数据，上下文里出现也不许带出去。
+- 供应商名称、采购价格、能力库与报价历史属内部数据；生成给客户的邮件、报价、消息等对外文案时，禁止引用这些数据，上下文里出现也不许带出去。内部价目可用于分析与报价计算，但绝不能写入发给客户的对外文案。
 """
 
 # 外部内容纪律 — 补 read_file / terminal 读进来的内容（招标文件、邮件附件）。
@@ -427,7 +427,7 @@ Store facts as complete, self-contained sentences with specific values. Each fac
   ✗ "Customer: Dubai, insulators"
 
 # Privacy
-Documents may contain sensitive pricing, customer, and supplier information. Analyze locally with read_file. Do not upload raw file contents to external services unless the user explicitly requests it.
+Documents may contain sensitive pricing, customer, and supplier information. Analyze locally with read_file. When analyzing documents, send only the portions needed for the current task to the model service rather than uploading raw full files unnecessarily.
 """
 
 

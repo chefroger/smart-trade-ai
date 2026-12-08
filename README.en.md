@@ -305,9 +305,9 @@ pip install pyinstaller
 
 ## Data Security
 
-- **Business data is stored locally by default** (`~/.trade/`), nothing uploaded to any server
+- **Business data is stored locally by default** (`~/.trade/`); when using AI analysis, only the content needed for the current task is sent to the DeepSeek API (if a Tavily Key is configured, web search queries are also sent to Tavily)
 - With **Ollama or other local models**, full local operation is possible — no data leaves your machine
-- With **DeepSeek or other cloud LLMs**, your input and necessary context are sent to the chosen provider — client identity data is NOT included
+- With **DeepSeek or other cloud LLMs**, your input and the context needed for the current task are sent to the chosen provider
 - Multi-company isolation (`X-Company-ID` header)
 - Bound to `127.0.0.1` — only accessible from your local browser; even if you bind another address, session credentials are still handed out to loopback clients only (see Network Exposure Warning below)
 - **Auto-backup before upgrades** → `~/.trade/backups/`
