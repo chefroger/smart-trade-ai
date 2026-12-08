@@ -21,9 +21,9 @@ from trade.profile import clean_email_body
 class TestCleanEmailBody:
     """验证去引用链、去签名档、强 PII 脱敏与 2000 字纯正文上限。"""
 
-    def test_strips_quote_chain_and_signature_keeps_second_half_requirements(self):
-        """Q8 场景：长英文询盘后半段需求完整保留，签名档与引用链被剥离。"""
-        intro = "Hello team, we are ABC Imports LLC based in New York. " * 20
+    def test_strips_quote_chain_and_disclaimer_keeps_structured_signature_identity(self):
+        """Q8 场景：长英文询盘后半段需求与签名档结构化身份全部保留，引用链与免责声明被剥离。"""
+        intro = "Hello team, we are looking for a reliable LED lighting supplier. " * 20
         requirements = (
             "Here are our exact requirements for the new project:\n"
             "- MOQ: 5000 pcs\n"
@@ -35,9 +35,14 @@ class TestCleanEmailBody:
         signature = (
             "Best regards,\n"
             "John Smith\n"
-            "Purchasing Director\n"
-            "Tel: +1-212-555-0147\n"
+            "Purchasing Manager\n"
+            "ABC Imports LLC\n"
+            "123 Fake Street, New York, NY 10001, USA\n"
+            "Website: www.example-abc-imports.com\n"
             "Email: john.smith@example.com\n"
+            "Tel: +1-212-555-0147\n"
+            "Fax: +1-212-555-0148\n"
+            "Confidentiality Notice: This email and any attachments are confidential.\n"
         )
         quoted = (
             "On Mon, Dec 7, 2026 at 10:00 AM Sales <sales@vendor.example> wrote:\n"
@@ -54,9 +59,18 @@ class TestCleanEmailBody:
         assert "IP65" in cleaned
         assert "45 days" in cleaned
         assert "$18.50" in cleaned
-        # 签名档与引用链必须剥离
-        assert "212-555-0147" not in cleaned
-        assert "john.smith@example.com" not in cleaned
+        # 签名档身份字段必须结构化保留（支撑 Q8/Q9 归属确认）
+        assert "[发件人签名档身份信息]" in cleaned
+        assert "ABC Imports LLC" in cleaned
+        assert "John Smith" in cleaned
+        assert "Purchasing Manager" in cleaned
+        assert "123 Fake Street, New York, NY 10001, USA" in cleaned
+        assert "www.example-abc-imports.com" in cleaned
+        assert "john.smith@example.com" in cleaned
+        assert "+1-212-555-0147" in cleaned
+        assert "+1-212-555-0148" in cleaned
+        # 法律免责声明与引用链必须剥离
+        assert "Confidentiality Notice" not in cleaned
         assert "Previous quote was $22.00" not in cleaned
         assert "Old thread content" not in cleaned
 

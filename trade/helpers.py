@@ -834,6 +834,12 @@ def build_query(
         order_text = search_orders(company_id, query, customer_id=customer_id)
         if order_text:
             order_context = order_text
+            if "[报价中]" in order_context:
+                # 订单上下文含报价单时补齐汇总口径，防止模型把报价单算进已成交合计
+                order_context += (
+                    "\n（口径说明：状态为「报价中」的是报价单/未下单，"
+                    "应单列为报价中，不得计入已成交订单合计；不同币种金额不可直接相加。）"
+                )
 
     # 4. Library document context — 所有栏目均告知可用文档库，Agent 自行判断是否读取
     #    读取时必须遵守完整扫描规则：逐个文件、不跳过、不截断

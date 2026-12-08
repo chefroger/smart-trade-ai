@@ -1230,24 +1230,101 @@ _EMAIL_SIGNOFF_RE = re.compile(
 _EMAIL_SIG_DASH_RE = re.compile(r"^\s*(?:--\s*|_{3,}|-{3,})\s*$")
 
 
+# 法律免责声明/环保提示/退订尾巴（签名档中遇到即截断，不发往模型）
+_EMAIL_DISCLAIMER_RE = re.compile(
+    r"^\s*(?:"
+    r"confidential(?:ity)?\s*(?:notice)?|disclaimer|legal\s+notice"
+    r"|this\s+e-?mail\s+(?:and\s+any\s+attachments?\s+)?(?:is|are)\s+(?:confidential|intended)"
+    r"|please\s+consider\s+the\s+environment"
+    r"|unsubscribe|免责声明|保密声明|本邮件及其附件"
+    r")",
+    re.IGNORECASE,
+)
+
+_SIG_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_SIG_FAX_RE = re.compile(r"^\s*(?:fax|传真)\s*[:：]?\s*(.+)$", re.IGNORECASE)
+_SIG_PHONE_RE = re.compile(
+    r"^\s*(?:tel|telephone|phone|mob|mobile|cell|whatsapp|wa|direct|电话|手机|座机)\s*[:：]?\s*(.+)$",
+    re.IGNORECASE,
+)
+_SIG_WEB_RE = re.compile(
+    r"^\s*(?:(?:web(?:site)?|url|site|网站|网址)\s*[:：]?\s*)?((?:https?://|www\.)\S+)\s*$",
+    re.IGNORECASE,
+)
+_SIG_ADDR_RE = re.compile(r"^\s*(?:add(?:ress)?|地址)\s*[:：]\s*(.+)$", re.IGNORECASE)
+_SIG_EMAIL_LABEL_RE = re.compile(r"^\s*(?:e-?mail|邮箱)\s*[:：]\s*(.+)$", re.IGNORECASE)
+
+
+def _extract_signature_identity(sig_lines: list[str]) -> list[str]:
+    """从邮件签名档行中结构化提取身份字段，剥离免责声明与装饰线。
+
+    保留公司名、国家、地址、网站、联系人、职位、邮箱、电话、传真等归属身份信息，
+    防止画像抽取因丢失发件人身份而无法确认客户归属。
+    """
+    fields: list[str] = []
+    for raw in sig_lines:
+        line = raw.strip()
+        if not line:
+            # 跳过空行
+            continue
+        if _EMAIL_SIG_DASH_RE.match(line) or _EMAIL_SIGNOFF_RE.match(line):
+            # 跳过分隔线与礼貌落款语
+            continue
+        if _EMAIL_DISCLAIMER_RE.match(line):
+            # 命中法律免责声明/保密尾巴，截断该行及以下冗余内容
+            break
+
+        m_fax = _SIG_FAX_RE.match(line)
+        if m_fax:
+            fields.append(f"传真: {m_fax.group(1).strip()}")
+            continue
+
+        m_phone = _SIG_PHONE_RE.match(line)
+        if m_phone:
+            fields.append(f"电话: {m_phone.group(1).strip()}")
+            continue
+
+        m_email_lbl = _SIG_EMAIL_LABEL_RE.match(line)
+        if m_email_lbl:
+            fields.append(f"邮箱: {m_email_lbl.group(1).strip()}")
+            continue
+
+        m_web = _SIG_WEB_RE.match(line)
+        if m_web:
+            fields.append(f"网站: {m_web.group(1).strip()}")
+            continue
+
+        m_addr = _SIG_ADDR_RE.match(line)
+        if m_addr:
+            fields.append(f"地址: {m_addr.group(1).strip()}")
+            continue
+
+        if _SIG_EMAIL_RE.search(line) and len(line) <= 80 and " " not in line:
+            # 独立成行的纯邮箱
+            fields.append(f"邮箱: {line}")
+            continue
+
+        # 其余身份行（联系人姓名、职位、公司名、地址/国家等）原样结构化保留
+        fields.append(line)
+    return fields
+
+
 def clean_email_body(body: str, *, max_chars: int = 2000) -> str:
     """清洗客户画像取材用的邮件正文。
 
-    处理顺序：
+    处理顺序（答案准确性优先于保密）：
     1. 截断引用回复链（-----Original Message-----、On ... wrote: 等）与所有 > 开头引用行；
-    2. 剥离尾部签名档（-- 分隔线或常见落款礼貌语及其后签名信息），若误切导致正文为空则回退；
-    3. 过统一低误伤强 PII 正则（trade.pii_redact.redact_pii）；
-    4. 清洗后的纯正文截断至 max_chars（默认 2000 字），不截丢长询盘后半段需求。
+    2. 拆分尾部签名档：剥离法律免责声明与装饰线，将公司名/联系人/职位/邮箱/电话/传真/地址/网站
+       作为结构化身份字段保留，避免模型因丢失发件人身份而无法确认客户归属；
+    3. 清洗后的纯正文截断至 max_chars（默认 2000 字），签名档结构化身份块独立附在末尾不挤占正文配额。
 
     Args:
         body: 原始邮件正文。
         max_chars: 清洗后纯正文的最大字数上限。
 
     Returns:
-        清洗后的纯正文文本。
+        清洗后的正文与结构化发件人身份信息。
     """
-    from trade.pii_redact import redact_pii
-
     if not body:
         # 空正文直接返回空串
         return ""
@@ -1273,29 +1350,46 @@ def clean_email_body(body: str, *, max_chars: int = 2000) -> str:
             break
         no_quote_lines.append(line)
 
-    # 2. 剥离尾部签名档（只在尾部 15 行以内且上方已有实质正文时生效，防误切）
-    kept_lines = list(no_quote_lines)
+    # 2. 拆分尾部签名档并结构化提取身份字段（只在尾部 20 行以内且上方已有实质正文时拆分）
+    body_lines = list(no_quote_lines)
+    sig_lines: list[str] = []
     total_lines = len(no_quote_lines)
     for idx, line in enumerate(no_quote_lines):
         remaining = total_lines - idx
-        if remaining > 15:
-            # 距离末尾超过 15 行，不按签名档截断，防止切掉长询盘后半段
+        if remaining > 20:
+            # 距离末尾超过 20 行，不按签名档拆分，防止切掉长询盘后半段
             continue
         if _EMAIL_SIG_DASH_RE.match(line) or _EMAIL_SIGNOFF_RE.match(line):
             candidate = "\n".join(no_quote_lines[:idx]).strip()
             if len(candidate) >= 20:
-                # 上方已有完整正文，安全剥离签名档
-                kept_lines = no_quote_lines[:idx]
+                # 上方已有完整正文，拆分正文与签名档
+                body_lines = no_quote_lines[:idx]
+                sig_lines = no_quote_lines[idx + 1 :]
                 break
 
-    cleaned = "\n".join(kept_lines).strip()
-    if not cleaned:
-        # 兜底：若清洗后意外变空，回退至去引用后的文本
-        cleaned = "\n".join(no_quote_lines).strip()
+    # 剥离正文末尾可能存在的法律免责声明
+    trimmed_body_lines: list[str] = []
+    for line in body_lines:
+        if _EMAIL_DISCLAIMER_RE.match(line):
+            break
+        trimmed_body_lines.append(line)
 
-    # 3. 统一强 PII 正则脱敏 + 4. 纯正文 2000 字上限
-    cleaned = redact_pii(cleaned)
-    return cleaned[:max_chars].strip()
+    main_body = "\n".join(trimmed_body_lines).strip()
+    if not main_body:
+        # 兜底：若拆分后正文意外变空，回退至去引用后的文本
+        main_body = "\n".join(no_quote_lines).strip()
+
+    main_body = main_body[:max_chars].strip()
+
+    # 3. 签名档身份字段结构化附加（独立于 2000 字正文配额，确保归属信息完整）
+    identity_fields = _extract_signature_identity(sig_lines)
+    if identity_fields:
+        identity_block = "[发件人签名档身份信息]\n" + "\n".join(
+            f"- {item}" for item in identity_fields
+        )
+        return f"{main_body}\n\n{identity_block}"
+
+    return main_body
 
 
 def _collect_chat_sources(customer_id: int, company_id: int, limit: int) -> list[dict]:
@@ -1320,9 +1414,7 @@ def _collect_chat_sources(customer_id: int, company_id: int, limit: int) -> list
 
 
 def _collect_email_sources(customer_id: int, company_id: int, limit: int) -> list[dict]:
-    """取材：邮件 subject+body（去引用链与签名档、不发附件、强 PII 脱敏、纯正文 2000 字上限）。"""
-    from trade.pii_redact import redact_pii
-
+    """取材：邮件 subject+body（去引用链与免责声明、结构化保留签名档身份、不发附件、纯正文 2000 字上限）。"""
     try:
         from trade.mailbox_store import list_customer_emails
         emails = list_customer_emails(company_id, customer_id, limit=limit)
@@ -1331,7 +1423,7 @@ def _collect_email_sources(customer_id: int, company_id: int, limit: int) -> lis
     out = []
     for e in emails:
         body = clean_email_body(e.get("body_text") or e.get("snippet") or "", max_chars=2000)
-        subj = redact_pii(e.get("subject") or "")
+        subj = (e.get("subject") or "").strip()
         text = f"{subj}\n{body}".strip()
         out.append({"id": e["id"], "text": text, "created_at": e.get("received_at")})
     return out

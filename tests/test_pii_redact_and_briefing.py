@@ -230,3 +230,54 @@ def test_partial_report_summary_filters_relevant_tools_and_redacts():
     assert REDACTED_PLACEHOLDER in prompt
     assert "无关新闻" not in prompt
     assert "今天晴天" not in prompt
+
+
+# ==== 6. Q10 订单汇总口径：报价单不计入已成交合计，分币种预计算 ====
+
+
+def test_q10_briefing_excludes_quotes_from_confirmed_totals(isolated_company_and_customer):
+    """Q10 场景：4 笔已成交（USD 26,010 + EUR 45,000）与 1 笔报价中（6,400 USD）严格分离。"""
+    import trade.order as order_mod
+    from trade.helpers import build_query
+
+    company, customer = isolated_company_and_customer
+    cid = company["id"]
+    cust_id = customer["id"]
+
+    order_mod.create(
+        customer_id=cust_id, product_name="LED Panel A", company_id=cid,
+        order_no="PO-2026-0317", total_amount=9800.0, currency="USD", status="已出货",
+    )
+    order_mod.create(
+        customer_id=cust_id, product_name="LED Panel B", company_id=cid,
+        order_no="PO-2026-0422", total_amount=6250.0, currency="USD", status="已下单",
+    )
+    order_mod.create(
+        customer_id=cust_id, product_name="LED Panel C", company_id=cid,
+        order_no="PO-2026-0110", total_amount=9960.0, currency="USD", status="已完成",
+    )
+    order_mod.create(
+        customer_id=cust_id, product_name="LED Outdoor EU", company_id=cid,
+        order_no="PO-2026-0218", total_amount=45000.0, currency="EUR", status="已完成",
+    )
+    order_mod.create(
+        customer_id=cust_id, product_name="LED Strip Quote", company_id=cid,
+        order_no="LED-2026-1108", total_amount=6400.0, currency="USD", status="报价中",
+    )
+
+    prompt, _ = build_query(
+        company_id=cid,
+        library_id=None,
+        query="客户A最近下了哪些订单，状态怎么样？",
+        customer_id=cust_id,
+    )
+    assert "已成交订单汇总" in prompt
+    assert "共 4 笔" in prompt
+    assert "USD 26,010.00（3 笔）" in prompt
+    assert "EUR 45,000.00（1 笔）" in prompt
+    assert "不同币种不可直接相加" in prompt
+    assert "32,410" not in prompt
+    assert "报价中（报价单/未下单，不计入上述成交合计）" in prompt
+    assert "LED-2026-1108" in prompt
+    assert "6,400.00 USD" in prompt
+
