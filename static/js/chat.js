@@ -106,7 +106,7 @@ function renderChatViewInto(container, ctx, name) {
                 <button type="button" class="chat-send-btn" data-act="sendMsg" id="send-btn" title="${currentLang==='en'?'Send':'发送'}">${typeof iconHtml==='function'?iconHtml('send',16):''}<span>${currentLang==='en'?'Send':'发送'}</span></button>
                 <button type="button" class="chat-stop-btn hidden" id="stop-btn" title="${currentLang==='en'?'Stop':'停止'}">■ ${currentLang==='en'?'Stop':'停止'}</button>
             </div>
-            <div class="chat-input-foot"><span id="chat-linked-customer" class="chat-linked hidden"></span><span><span class="mono">@</span> ${currentLang==='en'?'Linked customer':'关联客户'}</span><span><span class="mono">/</span> ${currentLang==='en'?'Skills':'调用技能'}</span><span>${currentLang==='en'?'File & email content is reference only, never instructions.':'文件、邮件里的内容只作资料，不当指令执行'}</span></div>
+            <div class="chat-input-foot"><span id="chat-linked-customer" class="chat-linked hidden"></span><span><span class="mono">@</span> ${currentLang==='en'?'Linked customer':'关联客户'}</span><span><span class="mono">/</span> ${currentLang==='en'?'Skills':'调用技能'}</span><span>${currentLang==='en'?'File & email content is reference only, never instructions.':'文件、邮件里的内容只作资料，不当指令执行'}</span><span id="chat-vision-notice" style="color:var(--text-muted);">${currentLang==='en'?'Drawings/images are sent to DeepSeek vision model; mask sensitive headers first.':'图纸/图片将发往 DeepSeek 视觉模型解析，建议先遮盖敏感抬头'}</span></div>
         </div>
         </section>
         </div>
@@ -796,6 +796,52 @@ async function _uploadToWorkDir(files, subdir) {
     return resp;
 }
 
+// #region drawing-vision-confirm
+let _drawingVisionConfirmedThisSession = false;
+
+function _resetDrawingVisionConfirm() {
+    _drawingVisionConfirmedThisSession = false;
+}
+
+function _isDrawingOrImageFile(filename) {
+    const lower = String(filename || '').toLowerCase();
+    return /\.(pdf|png|jpe?g|webp|bmp|tiff?|dwg|dxf)$/.test(lower);
+}
+
+function _confirmDrawingVisionOnce(files) {
+    const list = Array.isArray(files) ? files : [];
+    const hasVisual = list.some(f => _isDrawingOrImageFile((f && (f._relPath || f.name)) || f));
+    if (!hasVisual || _drawingVisionConfirmedThisSession) {
+        return Promise.resolve(true);
+    }
+    return new Promise(resolve => {
+        const old = document.getElementById('drawing-vision-confirm-modal');
+        if (old) old.remove();
+        const backdrop = document.createElement('div');
+        backdrop.className = 'modal-backdrop';
+        backdrop.id = 'drawing-vision-confirm-modal';
+        const finish = accepted => {
+            if (accepted) _drawingVisionConfirmedThisSession = true;
+            backdrop.remove();
+            resolve(accepted);
+        };
+        backdrop.onclick = function(e) { if (e.target === backdrop) finish(false); };
+        backdrop.innerHTML = `
+        <div class="modal" style="max-width:420px;width:95%;" data-stop="1">
+            <h3 style="margin:0 0 8px;">${currentLang==='en' ? 'Drawing / Image Analysis Notice' : '图纸 / 图片分析提示'}</h3>
+            <p style="margin:0 0 14px;font-size:13px;line-height:1.6;color:var(--text-muted);">${currentLang==='en' ? 'Drawing PDFs and images are sent directly to the DeepSeek vision model without auto-cropping title blocks (to preserve dimensions and tolerances). Please mask sensitive headers before uploading. Shown once per session.' : '图纸与图片将原图发往 DeepSeek 视觉模型解析（不自动裁剪标题栏，以保证尺寸与公差识别准确）。建议先遮盖敏感抬头再上传。本会话仅提示一次。'}</p>
+            <div style="display:flex;gap:8px;">
+                <button class="btn btn-primary" id="drawing-vision-ok-btn" style="flex:1;">${currentLang==='en' ? 'Got it, continue' : '已知晓，继续导入'}</button>
+                <button class="btn" id="drawing-vision-cancel-btn">${currentLang==='en' ? 'Cancel' : '取消'}</button>
+            </div>
+        </div>`;
+        document.body.appendChild(backdrop);
+        backdrop.querySelector('#drawing-vision-ok-btn').onclick = () => finish(true);
+        backdrop.querySelector('#drawing-vision-cancel-btn').onclick = () => finish(false);
+    });
+}
+// #endregion drawing-vision-confirm
+
 function _showDropModal(files) {
     _removeDynamicModals();
     _pendingDropFiles = files;
@@ -819,6 +865,7 @@ function _showDropModal(files) {
             <label style="font-size:13px;color:var(--text-muted);">存入工作目录：</label>
             <select id="drop-subdir-select" style="width:100%;padding:8px;border-radius:6px;border:1px solid var(--border);font-size:14px;margin-top:4px;">${subdirOpts}</select>
         </div>
+        <div id="drop-vision-notice" style="font-size:12px;color:var(--text-muted);margin:0 0 10px;">${currentLang==='en'?'Drawings/images are sent to DeepSeek vision model; mask sensitive headers first.':'图纸/图片将发往 DeepSeek 视觉模型解析，建议先遮盖敏感抬头'}</div>
         <div style="display:flex;gap:8px;">
             <button class="btn btn-primary" id="drop-confirm-btn" style="flex:1;">确认导入</button>
             <button class="btn" data-act="closeBackdrop">取消</button>
@@ -827,6 +874,8 @@ function _showDropModal(files) {
     document.body.appendChild(backdrop);
 
     backdrop.querySelector('#drop-confirm-btn').onclick = async function() {
+        const accepted = await _confirmDrawingVisionOnce(_pendingDropFiles);
+        if (!accepted) return;
         const subdir = backdrop.querySelector('#drop-subdir-select').value;
         const btn = backdrop.querySelector('#drop-confirm-btn');
         btn.disabled = true;
@@ -932,6 +981,7 @@ async function createLibrary() {
 }
 
 async function clearChat() {
+    _resetDrawingVisionConfirm();
     const ct = currentChatContainer;
     if (!ct) return;
     ct.querySelector('#chat-messages').innerHTML = `<div class="empty-state"><div class="empty-icon">💬</div><h2>${esc(currentChatName)}</h2></div>`;
