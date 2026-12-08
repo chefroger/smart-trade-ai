@@ -11,10 +11,12 @@ partial=true，让后续轮次知道这不是最终结论。
 from __future__ import annotations
 
 import json
+import re
 import threading
 from pathlib import Path
 from typing import Any
 
+from trade.pii_redact import redact_pii
 from trade.privacy_terms import GIFT_TERMS_CJK, contains_family_terms
 
 # 单次请求最多记录的工具调用数（防止长任务把内存撑大）
@@ -194,15 +196,38 @@ class CompletedToolTracker:
         with self._lock:
             return [dict(item) for item in self._completed]
 
-    def transcript(self) -> str:
-        """给总结调用用的工具结果清单（有长度上限）。"""
+    def transcript(self, query: str = "") -> str:
+        """给总结调用用的工具结果清单（有长度上限，按问题相关性筛选并脱敏）。
+
+        当 query 非空且已完成工具调用超过 3 条时，优先只附与当前问题直接相关的条目；
+        若关键词零命中则回退保留最近 3 条（避免误杀导致无法总结）。
+        """
         items = self.snapshot()
+        if query and len(items) > 3:
+            # 提取中文词段、英文词或数字型号作为相关性词项
+            tokens = [
+                t.lower()
+                for t in re.findall(r"[A-Za-z0-9_-]{3,}|[\u4e00-\u9fff]{2,}", query)
+                if t.lower() not in {"帮我", "一下", "什么", "怎么", "请问", "可以", "这个", "那个"}
+            ]
+            if tokens:
+                relevant = [
+                    it for it in items
+                    if any(
+                        tok in f"{it.get('detail', '')} {it.get('preview', '')}".lower()
+                        for tok in tokens
+                    )
+                ]
+                # 命中相关结果时仅附相关项；零命中时兜底保留最近 3 条
+                items = relevant if relevant else items[-3:]
+
         lines: list[str] = []
         used = 0
         for idx, item in enumerate(items, 1):
             label = TOOL_LABELS.get(item["name"], item["name"])
-            detail = f"（{item['detail']}）" if item["detail"] else ""
-            line = f"{idx}. {label}{detail}: {item['preview']}"
+            detail = f"（{redact_pii(item['detail'])}）" if item["detail"] else ""
+            safe_prev = redact_pii(_safe_preview(item["preview"]))
+            line = f"{idx}. {label}{detail}: {safe_prev}"
             if used + len(line) > _TRANSCRIPT_CHARS:
                 lines.append(f"…（其余 {len(items) - idx + 1} 条结果已省略）")
                 break
@@ -283,5 +308,5 @@ def build_summary_prompt(query: str, tools: CompletedToolTracker) -> str:
         "- 信息不足时如实说明还缺什么，不要用常识补全；\n"
         "- 分点作答，简洁，与用户提问的语言一致。\n\n"
         f"用户问题：{query}\n\n"
-        f"已完成工具结果：\n{tools.transcript()}"
+        f"已完成工具结果：\n{tools.transcript(query=query)}"
     )

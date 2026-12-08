@@ -1611,21 +1611,34 @@ def health_audit(company_id: int) -> dict:
 
 # ── AI 客户简报 ───────────────────────────────────────────────────────────────
 
-def build_briefing(customer_id: int, *, company_id: int) -> str:
+def build_briefing(
+    customer_id: int,
+    *,
+    company_id: int,
+    include_contact: bool = True,
+) -> str:
     """为指定客户组装 AI 可读的简报上下文。
 
     简报结构（5 段式）：
       1. 客户身份（名称、国家、等级、职位、买家类型、主营品类）
-      2. 联系方式（email、电话、社媒）
-      3. 历史互动（跟进备注、最近接触时间）
+      2. 联系方式（include_contact=True 时含邮箱/电话/社媒/地址；否则仅保留联系人姓名并附防幻觉提示）
+      3. 历史互动（跟进备注经 PII 脱敏与 800 字头尾保留、最近接触时间）
       4. 关联订单（最近 5 笔，含状态/金额/日期）
       5. 数据完整度提示（低于 60% 时列出缺失字段）
+
+    Args:
+        customer_id: 客户 ID。
+        company_id: 公司 ID。
+        include_contact: 是否注入邮箱、电话、社媒、地址等联系方式。
 
     Returns:
         格式化的 markdown 文本块，供 helpers.build_query() 注入。
     """
+    from trade.pii_redact import trim_followup_note
+
     cust = get(customer_id, company_id=company_id)
     if not cust:
+        # 客户不存在或不属于该公司，返回空简报
         return ""
 
     extra1 = _json_load(cust.get("extra1", "{}"))
@@ -1648,28 +1661,39 @@ def build_briefing(customer_id: int, *, company_id: int) -> str:
     if identity_parts:
         lines.append("**客户身份**：" + "，".join(identity_parts))
 
-    # 2. 联系方式
+    # 2. 联系方式（默认剥离强 PII，命中外联/单据词表时由调用方传 include_contact=True 补回）
     contact_parts = []
     contact_name = (cust.get("contact") or "").strip()
-    email = (extra2.get("email") or "").strip()
-    phone = (extra2.get("phone") or "").strip()
-    whatsapp = (extra2.get("whatsapp") or "").strip()
-    wechat = (extra2.get("wechat") or "").strip()
-    linkedin = (extra1.get("linkedin_url") or "").strip()
     if contact_name:
+        # 联系人姓名属于基础业务事实，始终保留以便正确称呼
         contact_parts.append(f"联系人: {contact_name}")
-    if email:
-        contact_parts.append(f"邮箱: {email}")
-    if phone:
-        contact_parts.append(f"电话: {phone}")
-    if whatsapp:
-        contact_parts.append(f"WhatsApp: {whatsapp}")
-    if wechat:
-        contact_parts.append(f"微信: {wechat}")
-    if linkedin:
-        contact_parts.append(f"LinkedIn: {linkedin}")
+
+    if include_contact:
+        # 命中外联/单据场景，注入完整联系方式与地址
+        email = (extra2.get("email") or "").strip()
+        phone = (extra2.get("phone") or "").strip()
+        whatsapp = (extra2.get("whatsapp") or "").strip()
+        wechat = (extra2.get("wechat") or "").strip()
+        linkedin = (extra1.get("linkedin_url") or "").strip()
+        address = (extra1.get("address") or extra2.get("address") or "").strip()
+        if email:
+            contact_parts.append(f"邮箱: {email}")
+        if phone:
+            contact_parts.append(f"电话: {phone}")
+        if whatsapp:
+            contact_parts.append(f"WhatsApp: {whatsapp}")
+        if wechat:
+            contact_parts.append(f"微信: {wechat}")
+        if linkedin:
+            contact_parts.append(f"LinkedIn: {linkedin}")
+        if address:
+            contact_parts.append(f"地址: {address}")
+
     if contact_parts:
         lines.append("**联系方式**：" + "，".join(contact_parts))
+    if not include_contact:
+        # 未注入联系方式时附加防幻觉提示（3.3 核查确认无 database/contacts 查询工具）
+        lines.append("（联系方式默认未附；如任务确实需要联系方式，留空或问用户，严禁编造。）")
 
     # 2b. 其他联系人（contacts 表；缺表静默省略，不挡聊天）
     try:
@@ -1680,7 +1704,8 @@ def build_briefing(customer_id: int, *, company_id: int) -> str:
         for p in extras:
             bit = (p.get("name") or "").strip() or "未命名"
             role = (p.get("title") or p.get("function") or "").strip()
-            em = (p.get("email") or "").strip()
+            # 仅当允许注入联系方式时附带其他联系人邮箱，避免侧漏
+            em = (p.get("email") or "").strip() if include_contact else ""
             detail = "/".join(x for x in (bit, role, em) if x)
             if detail:
                 other_bits.append(detail)
@@ -1689,9 +1714,9 @@ def build_briefing(customer_id: int, *, company_id: int) -> str:
     except Exception:
         pass
 
-    # 3. 历史互动
-    note = (cust.get("note") or "").strip()
-    follow_up = (extra2.get("follow_up_note") or "").strip()
+    # 3. 历史互动（备注经统一 PII 正则清洗 + 800 字头尾保留）
+    note = trim_followup_note(cust.get("note") or "")
+    follow_up = trim_followup_note(extra2.get("follow_up_note") or "")
     last_contact = (extra2.get("last_contact_at") or "").strip()
     if note:
         lines.append(f"**备注/跟进记录**：{note}")

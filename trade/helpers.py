@@ -810,11 +810,16 @@ def build_query(
         if brand_safety:
             system_prompt += f"\n\n{brand_safety}"
 
-    # 2. Customer context — AI 客户简报（身份 + 联系方式 + 历史 + 订单 + 数据完整度）
+    # 2. Customer context — AI 客户简报（默认剥离强 PII 联系方式，命中外联/单据词表时补回）
+    from trade.pii_redact import redact_pii, should_inject_contact
+
     customer_context = ""
     # 背调外部对象时不注入本公司客户简报/订单（与本公司的业务上下文无关）
     if customer_id and not is_osint:
-        briefing = _cust.build_briefing(customer_id, company_id=company_id)
+        include_contact = should_inject_contact(query)
+        briefing = _cust.build_briefing(
+            customer_id, company_id=company_id, include_contact=include_contact
+        )
         if briefing:
             customer_context = briefing
         # 追加关联文档库信息
@@ -959,12 +964,13 @@ def build_query(
             )
 
     # 8. Assemble final user message：system → 客户 → 订单 → 文档库 → 公司记忆 → 历史 → 查询
+    # 记忆块与历史块仅做低误伤的强 PII 清洗，保持既有条数与字数上限不变（防多轮失忆）
     final_prompt = system_prompt + customer_context + order_context + doc_context
     if company_memory_block:
-        # 注入公司专属 MEMORY.md 中未与最近历史重复的跨会话/导入记忆
-        final_prompt = f"{final_prompt}\n\n{company_memory_block}"
+        # 注入公司专属 MEMORY.md 中未与最近历史重复的跨会话/导入记忆（经强 PII 清洗）
+        final_prompt = f"{final_prompt}\n\n{redact_pii(company_memory_block)}"
     if history_block:
-        # 有历史时才注入，避免多余空行
-        final_prompt = f"{final_prompt}\n\n{history_block}"
+        # 有历史时才注入，避免多余空行（经强 PII 清洗）
+        final_prompt = f"{final_prompt}\n\n{redact_pii(history_block)}"
 
     return f"{final_prompt}\n\n{augmented_query}", skill_system_hint
