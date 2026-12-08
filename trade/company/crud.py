@@ -19,17 +19,28 @@ from trade.database import get_connection
 # ── 模块级常量 ────────────────────────────────────────────────────────────────
 
 # Trade 用户数据目录
-# 优先级: TRADE_HOME 环境变量 > Windows %LOCALAPPDATA% > ~/.trade/
-_TRADE_HOME_RAW = os.environ.get("TRADE_HOME", "").strip()
-if _TRADE_HOME_RAW:
-    TRADE_HOME = Path(_TRADE_HOME_RAW)  # 显式设置，直接使用
-elif os.name == "nt":
-    _local_appdata = os.environ.get(
-        "LOCALAPPDATA", str(Path.home() / "AppData" / "Local")
-    )
-    TRADE_HOME = Path(_local_appdata) / "trade"
-else:
-    TRADE_HOME = Path.home() / ".trade"  # macOS / Linux 默认路径
+# 优先级: TRADE_HOME 环境变量 > 当前默认根（Windows %LOCALAPPDATA%\trade）> pointer/旧候选（%USERPROFILE%\.trade）
+def get_trade_home() -> Path:
+    """动态解析 Trade 用户数据根目录（支持启动时就地认回旧数据目录）。"""
+    raw = os.environ.get("TRADE_HOME", "").strip()
+    if raw:
+        # 显式设置了 TRADE_HOME 环境变量（含启动就地认回写入的进程内变量），直接使用
+        return Path(raw)
+    try:
+        from trade.post_install.win_setup import resolve_and_adopt_trade_home
+
+        return resolve_and_adopt_trade_home(apply_env=False)
+    except Exception:
+        # fail-open 回退到平台默认路径
+        if os.name == "nt":
+            local_appdata = os.environ.get(
+                "LOCALAPPDATA", str(Path.home() / "AppData" / "Local")
+            )
+            return Path(local_appdata) / "trade"
+        return Path.home() / ".trade"
+
+
+TRADE_HOME = get_trade_home()
 
 
 # ── 数据库辅助函数 ────────────────────────────────────────────────────────────

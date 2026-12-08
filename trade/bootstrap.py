@@ -1673,6 +1673,14 @@ def setup():
     _disable_hermes_lazy_installs()
     _mark_trade_host()
 
+    # 第 0.5 步：就地认回旧数据目录（幂等、fail-open，打包态 exe 与终端安装均须执行）
+    try:
+        from trade.post_install.win_setup import resolve_and_adopt_trade_home
+
+        resolve_and_adopt_trade_home(apply_env=True)
+    except Exception:
+        pass  # 随时可用 > 一切，探测失败绝不阻断启动
+
     # 第 1 步：架构检查在路径准备之前 —— 它不需要 Hermes，而架构不符时后面全是白跑
     if not check_native_architecture():
         sys.exit(1)

@@ -188,14 +188,15 @@ begin
   WriteKeysToHermesDir(AddBackslash(GetEnv('USERPROFILE')) + '.hermes', DeepSeekKey, TavilyKey);
 end;
 
-// 卸载后默认完整保留用户数据目录（~/.trade、%LOCALAPPDATA%\trade\data、~/.hermes、%LOCALAPPDATA%\hermes）。
-// 仅在非静默卸载、且用户于二次确认框中明确点击「是」时才删除用户数据；默认按钮为「否（保留）」。
+// 卸载后默认完整保留用户数据目录（~/.trade、%LOCALAPPDATA%\trade、~/.hermes、%LOCALAPPDATA%\hermes）。
+// 仅在非静默卸载、且用户于二次确认框中明确点击「是」时才删除全部用户数据（含 trade.db、license.json、公司目录与 Hermes 配置）；
+// 默认按钮为「否（保留）」。
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   UserProfileDir: String;
   LocalAppDataDir: String;
   TradeDotDir: String;
-  TradeLocalDataDir: String;
+  TradeLocalDir: String;
   HermesDotDir: String;
   HermesLocalDir: String;
   HasAnyData: Boolean;
@@ -212,21 +213,22 @@ begin
   LocalAppDataDir := ExpandConstant('{localappdata}');
 
   TradeDotDir := AddBackslash(UserProfileDir) + '.trade';
-  TradeLocalDataDir := AddBackslash(LocalAppDataDir) + 'trade\data';
+  // 指向 %LOCALAPPDATA%\trade 整根，避免漏删 data\ 兄弟位置的公司目录 {slug}\
+  TradeLocalDir := AddBackslash(LocalAppDataDir) + 'trade';
   HermesDotDir := AddBackslash(UserProfileDir) + '.hermes';
   HermesLocalDir := AddBackslash(LocalAppDataDir) + 'hermes';
 
   HasAnyData :=
-    DirExists(TradeDotDir) or DirExists(TradeLocalDataDir) or
+    DirExists(TradeDotDir) or DirExists(TradeLocalDir) or
     DirExists(HermesDotDir) or DirExists(HermesLocalDir);
 
   if not HasAnyData then
     Exit;
 
   PromptText :=
-    '卸载程序已默认保留您的客户数据、聊天记忆与模型配置：' + #13#10 +
+    '卸载程序已默认保留您的客户数据、公司目录、聊天记忆与模型配置：' + #13#10 +
     '  - ' + TradeDotDir + #13#10 +
-    '  - ' + TradeLocalDataDir + #13#10 +
+    '  - ' + TradeLocalDir + #13#10 +
     '  - ' + HermesDotDir + #13#10 +
     '  - ' + HermesLocalDir + #13#10 + #13#10 +
     '是否要一并删除上述全部个人数据？（推荐选「否」以保留数据，重装或升级后可直接继续使用）';
@@ -234,7 +236,7 @@ begin
   if MsgBox(PromptText, mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
   begin
     if DirExists(TradeDotDir) then DelTree(TradeDotDir, True, True, True);
-    if DirExists(TradeLocalDataDir) then DelTree(TradeLocalDataDir, True, True, True);
+    if DirExists(TradeLocalDir) then DelTree(TradeLocalDir, True, True, True);
     if DirExists(HermesDotDir) then DelTree(HermesDotDir, True, True, True);
     if DirExists(HermesLocalDir) then DelTree(HermesLocalDir, True, True, True);
   end;

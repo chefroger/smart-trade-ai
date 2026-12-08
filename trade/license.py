@@ -267,7 +267,7 @@ _LICENSE_FILE: Path | None = None
 
 
 def _license_file_path() -> Path:
-    """返回 license JSON 文件的路径：~/.trade/data/license.json"""
+    """返回 license JSON 文件的路径：TRADE_HOME/data/license.json（支持旧数据就地认回）。"""
     global _LICENSE_FILE
     if _LICENSE_FILE is not None:
         return _LICENSE_FILE
@@ -275,11 +275,18 @@ def _license_file_path() -> Path:
     val = os.environ.get("TRADE_HOME", "").strip()
     if val:
         base = Path(val)
-    elif os.name == "nt":
-        local = os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))
-        base = Path(local) / "trade"
     else:
-        base = Path.home() / ".trade"
+        try:
+            from trade.post_install.win_setup import resolve_and_adopt_trade_home
+
+            base = resolve_and_adopt_trade_home(apply_env=False)
+        except Exception:
+            # fail-open 回退平台默认路径
+            if os.name == "nt":
+                local = os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))
+                base = Path(local) / "trade"
+            else:
+                base = Path.home() / ".trade"
     _LICENSE_FILE = base / "data" / "license.json"
     return _LICENSE_FILE
 

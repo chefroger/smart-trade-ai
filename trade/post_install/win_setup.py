@@ -28,14 +28,191 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import sys
 from pathlib import Path
 
+_log = logging.getLogger(__name__)
+
 TASK_NAME = "SmartTradeAI"
 # 文档里的手动方案用的注册表项名。检测到就清掉，避免和计划任务双重启动。
 LEGACY_RUN_VALUE = "TradeAutoStart"
+# 就地认回旧数据根的 pointer 文件名（保存在当前默认根下，纯 UTF-8 单行路径）
+DATA_ROOT_POINTER_NAME = "data-root.txt"
+# TRADE_HOME 下的非公司系统子目录名（用于判断是否存在公司目录 {slug}/）
+_NON_COMPANY_DIR_NAMES = frozenset({
+    "data",
+    "app",
+    "backups",
+    "logs",
+    "log",
+    "venv",
+    ".venv",
+    "cache",
+    "tmp",
+    "temp",
+    "hermes",
+    "foreign-trade-assistant",
+    "__pycache__",
+})
+
+
+# ── 旧数据就地认回（方式 A：就地认，不搬文件，fail-open） ────────────────────
+
+
+def has_trade_data(root: Path) -> bool:
+    """判定指定目录是否包含 Trade 业务数据。
+
+    判定标准（命中任一即算有数据）：
+      1. 存在 data/trade.db；
+      2. 存在 data/license.json；
+      3. 存在任意公司目录 {slug}/（非隐藏、非系统保留目录名）。
+
+    任何文件系统读取异常（权限拒绝、损坏挂载点等）一律 fail-open 返回 False 并记日志。
+    """
+    try:
+        if not root.is_dir():
+            # 目录不存在，无数据
+            return False
+        if (root / "data" / "trade.db").is_file():
+            # 命中业务数据库
+            return True
+        if (root / "data" / "license.json").is_file():
+            # 命中许可证文件
+            return True
+        for child in root.iterdir():
+            if not child.is_dir():
+                continue
+            name = child.name
+            if name.startswith(".") or name.lower() in _NON_COMPANY_DIR_NAMES:
+                # 跳过隐藏目录与系统保留目录（data/app/backups/venv 等）
+                continue
+            return True
+    except Exception as exc:  # noqa: BLE001 — fail-open，目录损坏/不可读绝不阻断启动
+        _log.warning("探测数据目录失败（已降级跳过）%s: %s", root, exc)
+    return False
+
+
+def _default_trade_root() -> Path:
+    """返回当前平台默认数据根（不看 TRADE_HOME 环境变量）。"""
+    if _is_windows():
+        local = os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))
+        return Path(local) / "trade"
+    return Path.home() / ".trade"
+
+
+def _legacy_trade_candidates(default_root: Path) -> list[Path]:
+    """返回当前平台历史上真实存在过的旧数据根候选列表。
+
+    Windows 历史落点为 %USERPROFILE%\\.trade；非 Windows 默认即 ~/.trade，无额外旧候选。
+    """
+    if not _is_windows():
+        return []
+    user_profile = os.environ.get("USERPROFILE", "").strip()
+    legacy = Path(user_profile) / ".trade" if user_profile else Path.home() / ".trade"
+    try:
+        if legacy.resolve() == default_root.resolve():
+            # 候选与当前默认根相同则跳过
+            return []
+    except OSError:
+        if str(legacy).lower() == str(default_root).lower():
+            return []
+    return [legacy]
+
+
+def _apply_adopted_root_to_process(adopted: Path) -> None:
+    """仅在当前进程内生效已认回的数据根（不改系统/用户环境变量，不写注册表）。"""
+    os.environ["TRADE_HOME"] = str(adopted)
+    # 同步已导入的 crud.TRADE_HOME 常量，保持全进程一致
+    crud_mod = sys.modules.get("trade.company.crud")
+    if crud_mod is not None:
+        crud_mod.TRADE_HOME = adopted
+
+
+def resolve_and_adopt_trade_home(
+    *,
+    apply_env: bool = True,
+    default_root: Path | None = None,
+    legacy_candidates: list[Path] | None = None,
+) -> Path:
+    """探测并就地认回旧数据根（幂等、跨重启、fail-open）。
+
+    探测顺序：
+      1. TRADE_HOME 环境变量（显式指定时直接采用，不探测、不打扰）；
+      2. 当前默认根（Windows %LOCALAPPDATA%\\trade，非 Windows ~/.trade）；
+      3. pointer 文件（当前默认根下的 data-root.txt，损坏/失效则自动回退重新探测）；
+      4. 旧候选（Windows %USERPROFILE%\\.trade）。
+
+    两处都有数据时不自动合并，优先使用当前根并写 warning 日志；
+    任何一步失败都 fail-open，绝不抛异常阻断程序启动。
+    """
+    env_val = os.environ.get("TRADE_HOME", "").strip()
+    if env_val:
+        # 显式设置了 TRADE_HOME 环境变量，直接使用，不探测不覆盖
+        return Path(env_val)
+
+    try:
+        curr = default_root if default_root is not None else _default_trade_root()
+        candidates = (
+            list(legacy_candidates)
+            if legacy_candidates is not None
+            else _legacy_trade_candidates(curr)
+        )
+        pointer_file = curr / DATA_ROOT_POINTER_NAME
+
+        # 1. 当前默认根已有数据：直接使用；若旧候选也有数据，只记日志不自动合并
+        if has_trade_data(curr):
+            for cand in candidates:
+                if has_trade_data(cand):
+                    _log.warning(
+                        "检测到当前数据目录 (%s) 与旧数据目录 (%s) 均存在数据；"
+                        "优先使用当前目录，不自动合并。",
+                        curr,
+                        cand,
+                    )
+            if pointer_file.is_file():
+                try:
+                    pointer_file.unlink()
+                except OSError:
+                    pass
+            return curr
+
+        # 2. 当前默认根无数据：优先检查跨重启 pointer 文件
+        if pointer_file.is_file():
+            try:
+                raw_target = pointer_file.read_text(encoding="utf-8").strip()
+                if raw_target:
+                    pointed = Path(raw_target)
+                    if pointed != curr and has_trade_data(pointed):
+                        if apply_env:
+                            _apply_adopted_root_to_process(pointed)
+                        return pointed
+                _log.warning(
+                    "数据根 pointer 文件无效或目标无数据（%s），将按探测顺序重新查找。",
+                    pointer_file,
+                )
+            except Exception as exc:  # noqa: BLE001 — pointer 损坏时自愈重探
+                _log.warning("读取数据根 pointer 文件失败（%s）：%s，将重新探测。", pointer_file, exc)
+
+        # 3. 按探测顺序查找旧候选，找到即就地认回并写 pointer（不搬文件）
+        for cand in candidates:
+            if has_trade_data(cand):
+                try:
+                    curr.mkdir(parents=True, exist_ok=True)
+                    pointer_file.write_text(str(cand), encoding="utf-8")
+                except Exception as exc:  # noqa: BLE001 — pointer 写盘失败不阻断就地认回
+                    _log.warning("写入数据根 pointer 文件失败（%s）：%s", pointer_file, exc)
+                _log.info("就地认回旧数据目录：%s（未搬迁文件）", cand)
+                if apply_env:
+                    _apply_adopted_root_to_process(cand)
+                return cand
+
+        return curr
+    except Exception as exc:  # noqa: BLE001 — 终极 fail-open 兜底，程序必须照常启动
+        _log.warning("旧数据目录探测异常（已降级使用默认目录）：%s", exc)
+        return default_root if default_root is not None else _default_trade_root()
 
 
 # ── 纯逻辑（可测，不碰系统） ──────────────────────────────────────────────
@@ -392,7 +569,7 @@ def remove_legacy_run_entry() -> str:
 
 
 def ensure_windows_setup(trade_dir: Path) -> list[str]:
-    """Windows 一站式配置：启动器脚本 → 计划任务 → 桌面快捷方式。
+    """Windows 一站式配置：旧数据就地认回 → 启动器脚本 → 计划任务 → 桌面快捷方式。
 
     幂等：重复调用不会重复建东西，也不会覆盖用户改过的正确配置。
     每一步失败只记一条说明，不抛异常 —— 调用方（服务启动路径）不能因此挂掉。
@@ -401,6 +578,12 @@ def ensure_windows_setup(trade_dir: Path) -> list[str]:
         return []
 
     messages: list[str] = []
+    # 每次启动幂等探测并就地认回旧数据根（fail-open，绝不阻断启动）
+    try:
+        resolve_and_adopt_trade_home(apply_env=True)
+    except Exception as e:
+        messages.append(f"⚠ 旧数据探测跳过：{e}")
+
     try:
         scripts = ensure_launcher_scripts(trade_dir)
     except Exception as e:
