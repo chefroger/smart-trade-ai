@@ -23,7 +23,7 @@ jobs:
   build-windows:
     name: Windows x64 Installer (PyInstaller onedir + Inno Setup)
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
@@ -78,12 +78,68 @@ jobs:
           "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Upload Windows installer artifact
+        id: upload-unsigned-artifact
         uses: actions/upload-artifact@v4
         with:
           name: smart-trade-ai-windows-installer
           path: |
             dist/installer/SmartTradeAI-Setup-*-win64.exe
             dist/installer/build-metrics.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Submit signing request (test certificate)
+        if: ${{ !inputs.skip_installer }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: 613b95e7-b92d-425c-a251-c6c1b5a8a06d
+          project-slug: smart-trade-ai
+          signing-policy-slug: test-signing
+          artifact-configuration-slug: windows-installer
+          github-artifact-id: ${{ steps.upload-unsigned-artifact.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: signed-installer
+
+      - name: Verify Authenticode signature (test certificate)
+        if: ${{ !inputs.skip_installer }}
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem "signed-installer/SmartTradeAI-Setup-*-win64.exe" | Select-Object -First 1
+          if (-not $exe) { Write-Error "未找到已签名安装包：signed-installer/SmartTradeAI-Setup-*-win64.exe"; exit 1 }
+          $sig = Get-AuthenticodeSignature -FilePath $exe.FullName
+          "Status: $($sig.Status)"
+          "StatusMessage: $($sig.StatusMessage)"
+          "Subject: $($sig.SignerCertificate.Subject)"
+          "Issuer: $($sig.SignerCertificate.Issuer)"
+          if (-not $sig.SignerCertificate) { Write-Error "未签名：SignerCertificate 为空"; exit 1 }
+          if ($sig.Status -in @('NotSigned', 'HashMismatch', 'NotTrusted', 'NotSupportedFileFormat')) { Write-Error "签名验证失败：$($sig.Status) - $($sig.StatusMessage)"; exit 1 }
+
+      - name: Append signed SHA-256 to step summary
+        if: ${{ !inputs.skip_installer }}
+        shell: pwsh
+        run: |
+          $signedExe = Get-ChildItem "signed-installer/SmartTradeAI-Setup-*-win64.exe" | Select-Object -First 1
+          $sig = Get-AuthenticodeSignature -FilePath $signedExe.FullName
+          $hash = (Get-FileHash $signedExe.FullName -Algorithm SHA256).Hash.ToLower()
+          @"
+
+          ### SignPath 测试证书签名结果
+
+          - 已签名安装包：``$($signedExe.Name)``
+          - 已签名 SHA-256：``$hash``
+          - 签名者（Subject）：``$($sig.SignerCertificate.Subject)``
+          - 颁发者（Issuer）：``$($sig.SignerCertificate.Issuer)``
+          - 说明：上方 A6 表格中的 SHA-256 为未签名安装包，签名后哈希已变，以本行为准。
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Upload signed Windows installer artifact
+        if: ${{ !inputs.skip_installer }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: smart-trade-ai-windows-installer-signed
+          path: signed-installer/SmartTradeAI-Setup-*-win64.exe
           if-no-files-found: error
           retention-days: 14
 
@@ -94,8 +150,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = if ("${{ github.event_name }}" -eq "release") { "${{ github.ref_name }}" } else { "${{ inputs.release_tag }}" }
-          $m = Get-Content "dist/installer/build-metrics.json" -Raw -Encoding UTF8 | ConvertFrom-Json
-          $exePath = "dist/installer/$($m.installer_exe)"
+          $signedExe = Get-ChildItem "signed-installer/SmartTradeAI-Setup-*-win64.exe" | Select-Object -First 1
+          if (-not $signedExe) { Write-Error "未找到已签名安装包，中止上传 Release"; exit 1 }
           $shaFile = "dist/installer/SHA256SUMS.txt"
-          "$($m.installer_sha256)  $($m.installer_exe)" | Set-Content -Path $shaFile -Encoding UTF8
-          gh release upload $tag $exePath $shaFile --clobber
+          $hash = (Get-FileHash $signedExe.FullName -Algorithm SHA256).Hash.ToLower()
+          "$hash  $($signedExe.Name)" | Set-Content -Path $shaFile -Encoding UTF8
+          gh release upload $tag $signedExe.FullName $shaFile --clobber
