@@ -94,6 +94,51 @@ class TestCleanEmailBody:
         assert "TAIL_REQ_IP65" in cleaned
         assert len(cleaned) <= 2000
 
+    def test_from_addr_injected_when_signature_has_no_email_and_quote_stripped(self):
+        """Q8 补丁：签名档无邮箱且引用链被剥离时，从邮件元数据 from_addr 补齐结构化邮箱。"""
+        raw = (
+            "Hello team, please quote 5000 pcs IP65 4000K LED fixtures.\n\n"
+            "Best regards,\n"
+            "John Smith\n"
+            "Purchasing Manager\n"
+            "ABC Imports LLC\n"
+            "Tel: +1-212-555-0147\n"
+            "On Nov 10, 2026 John Smith <john.smith@example.com> wrote:\n"
+            "> Old quoted thread content\n"
+        )
+        cleaned = clean_email_body(raw, from_addr="john.smith@example.com")
+        assert "[发件人签名档身份信息]" in cleaned
+        assert "- 邮箱: john.smith@example.com" in cleaned
+        assert "ABC Imports LLC" in cleaned
+        assert "Old quoted thread content" not in cleaned
+
+        # 无 from_addr 且签名档无邮箱时，不编造邮箱
+        cleaned_no_from = clean_email_body(raw, from_addr="")
+        assert "john.smith@example.com" not in cleaned_no_from
+        assert "Old quoted thread content" not in cleaned_no_from
+
+    def test_collect_email_sources_passes_from_addr(self):
+        """验证 _collect_email_sources 把 emails.from_addr 传入结构化身份块。"""
+        from trade.profile import _collect_email_sources
+
+        fake_emails = [
+            {
+                "id": 1,
+                "from_addr": "John Smith <john.smith@example.com>",
+                "subject": "LED Inquiry",
+                "body_text": (
+                    "We need MOQ 5000 pcs IP65 4000K.\n\n"
+                    "Best regards,\nJohn Smith\nABC Imports LLC\n"
+                ),
+                "received_at": "2026-12-07 10:00:00",
+            }
+        ]
+        with patch("trade.mailbox_store.list_customer_emails", return_value=fake_emails):
+            sources = _collect_email_sources(customer_id=1, company_id=1, limit=10)
+        assert len(sources) == 1
+        assert "- 邮箱: john.smith@example.com" in sources[0]["text"]
+        assert "ABC Imports LLC" in sources[0]["text"]
+
 
 # ==== 2. 路径 2：文档抽取脱敏 ====
 

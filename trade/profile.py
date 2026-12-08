@@ -1309,24 +1309,37 @@ def _extract_signature_identity(sig_lines: list[str]) -> list[str]:
     return fields
 
 
-def clean_email_body(body: str, *, max_chars: int = 2000) -> str:
+def clean_email_body(
+    body: str,
+    *,
+    max_chars: int = 2000,
+    from_addr: str = "",
+) -> str:
     """清洗客户画像取材用的邮件正文。
 
     处理顺序（答案准确性优先于保密）：
     1. 截断引用回复链（-----Original Message-----、On ... wrote: 等）与所有 > 开头引用行；
     2. 拆分尾部签名档：剥离法律免责声明与装饰线，将公司名/联系人/职位/邮箱/电话/传真/地址/网站
        作为结构化身份字段保留，避免模型因丢失发件人身份而无法确认客户归属；
-    3. 清洗后的纯正文截断至 max_chars（默认 2000 字），签名档结构化身份块独立附在末尾不挤占正文配额。
+    3. 将邮件元数据 from_addr 作为发件人邮箱并入结构化身份块（去重；不从引用链提取）；
+    4. 清洗后的纯正文截断至 max_chars（默认 2000 字），结构化身份块独立附在末尾不挤占正文配额。
 
     Args:
         body: 原始邮件正文。
         max_chars: 清洗后纯正文的最大字数上限。
+        from_addr: 邮件记录的发件人地址（emails.from_addr）。
 
     Returns:
         清洗后的正文与结构化发件人身份信息。
     """
+    sender_raw = (from_addr or "").strip()
+    sender_match = _SIG_EMAIL_RE.search(sender_raw) if sender_raw else None
+    sender_email = sender_match.group(0) if sender_match else sender_raw
+
     if not body:
-        # 空正文直接返回空串
+        # 空正文时若有发件人地址则仅返回结构化邮箱，否则返回空串
+        if sender_email:
+            return f"[发件人签名档身份信息]\n- 邮箱: {sender_email}"
         return ""
 
     raw_lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -1381,8 +1394,13 @@ def clean_email_body(body: str, *, max_chars: int = 2000) -> str:
 
     main_body = main_body[:max_chars].strip()
 
-    # 3. 签名档身份字段结构化附加（独立于 2000 字正文配额，确保归属信息完整）
+    # 3. 签名档身份字段 + 发件人元数据 from_addr 结构化附加（独立于 2000 字正文配额）
     identity_fields = _extract_signature_identity(sig_lines)
+    if sender_email:
+        # 仅当签名档中未出现该邮箱时补充，避免重复；无 from_addr 时不编造
+        already_has = any(sender_email.lower() in f.lower() for f in identity_fields)
+        if not already_has:
+            identity_fields.append(f"邮箱: {sender_email}")
     if identity_fields:
         identity_block = "[发件人签名档身份信息]\n" + "\n".join(
             f"- {item}" for item in identity_fields
@@ -1422,7 +1440,11 @@ def _collect_email_sources(customer_id: int, company_id: int, limit: int) -> lis
         return []
     out = []
     for e in emails:
-        body = clean_email_body(e.get("body_text") or e.get("snippet") or "", max_chars=2000)
+        body = clean_email_body(
+            e.get("body_text") or e.get("snippet") or "",
+            max_chars=2000,
+            from_addr=e.get("from_addr") or "",
+        )
         subj = (e.get("subject") or "").strip()
         text = f"{subj}\n{body}".strip()
         out.append({"id": e["id"], "text": text, "created_at": e.get("received_at")})
