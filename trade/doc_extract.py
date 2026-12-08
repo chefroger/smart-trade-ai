@@ -260,6 +260,91 @@ def parse_document(path: str | Path) -> ParsedDocument:
     return ParsedDocument(target, unsupported=True)
 
 
+# ==== 文档抽取前置脱敏（统一低误伤铁律 + 收款信息例外） ====
+
+_PAYMENT_DOC_FILENAME_RE = re.compile(
+    r"(?:^|[^a-z])(?:pi|proforma|invoice|contract)(?:[^a-z]|$)|形式发票|合同|发票|收款",
+    re.IGNORECASE,
+)
+
+_PAYMENT_DOC_CONTENT_RE = re.compile(
+    r"(?:proforma\s+invoice|swift\s*(?:code)?|beneficiary|bank\s+details|形式发票|收款信息|收款账号|开户行)",
+    re.IGNORECASE,
+)
+
+
+def _should_preserve_bank_account(text: str, filename: str = "") -> bool:
+    """判断当前文档是否属于合同/PI/收款类文档（若是则保留企业银行账号）。"""
+    if filename and _PAYMENT_DOC_FILENAME_RE.search(filename):
+        # 文件名指示为 PI / 发票 / 合同 / 收款单，触发收款信息例外
+        return True
+    if text and _PAYMENT_DOC_CONTENT_RE.search(text[:4000]):
+        # 正文含明确 PI / SWIFT / 收款信息特征，触发收款信息例外
+        return True
+    return False
+
+
+def sanitize_document_text(
+    text: str,
+    *,
+    filename: str = "",
+    preserve_bank_account: bool | None = None,
+) -> str:
+    """对准备发往模型的文档纯文本执行统一低误伤强 PII 脱敏。
+
+    跳过表格按列过滤，仅脱敏高置信度强 PII（邮箱、带标签电话/微信号/证件号、国际区号电话）；
+    HS 码、SKU、PO 号、金额与币种全部保留；PI/合同等收款场景自动保留企业银行账号。
+
+    Args:
+        text: 解析后的文档纯文本。
+        filename: 文档文件名（用于判断是否为 PI/合同收款信息例外）。
+        preserve_bank_account: 显式指定是否保留银行账号；为 None 时自动判定。
+
+    Returns:
+        脱敏后的文档文本。
+    """
+    from trade.pii_redact import redact_pii
+
+    if not text:
+        # 空文本直接返回空串
+        return ""
+
+    preserve = (
+        _should_preserve_bank_account(text, filename)
+        if preserve_bank_account is None
+        else preserve_bank_account
+    )
+    return redact_pii(text, preserve_bank_account=preserve)
+
+
+def sanitize_document_facts(
+    facts: list,
+    *,
+    preserve_bank_account: bool = False,
+) -> list:
+    """对解析出的表格事实列表做低误伤强 PII 脱敏（保留所有列与数值）。
+
+    Args:
+        facts: parse_document 解析出的表格事实列表。
+        preserve_bank_account: 是否保留企业银行账号。
+
+    Returns:
+        脱敏后的事实列表副本。
+    """
+    from trade.pii_redact import redact_pii
+
+    def _clean(obj: Any) -> Any:
+        if isinstance(obj, str):
+            return redact_pii(obj, preserve_bank_account=preserve_bank_account)
+        if isinstance(obj, list):
+            return [_clean(item) for item in obj]
+        if isinstance(obj, dict):
+            return {k: _clean(v) for k, v in obj.items()}
+        return obj
+
+    return [_clean(item) for item in (facts or [])]
+
+
 async def extract_document(
     path: str | Path, *, timeout: float | None = None, company_id: int = 0
 ) -> ExtractionResult:
@@ -282,12 +367,21 @@ async def extract_document(
         return _failed("model_unavailable")
     provider, model, _key = resolved
 
+    filename = Path(path).name
+    preserve_bank = _should_preserve_bank_account(parsed.text, filename)
+    clean_text = sanitize_document_text(
+        parsed.text.strip(), filename=filename, preserve_bank_account=preserve_bank
+    )
+    clean_facts = sanitize_document_facts(
+        parsed.facts[:_MAX_PARSED_FACTS], preserve_bank_account=preserve_bank
+    )
+
     prompt = (
         EXTRACT_PROMPT
         + "\n\n## 文档内容\n\n"
-        + (parsed.text.strip() or "（无文本，仅表格结构）")
+        + (clean_text or "（无文本，仅表格结构）")
         + "\n\n## 解析出的表格事实\n\n"
-        + json.dumps(parsed.facts[:_MAX_PARSED_FACTS], ensure_ascii=False)
+        + json.dumps(clean_facts, ensure_ascii=False)
     )
     messages = [{"role": "user", "content": prompt}]
     try:

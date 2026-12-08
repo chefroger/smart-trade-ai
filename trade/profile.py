@@ -1203,8 +1203,105 @@ async def _call_extract_llm(messages: list, *, provider: str, model: str) -> str
     return _response_text(response)
 
 
+# ==== 邮件正文前置清洗（去引用链、去签名档、强 PII 脱敏、纯正文 2000 字上限） ====
+
+# 引用回复分隔符（命中该行后截断该行及以下全部内容）
+_EMAIL_QUOTE_CUT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^\s*-{2,}\s*Original Message\s*-{2,}\s*$", re.IGNORECASE),
+    re.compile(r"^\s*-{2,}\s*Forwarded message\s*-{2,}\s*$", re.IGNORECASE),
+    re.compile(r"^\s*-{2,}\s*原始邮件\s*-{2,}\s*$"),
+    re.compile(r"^\s*On\s+.+\s+wrote:\s*$", re.IGNORECASE),
+    re.compile(r"^\s*在\s+.+\s+写道[:：]\s*$"),
+    re.compile(r"^\s*From:\s+.+$", re.IGNORECASE),
+)
+
+# 常见邮件签名结束语（独立成行且尾部剩余行数不多时截断签名档）
+_EMAIL_SIGNOFF_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:best|kind|warm|many)?\s*regards"
+    r"|thanks(?:\s*(?:&|and)\s*(?:best\s*)?regards)?"
+    r"|sincerely|cheers|yours\s+(?:sincerely|faithfully|truly)"
+    r"|此致|顺祝商祺|商祺|祝好|敬礼"
+    r")\s*[,，!！.]?\s*$",
+    re.IGNORECASE,
+)
+
+# 标准签名分隔线（-- 或 ___）
+_EMAIL_SIG_DASH_RE = re.compile(r"^\s*(?:--\s*|_{3,}|-{3,})\s*$")
+
+
+def clean_email_body(body: str, *, max_chars: int = 2000) -> str:
+    """清洗客户画像取材用的邮件正文。
+
+    处理顺序：
+    1. 截断引用回复链（-----Original Message-----、On ... wrote: 等）与所有 > 开头引用行；
+    2. 剥离尾部签名档（-- 分隔线或常见落款礼貌语及其后签名信息），若误切导致正文为空则回退；
+    3. 过统一低误伤强 PII 正则（trade.pii_redact.redact_pii）；
+    4. 清洗后的纯正文截断至 max_chars（默认 2000 字），不截丢长询盘后半段需求。
+
+    Args:
+        body: 原始邮件正文。
+        max_chars: 清洗后纯正文的最大字数上限。
+
+    Returns:
+        清洗后的纯正文文本。
+    """
+    from trade.pii_redact import redact_pii
+
+    if not body:
+        # 空正文直接返回空串
+        return ""
+
+    raw_lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+    # 1. 剥离引用回复块与 > 引用行
+    no_quote_lines: list[str] = []
+    for idx, line in enumerate(raw_lines):
+        if line.lstrip().startswith(">"):
+            # 跳过单行 > 引用内容
+            continue
+        # "From: ..." 只在已读到正文且后面紧跟 Sent:/To:/Subject: 时视为引用头，避免误伤正文
+        if _EMAIL_QUOTE_CUT_PATTERNS[-1].match(line):
+            lookahead = "\n".join(raw_lines[idx + 1 : idx + 5])
+            if no_quote_lines and re.search(
+                r"(?im)^\s*(?:Sent|Date|To|Subject|发件人|发送时间|收件人|主题)\s*[:：]",
+                lookahead,
+            ):
+                break
+        elif any(pat.match(line) for pat in _EMAIL_QUOTE_CUT_PATTERNS[:-1]):
+            # 命中明确引用回复分隔行，截断该行及以下全部引用链
+            break
+        no_quote_lines.append(line)
+
+    # 2. 剥离尾部签名档（只在尾部 15 行以内且上方已有实质正文时生效，防误切）
+    kept_lines = list(no_quote_lines)
+    total_lines = len(no_quote_lines)
+    for idx, line in enumerate(no_quote_lines):
+        remaining = total_lines - idx
+        if remaining > 15:
+            # 距离末尾超过 15 行，不按签名档截断，防止切掉长询盘后半段
+            continue
+        if _EMAIL_SIG_DASH_RE.match(line) or _EMAIL_SIGNOFF_RE.match(line):
+            candidate = "\n".join(no_quote_lines[:idx]).strip()
+            if len(candidate) >= 20:
+                # 上方已有完整正文，安全剥离签名档
+                kept_lines = no_quote_lines[:idx]
+                break
+
+    cleaned = "\n".join(kept_lines).strip()
+    if not cleaned:
+        # 兜底：若清洗后意外变空，回退至去引用后的文本
+        cleaned = "\n".join(no_quote_lines).strip()
+
+    # 3. 统一强 PII 正则脱敏 + 4. 纯正文 2000 字上限
+    cleaned = redact_pii(cleaned)
+    return cleaned[:max_chars].strip()
+
+
 def _collect_chat_sources(customer_id: int, company_id: int, limit: int) -> list[dict]:
-    """取材：只取 query。"""
+    """取材：只取 query（经统一强 PII 正则脱敏）。"""
+    from trade.pii_redact import redact_pii
+
     conn = get_connection()
     try:
         rows = conn.execute(
@@ -1215,7 +1312,7 @@ def _collect_chat_sources(customer_id: int, company_id: int, limit: int) -> list
         ).fetchall()
         out = []
         for r in rows:
-            q = (r["query"] or "")[:2000]
+            q = redact_pii((r["query"] or "")[:2000])
             out.append({"id": r["id"], "text": q, "created_at": r["created_at"]})
         return out
     finally:
@@ -1223,7 +1320,9 @@ def _collect_chat_sources(customer_id: int, company_id: int, limit: int) -> list
 
 
 def _collect_email_sources(customer_id: int, company_id: int, limit: int) -> list[dict]:
-    """取材：邮件 subject+body。"""
+    """取材：邮件 subject+body（去引用链与签名档、不发附件、强 PII 脱敏、纯正文 2000 字上限）。"""
+    from trade.pii_redact import redact_pii
+
     try:
         from trade.mailbox_store import list_customer_emails
         emails = list_customer_emails(company_id, customer_id, limit=limit)
@@ -1231,8 +1330,8 @@ def _collect_email_sources(customer_id: int, company_id: int, limit: int) -> lis
         return []
     out = []
     for e in emails:
-        body = (e.get("body_text") or e.get("snippet") or "")[:3000]
-        subj = e.get("subject") or ""
+        body = clean_email_body(e.get("body_text") or e.get("snippet") or "", max_chars=2000)
+        subj = redact_pii(e.get("subject") or "")
         text = f"{subj}\n{body}".strip()
         out.append({"id": e["id"], "text": text, "created_at": e.get("received_at")})
     return out
