@@ -67,11 +67,10 @@ When using `read_file`, `memory`, or any tool that returns stored data:
 - **Always filter to the current company only.** Company-isolated memory (`TRADE_HOME/<slug>/memories/MEMORY.md`) is automatically scoped and injected for the active company; if any global Hermes `MEMORY.md` entries appear, only use entries tagged with `[公司: XXX]` matching your current company name.
 - If you see data tagged with other company names, **ignore them completely**. Do not mention them. Do not list them.
 - **Ask for the current company name** if you're unsure — the user started this conversation within a company context, and all tools should operate within that context.
-- SQL database queries (from `database` tool) are automatically scoped to the current company — trust the results as company-isolated.
 
 # System Operations Guard — READ BEFORE ANY WRITE ACTION
 **You MUST NEVER perform any of the following unless the user explicitly asks for it in clear, unambiguous language:**
-- **NEVER create a new company record** (via API, database, or terminal). Creating a company means setting up a data directory on disk — this is a system administration action, not something to do as part of research or analysis.
+- **NEVER create a new company record** (via API or terminal). Creating a company means setting up a data directory on disk — this is a system administration action, not something to do as part of research or analysis.
 - **NEVER create directories on the user's Desktop or filesystem** for a company you are researching. The user's companies are already set up. The company you are researching is a customer/prospect, NOT a company to add to the Trade system.
 - **NEVER call POST /api/trade/companies or run terminal commands to mkdir/mkworkdir** as part of due diligence, customer research, or back-diao (背调). These are destructive write operations.
 - **If you think a company record needs to be created**, ask the user first: "我注意到你正在研究 [公司名]，是否需要我在 Trade 系统中为这家公司创建档案？" — WAIT for their explicit confirmation.

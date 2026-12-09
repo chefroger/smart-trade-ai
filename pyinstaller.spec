@@ -74,6 +74,10 @@ if _skills_dir.is_dir():
             _skill_md = _skill_d / "SKILL.md"
             if _skill_md.is_file():
                 _datas.append((str(_skill_md), f"skills/{_skill_d.name}"))
+            # 审计 P2-28：配套 references/ 目录一并进包（共约 316 KB），保持与开发态行为一致
+            _refs_dir = _skill_d / "references"
+            if _refs_dir.is_dir():
+                _datas.extend(_collect_tree(_refs_dir, f"skills/{_skill_d.name}/references"))
 
 # 4. .trade-template/ 公司工作目录模板
 _datas.extend(_collect_tree(ROOT / ".trade-template", ".trade-template"))
@@ -87,15 +91,22 @@ _datas.extend(
 )
 
 # 6. 内置裁剪版 Hermes 冻结快照（构建前由 scripts/prepare_hermes_snapshot.py 生成）
+# 审计 P2-34：默认强制要求快照存在，防止静默打出不带 Hermes 的残废包；
+# 仅本地调试显式设置 TRADE_ALLOW_MISSING_HERMES_SNAPSHOT=1 时允许跳过。
 _hermes_snapshot = Path(
     os.environ.get("TRADE_HERMES_SNAPSHOT_DIR", str(ROOT / "build" / "hermes-snapshot"))
 ).resolve()
+_allow_missing_snapshot = (
+    os.environ.get("TRADE_ALLOW_MISSING_HERMES_SNAPSHOT", "").strip().lower()
+    in {"1", "true", "yes"}
+)
 if (_hermes_snapshot / "hermes_cli").is_dir():
     _datas.extend(_collect_tree(_hermes_snapshot, "hermes-agent"))
-elif os.environ.get("TRADE_REQUIRE_HERMES_SNAPSHOT", "").strip().lower() in {"1", "true", "yes"}:
+elif not _allow_missing_snapshot:
     raise SystemExit(
         f"缺少内置 Hermes 快照目录（{_hermes_snapshot}），"
         "请先运行 python scripts/prepare_hermes_snapshot.py --fetch"
+        "（仅本地调试可设 TRADE_ALLOW_MISSING_HERMES_SNAPSHOT=1 跳过）"
     )
 
 # ── Hidden imports ───────────────────────────────────────────────────────

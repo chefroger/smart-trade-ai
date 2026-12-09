@@ -642,14 +642,28 @@ def _local_skills_sync():
             continue
         dst_dir = _hermes_skills / skill_dir.name
         dst = dst_dir / "SKILL.md"
+        skill_changed = False
         src_hash = hashlib.sha256(src.read_bytes()).hexdigest()
-        if dst.is_file():
-            dst_hash = hashlib.sha256(dst.read_bytes()).hexdigest()
-            if src_hash == dst_hash:
-                continue
-        dst_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
-        synced += 1
+        if not dst.is_file() or hashlib.sha256(dst.read_bytes()).hexdigest() != src_hash:
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            skill_changed = True
+        # 审计 P2-28：同步 skill 下的 references/ 配套文件，保持打包态与开发态一致
+        src_refs = skill_dir / "references"
+        if src_refs.is_dir():
+            dst_refs = dst_dir / "references"
+            for ref_file in sorted(src_refs.rglob("*")):
+                if not ref_file.is_file():
+                    continue
+                rel_ref = ref_file.relative_to(src_refs)
+                dst_ref = dst_refs / rel_ref
+                ref_hash = hashlib.sha256(ref_file.read_bytes()).hexdigest()
+                if not dst_ref.is_file() or hashlib.sha256(dst_ref.read_bytes()).hexdigest() != ref_hash:
+                    dst_ref.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(ref_file, dst_ref)
+                    skill_changed = True
+        if skill_changed:
+            synced += 1
 
     if synced > 0:
         # 启动同步也改了 SKILL.md → 清单必须同步更新，否则每天制造“旧清单+新文件”假报警

@@ -303,18 +303,23 @@ def start_upgrade() -> dict[str, Any]:
         snapshot["rejected"] = "当前为独立安装包版本（已内置 Hermes），不支持后台自升级，请通过新版安装包更新。"
         return snapshot
 
-    # 幂等判断必须在**出锁之后**再调 status()：status() 自己也要拿同一把锁，
-    # 而 threading.Lock 不可重入 —— 在锁内调用会把请求线程直接挂死（用户连点两次
-    # 「重试」就会复现）。
+    # 审计 P2-31：把「检查已在运行 → 原子占坑置 CHECKING」收进同一把锁，
+    # 防止并发两次调用同时通过检查并各自拉起升级线程；出锁后再做耗时探测。
     with _lock:
-        already_running = _state["status"] in (CHECKING, UPGRADING)
+        if _state["status"] in (CHECKING, UPGRADING):
+            already_running = True
+        else:
+            already_running = False
+            prev_state = dict(_state)
+            _state["status"] = CHECKING
     if already_running:
         return status()
 
-    # 补救方向不对时**不启动、也不改状态机**：返回当前快照并附上原因，让调用方能分辨。
-    # 改状态机会让界面显示一个根本没在跑的进度，比拒绝更糟。
+    # 补救方向不对时回滚占位状态、不启动：返回当前快照并附上原因，让调用方能分辨。
     reject = _not_applicable_reason()
     if reject:
+        with _lock:
+            _state.update(prev_state)
         _append_log(f"[trade] 未启动 Hermes 升级：{reject}")
         snapshot = status()
         snapshot["rejected"] = reject

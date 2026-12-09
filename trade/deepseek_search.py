@@ -584,25 +584,26 @@ class DeepSeekWebSearchImpl:
         t0 = now_fn()
         deadline = t0 + max(0.0, budget)
 
-        # LinkedIn dork 优先路由至 Tavily（无 Tavily 时降级回 DeepSeek，保证可用性）
+        # LinkedIn dork 优先路由至 Tavily（无 Tavily 或返回空结果时降级回 DeepSeek，审计 P2-32）
         if _is_linkedin_target(query):
             rem = deadline - now_fn()
             tv_res = _fallback_to_tavily_search(
                 query, limit, timeout=rem, http_post=self._http_post
             )
             if tv_res is not None:
-                tv_res.pop("fallback_from", None)
-                tv_res["routed_by"] = "deepseek"
-                tv_res["route_reason"] = "linkedin"
                 tv_items = (tv_res.get("data") or {}).get("web") or []
                 if tv_items:
+                    tv_res.pop("fallback_from", None)
+                    tv_res["routed_by"] = "deepseek"
+                    tv_res["route_reason"] = "linkedin"
                     _record_search_usage_safe(
                         provider="tavily",
                         tool_name="web_search",
                         call_count=1,
                         duration_ms=int((now_fn() - t0) * 1000),
                     )
-                return tv_res
+                    return tv_res
+                logger.info("LinkedIn 路由 Tavily 返回空结果，继续尝试 DeepSeek 后端")
 
         try:
             rem = max(0.0, deadline - now_fn())
@@ -660,6 +661,9 @@ class DeepSeekWebSearchImpl:
                             call_count=1,
                             duration_ms=dur_ms,
                         )
+                        return fb
+                    # 审计 P2-32：DeepSeek 失败且 Tavily 兜底也为空结果时明确标注无命中
+                    fb["note"] = "DeepSeek 搜索异常且 Tavily 备用搜索未返回结果"
                     return fb
             return {
                 "success": False,

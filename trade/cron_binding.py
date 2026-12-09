@@ -18,6 +18,7 @@ import logging
 import os
 import re
 from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -214,6 +215,53 @@ def _current_company_id() -> int | None:
         return None
 
 
+def _active_company_count() -> int:
+    """查询当前活跃公司数量，用于多公司场景下隐藏未绑定归属的历史定时任务。"""
+    try:
+        conn = _conn()
+        try:
+            row = conn.execute("SELECT COUNT(*) FROM companies WHERE is_active = 1").fetchone()
+            return int(row[0] or 1) if row else 1
+        finally:
+            conn.close()
+    except Exception:
+        return 1
+
+
+def filter_cron_list_result(result: Any, company_id: int | None) -> Any:
+    """按公司归属过滤 cronjob_manage(action='list') 的返回体，避免跨公司暴露他司任务（审计 P2-33）。"""
+    if company_id is None:
+        # 未绑定公司上下文（如 Gateway 独立运行）保持放行，不破坏可用性
+        return result
+    company_count = _active_company_count()
+    if isinstance(result, str):
+        try:
+            data = json.loads(result)
+        except (ValueError, TypeError):
+            return result
+        if isinstance(data, dict) and isinstance(data.get("jobs"), list):
+            data["jobs"] = [
+                j for j in data["jobs"]
+                if not isinstance(j, dict)
+                or visible_for_company(
+                    str(j.get("id") or ""), company_id, company_count=company_count, job=j
+                )
+            ]
+            return json.dumps(data, ensure_ascii=False)
+        return result
+    if isinstance(result, dict) and isinstance(result.get("jobs"), list):
+        filtered = dict(result)
+        filtered["jobs"] = [
+            j for j in result["jobs"]
+            if not isinstance(j, dict)
+            or visible_for_company(
+                str(j.get("id") or ""), company_id, company_count=company_count, job=j
+            )
+        ]
+        return filtered
+    return result
+
+
 def on_pre_tool_call(tool_name: str = "", args=None, **_kw):
     """阻止跨公司操作已绑定的 cron job。
 
@@ -225,17 +273,17 @@ def on_pre_tool_call(tool_name: str = "", args=None, **_kw):
         if tool_name != TOOL_NAME or not isinstance(args, dict):
             return None
         action = str(args.get("action") or "").strip().lower()
-        # 仅对修改/运行/删除等涉及既有任务的动作校验公司归属
-        if action not in _OWNED_ACTIONS:
-            return None
+        # 对修改/运行/删除以及带 job_id 的查询动作均校验公司归属（审计 P2-33）
         job_id = str(args.get("job_id") or "").strip()
+        if action not in _OWNED_ACTIONS and not (action in {"list", "get", "status"} and job_id):
+            return None
         owner = job_company(job_id)
         cid = _current_company_id()
-        # 已绑定归属且与当前会话公司不一致时拦截
+        # 已绑定归属且与当前会话公司不一致时拦截（cid is None 时维持放行以兼容 Gateway）
         if owner is not None and cid is not None and owner != cid:
             return {
                 "action": "block",
-                "message": "trade 守卫：该定时任务属于其他公司，当前会话不能修改/运行它。",
+                "message": "trade 守卫：该定时任务属于其他公司，当前会话不能操作它。",
             }
         return None
     except Exception as exc:

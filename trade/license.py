@@ -553,7 +553,8 @@ def ensure_license_state(company_id: int | None = None) -> tuple[str, str]:
     本函数供中间件 / status / is_read_only / check_license 共用：升级后签名
     格式漂移时，不能出现「聊天能恢复、建客户却一直 402」的分裂。
     """
-    state, message = license_state(company_id)
+    # 无参调用时转调无参 license_state()，兼容仅 mock 无参 license_state 的调用方与测试
+    state, message = license_state() if company_id is None else license_state(company_id)
     # 未激活或正常试用/到期：无需恢复
     if state != "tampered":
         return state, message
@@ -568,7 +569,7 @@ def ensure_license_state(company_id: int | None = None) -> tuple[str, str]:
         return state, message
     try:
         if _recover_signature_from_code(data):
-            return license_state(company_id)
+            return license_state() if company_id is None else license_state(company_id)
     except Exception:
         # 恢复过程异常 → 仍按篡改处理，不因恢复失败再抛错阻断浏览
         pass

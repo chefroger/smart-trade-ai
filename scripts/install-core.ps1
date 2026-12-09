@@ -328,7 +328,8 @@ function Invoke-CloneOrUpdate {
             Write-Host "  → 更新已有仓库（$Ref）..." -ForegroundColor Cyan
             git -C $Dest pull --ff-only origin $Ref
             if ($LASTEXITCODE -ne 0) {
-                Write-Host "  ⚠ git pull 失败，继续使用现有代码" -ForegroundColor Yellow
+                Write-Host "  ✗ git pull 失败，中止安装以避免残留旧版代码" -ForegroundColor Red
+                return $false
             }
         } else {
             # 旧安装可能停在 main 分支，切换到目标分支（如 stable）时先浅拉取再切换
@@ -337,10 +338,12 @@ function Invoke-CloneOrUpdate {
             if ($LASTEXITCODE -eq 0) {
                 git -C $Dest checkout -B $Ref FETCH_HEAD
                 if ($LASTEXITCODE -ne 0) {
-                    Write-Host "  ⚠ 切换到 $Ref 分支失败，继续使用现有代码" -ForegroundColor Yellow
+                    Write-Host "  ✗ 切换到 $Ref 分支失败，中止安装" -ForegroundColor Red
+                    return $false
                 }
             } else {
-                Write-Host "  ⚠ 拉取 $Ref 分支失败，继续使用现有代码" -ForegroundColor Yellow
+                Write-Host "  ✗ 拉取 $Ref 分支失败，中止安装" -ForegroundColor Red
+                return $false
             }
         }
         return $true

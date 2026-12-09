@@ -192,18 +192,27 @@ end;
 // 仅在非静默卸载、且用户于二次确认框中明确点击「是」时才删除全部用户数据（含 trade.db、license.json、公司目录与 Hermes 配置）；
 // 默认按钮为「否（保留）」。
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+// 卸载后无条件清理旧版自启计划任务与 Trade.lnk，并询问是否删除全部用户数据（审计 P1-8 & P2-24）
 var
-  UserProfileDir: String;
-  LocalAppDataDir: String;
-  TradeDotDir: String;
-  TradeLocalDir: String;
-  HermesDotDir: String;
-  HermesLocalDir: String;
-  HasAnyData: Boolean;
+  UserProfileDir, LocalAppDataDir: String;
+  TradeDotDir, TradeLocalDir, HermesDotDir, HermesLocalDir: String;
+  CustomTradeHome, CustomHermesHome: String;
+  UserDesktopLnk, CommonDesktopLnk: String;
+  ResultCode: Integer;
   PromptText: String;
+  HasAnyData: Boolean;
 begin
   if CurUninstallStep <> usPostUninstall then
     Exit;
+
+  // 审计 P1-8：无论是否保留用户数据、是否静默卸载，卸载程序时都必须清理开机自启任务与桌面 Trade.lnk
+  Exec('schtasks.exe', '/delete /tn "SmartTradeAI" /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  UserDesktopLnk := ExpandConstant('{userdesktop}\Trade.lnk');
+  if FileExists(UserDesktopLnk) then
+    DeleteFile(UserDesktopLnk);
+  CommonDesktopLnk := ExpandConstant('{commondesktop}\Trade.lnk');
+  if FileExists(CommonDesktopLnk) then
+    DeleteFile(CommonDesktopLnk);
 
   // 静默卸载一律保留用户数据，绝不自动删除
   if UninstallSilent then
@@ -218,9 +227,22 @@ begin
   HermesDotDir := AddBackslash(UserProfileDir) + '.hermes';
   HermesLocalDir := AddBackslash(LocalAppDataDir) + 'hermes';
 
+  // 审计 P2-24：动态读取自定义 TRADE_HOME / HERMES_HOME 环境变量，避免卸载漏删自定义目录
+  CustomTradeHome := RemoveBackslashUnlessRoot(Trim(GetEnv('TRADE_HOME')));
+  if (CompareText(CustomTradeHome, RemoveBackslashUnlessRoot(TradeDotDir)) = 0) or
+     (CompareText(CustomTradeHome, RemoveBackslashUnlessRoot(TradeLocalDir)) = 0) then
+    CustomTradeHome := '';
+
+  CustomHermesHome := RemoveBackslashUnlessRoot(Trim(GetEnv('HERMES_HOME')));
+  if (CompareText(CustomHermesHome, RemoveBackslashUnlessRoot(HermesDotDir)) = 0) or
+     (CompareText(CustomHermesHome, RemoveBackslashUnlessRoot(HermesLocalDir)) = 0) then
+    CustomHermesHome := '';
+
   HasAnyData :=
     DirExists(TradeDotDir) or DirExists(TradeLocalDir) or
-    DirExists(HermesDotDir) or DirExists(HermesLocalDir);
+    DirExists(HermesDotDir) or DirExists(HermesLocalDir) or
+    ((CustomTradeHome <> '') and DirExists(CustomTradeHome)) or
+    ((CustomHermesHome <> '') and DirExists(CustomHermesHome));
 
   if not HasAnyData then
     Exit;
@@ -230,7 +252,12 @@ begin
     '  - ' + TradeDotDir + #13#10 +
     '  - ' + TradeLocalDir + #13#10 +
     '  - ' + HermesDotDir + #13#10 +
-    '  - ' + HermesLocalDir + #13#10 + #13#10 +
+    '  - ' + HermesLocalDir + #13#10;
+  if (CustomTradeHome <> '') and DirExists(CustomTradeHome) then
+    PromptText := PromptText + '  - ' + CustomTradeHome + ' (TRADE_HOME)' + #13#10;
+  if (CustomHermesHome <> '') and DirExists(CustomHermesHome) then
+    PromptText := PromptText + '  - ' + CustomHermesHome + ' (HERMES_HOME)' + #13#10;
+  PromptText := PromptText + #13#10 +
     '是否要一并删除上述全部个人数据？（推荐选「否」以保留数据，重装或升级后可直接继续使用）';
 
   if MsgBox(PromptText, mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
@@ -239,5 +266,7 @@ begin
     if DirExists(TradeLocalDir) then DelTree(TradeLocalDir, True, True, True);
     if DirExists(HermesDotDir) then DelTree(HermesDotDir, True, True, True);
     if DirExists(HermesLocalDir) then DelTree(HermesLocalDir, True, True, True);
+    if (CustomTradeHome <> '') and DirExists(CustomTradeHome) then DelTree(CustomTradeHome, True, True, True);
+    if (CustomHermesHome <> '') and DirExists(CustomHermesHome) then DelTree(CustomHermesHome, True, True, True);
   end;
 end;
