@@ -419,11 +419,11 @@ class TestListOverviewAndImportant:
         cid = c["id"]
         order.create(
             company_id=company_id, customer_id=cid,
-            product_name="A", total_amount=100, currency="USD",
+            product_name="A", total_amount=100, currency="USD", status="已下单",
         )
         order.create(
             company_id=company_id, customer_id=cid,
-            product_name="B", total_amount=200, currency="EUR",
+            product_name="B", total_amount=200, currency="EUR", status="已下单",
         )
 
         listed = {r["id"]: r for r in customer.list_by_company(company_id)}
@@ -447,7 +447,7 @@ class TestListOverviewAndImportant:
         cust_b = customer.create("B Only", company_id=co_b)
         order.create(
             company_id=co_b, customer_id=cust_b["id"],
-            product_name="Secret", total_amount=999, currency="USD",
+            product_name="Secret", total_amount=999, currency="USD", status="已下单",
         )
 
         # A 公司用 B 的 customer_id → fail-closed

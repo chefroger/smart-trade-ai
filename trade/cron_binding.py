@@ -292,21 +292,42 @@ def on_pre_tool_call(tool_name: str = "", args=None, **_kw):
         return None
 
 
-def on_post_tool_call(tool_name: str = "", args=None, result=None, **_kw) -> Any:
-    """创建/删除 cron job 后维护归属映射，并对 list 返回体按公司过滤（复审任务 6）。永不抛异常。"""
+def on_transform_tool_result(tool_name: str = "", args=None, result=None, **_kw) -> str | None:
+    """经 Hermes `transform_tool_result` 钩子过滤 cron list 返回体（复审任务 6）。
+
+    Hermes 的 `post_tool_call` 是 observer hook（返回值被忽略）；
+    `transform_tool_result` 返回的第一个非 None 字符串会直接替换送入模型的工具结果。
+    `cid is None`（Gateway 独立执行）时返回 None 原样放行。永不抛异常。
+    """
     try:
-        # 非定时任务工具或参数结构非法时忽略
         if tool_name != TOOL_NAME or not isinstance(args, dict):
             return None
         action = str(args.get("action") or "").strip().lower()
+        if action not in {"list", "list_jobs"}:
+            return None
         cid = _current_company_id()
-        if action in {"list", "list_jobs"}:
-            # 复审任务 6：对 list 返回体按公司归属过滤，cid is None 时原样放行
-            filtered = filter_cron_list_result(result, cid)
-            if isinstance(result, dict) and isinstance(filtered, dict) and "jobs" in filtered:
-                # 兼容忽略 post_tool_call 返回值的宿主：原地更新可变字典
-                result["jobs"] = filtered["jobs"]
+        if cid is None:
+            # 未绑定公司上下文（Gateway 独立执行）保持原样放行
+            return None
+        filtered = filter_cron_list_result(result, cid)
+        if isinstance(filtered, str) and filtered != result:
             return filtered
+        if isinstance(filtered, dict) and filtered != result:
+            return json.dumps(filtered, ensure_ascii=False)
+    except Exception as exc:
+        # 变换钩子异常必须 fail-open 返回 None，绝不阻断工具返回
+        logger.warning("cron_binding transform_tool_result 异常（已放行）: %s", exc)
+    return None
+
+
+def on_post_tool_call(tool_name: str = "", args=None, result=None, **_kw) -> None:
+    """创建/删除 cron job 后维护归属映射（observer hook）。永不抛异常。"""
+    try:
+        # 非定时任务工具或参数结构非法时忽略
+        if tool_name != TOOL_NAME or not isinstance(args, dict):
+            return
+        action = str(args.get("action") or "").strip().lower()
+        cid = _current_company_id()
         if action == "create":
             job_id = None
             if isinstance(result, str):
@@ -334,4 +355,3 @@ def on_post_tool_call(tool_name: str = "", args=None, result=None, **_kw) -> Any
     except Exception as exc:
         # 后置归属维护异常仅记日志，绝不影响主流程
         logger.warning("cron_binding post_tool_call 异常（已忽略）: %s", exc)
-    return None

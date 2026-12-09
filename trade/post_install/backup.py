@@ -298,10 +298,20 @@ def restore_trade(backup_file: str = "") -> str:
     print("[restore] 数据库完整性检查通过")
 
     # 步骤 3.5: 还原写回前先停掉正在运行的 Trade 服务，避免活服务并发写库污染还原结果（复审任务 2）
-    stopped, stop_err = _stop_trade_service(trade_home)
-    if not stopped:
+    stopped_ok, stop_err, service_stopped = _stop_trade_service(trade_home)
+    if not stopped_ok:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         return f"✗ {stop_err}"
+
+    def _abort_restore(msg: str) -> str:
+        """停服后若后续步骤失败，清理临时目录并尝试拉起先前停止的服务，避免服务停死。"""
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        if service_stopped:
+            try:
+                _restart_trade_service()
+            except Exception:
+                pass
+        return f"✗ {msg}"
 
     # 步骤 4: 备份当前数据（用 snapshot_db 走 SQLite backup API，完整保留 WAL 事务，审计 P1-6）
     # 当前库可能不存在（首次还原到全新安装）—— 此时没有东西可保护，跳过即可。
@@ -309,17 +319,19 @@ def restore_trade(backup_file: str = "") -> str:
     current_db = trade_home / "data" / "trade.db"
     if current_db.is_file():
         current_db.parent.mkdir(parents=True, exist_ok=True)
-        snapshot_db(
-            current_db,
-            trade_home / "data" / f"trade-before-restore-{backup_ts}.db",
-        )
+        try:
+            snapshot_db(
+                current_db,
+                trade_home / "data" / f"trade-before-restore-{backup_ts}.db",
+            )
+        except Exception as e:
+            return _abort_restore(f"还原前安全备份失败: {e}")
 
-    # 步骤 4.5: 校验无活动写连接占用目标库（防未写 PID 的活进程并发写库）
+    # 步骤 4.5: 校验无任何活动连接（含空闲连接）占用目标库
     if current_db.is_file():
         busy_err = _check_db_exclusive_available(current_db)
         if busy_err:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            return f"✗ {busy_err}"
+            return _abort_restore(busy_err)
 
     # 步骤 5: 使用 SQLite backup API 写回，并清理残留的 -wal/-shm 避免旧事务重放（审计 P1-6）
     current_db.parent.mkdir(parents=True, exist_ok=True)
@@ -338,8 +350,7 @@ def restore_trade(backup_file: str = "") -> str:
         finally:
             src_conn.close()
     except sqlite3.Error as e:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        return f"✗ 数据库写入失败（可能仍有活动连接占用）: {e}"
+        return _abort_restore(f"数据库写入失败（可能仍有活动连接占用）: {e}")
     # 清理可能残留的旧 WAL/SHM 旁路文件，防止服务重启时重放旧事务顶掉还原结果
     for suffix in ("-wal", "-shm"):
         stale_sidecar = Path(f"{current_db}{suffix}")
@@ -419,11 +430,61 @@ def _resolve_backup_root(tmp_dir: Path) -> Path:
 
 # ── 服务重启（跨平台） ────────────────────────────────────────────────────
 
-def _stop_trade_service(trade_home: Path) -> tuple[bool, str]:
+def _is_trade_process(pid: int) -> bool | None:
+    """核对目标 PID 是否为 Trade 服务进程，防止陈旧 PID 被系统复用后误杀无关进程。
+
+    返回 True=确认是 Trade 相关进程；False=确认是无关进程；None=无法核实身份。
+    """
+    import platform
+
+    markers = ("trade", "server.py", "tradewin", "smarttradeai", "uvicorn")
+    try:
+        import psutil
+
+        proc = psutil.Process(pid)
+        name = (proc.name() or "").lower()
+        cmdline = " ".join(proc.cmdline() or []).lower()
+        combined = f"{name} {cmdline}"
+        if any(m in combined for m in markers):
+            return True
+        return False
+    except Exception:
+        pass
+
+    sys_name = platform.system()
+    try:
+        if sys_name == "Windows":
+            res = _sp.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            out = (res.stdout or "").lower()
+            if str(pid) not in out:
+                return False
+            return any(m in out for m in ("python", "trade", "smarttradeai"))
+        res = _sp.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        out = (res.stdout or "").strip().lower()
+        if not out:
+            return False
+        return any(m in out for m in markers)
+    except Exception:
+        return None
+
+
+def _stop_trade_service(trade_home: Path) -> tuple[bool, str, bool]:
     """还原前停止正在运行的 Trade 服务进程（依据 trade.pid）。
 
-    若进程不存在或 PID 文件缺失，视为已停服返回 (True, "")；
-    若存在活进程但无法终止，返回 (False, 明确原因) 以中止还原，绝不在线硬写。
+    返回 (ok, error_message, stopped_any)：
+      - 若在服务进程自身内部调用（pid == os.getpid()），拒绝在线还原；
+      - 杀进程前先核对进程身份，PID 被复用为无关进程时仅清理陈旧 PID 文件，绝不误杀；
+      - 若进程停不掉，返回 (False, 明确原因, False) 中止还原。
     """
     import os as _os_module
     import platform
@@ -432,26 +493,39 @@ def _stop_trade_service(trade_home: Path) -> tuple[bool, str]:
 
     pid_file = trade_home / "data" / "trade.pid"
     if not pid_file.is_file():
-        # 无 PID 文件，说明当前无托管服务在运行
-        return True, ""
+        # 无 PID 文件，说明当前无托管服务记录（后续由连接检测兜底）
+        return True, "", False
 
     try:
         pid_text = pid_file.read_text(encoding="utf-8").strip()
     except OSError as e:
-        return False, f"无法读取服务 PID 文件（{pid_file}）: {e}"
+        return False, f"无法读取服务 PID 文件（{pid_file}）: {e}", False
     if not pid_text:
-        return True, ""
+        return True, "", False
     try:
         old_pid = int(pid_text)
     except ValueError:
-        # PID 文件内容损坏，不误杀进程，跳过停服并交由后续独占锁探针把关
-        return True, ""
+        return False, f"服务 PID 文件内容损坏（{pid_file}），无法确认服务是否已停止，请手动停止 Trade 并清理 PID 文件后重试。", False
 
-    if old_pid <= 0 or old_pid == _os_module.getpid():
-        # 当前进程自身或无效 PID 不执行自杀
-        return True, ""
+    if old_pid <= 0:
+        return True, "", False
+    if old_pid == _os_module.getpid():
+        # 复审任务 2：禁止在运行中的 Trade 服务进程内部在线还原自身数据库
+        return False, "不能在正在运行的 Trade 服务进程内部执行还原，请先停止服务后在终端运行 trade-restore。", False
+
+    # 复审任务 2：杀进程前核对进程身份，避免 PID 被系统复用后误杀无关进程
+    identity = _is_trade_process(old_pid)
+    if identity is False:
+        try:
+            pid_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return True, "", False
+    if identity is None:
+        return False, f"无法核实 PID={old_pid} 是否为 Trade 服务进程，已拒绝盲目终止；请手动确认并停止 Trade 后重试。", False
 
     sys_name = platform.system()
+    stopped_any = False
     if sys_name == "Windows":
         try:
             res = _sp.run(
@@ -460,31 +534,33 @@ def _stop_trade_service(trade_home: Path) -> tuple[bool, str]:
                 text=True,
                 timeout=10,
             )
-            # taskkill 返回非 0 可能是进程已不存在，需确认是否真的停不掉
             if res.returncode != 0:
                 stderr_out = ((res.stderr or "") + (res.stdout or "")).lower()
                 if "not found" not in stderr_out and "找不到" not in stderr_out:
-                    return False, f"无法停止 Trade 服务（PID={old_pid}），请先手动关闭 Trade 后再还原。"
+                    return False, f"无法停止 Trade 服务（PID={old_pid}），请先手动关闭 Trade 后再还原。", False
+            else:
+                stopped_any = True
         except Exception as e:
-            return False, f"停止 Trade 服务（PID={old_pid}）失败: {e}"
+            return False, f"停止 Trade 服务（PID={old_pid}）失败: {e}", False
     else:
         try:
             _os_module.kill(old_pid, 0)
         except ProcessLookupError:
-            # 进程已不存在
             pass
         except PermissionError:
-            return False, f"无权限停止正在运行的 Trade 服务（PID={old_pid}），请先手动关闭后再还原。"
+            return False, f"无权限停止正在运行的 Trade 服务（PID={old_pid}），请先手动关闭后再还原。", False
         else:
+            stopped_any = True
             try:
                 _os_module.kill(old_pid, _signal.SIGTERM)
             except ProcessLookupError:
-                pass
+                stopped_any = False
             except OSError as e:
-                return False, f"停止 Trade 服务（PID={old_pid}）失败: {e}"
-            # 最多等待 2 秒优雅退出
-            still_alive = True
+                return False, f"停止 Trade 服务（PID={old_pid}）失败: {e}", False
+            still_alive = stopped_any
             for _ in range(20):
+                if not still_alive:
+                    break
                 _time_module.sleep(0.1)
                 try:
                     _os_module.kill(old_pid, 0)
@@ -499,7 +575,7 @@ def _stop_trade_service(trade_home: Path) -> tuple[bool, str]:
                 except ProcessLookupError:
                     still_alive = False
                 except OSError as e:
-                    return False, f"强制停止 Trade 服务（PID={old_pid}）失败: {e}"
+                    return False, f"强制停止 Trade 服务（PID={old_pid}）失败: {e}", False
                 for _ in range(10):
                     _time_module.sleep(0.05)
                     try:
@@ -510,29 +586,46 @@ def _stop_trade_service(trade_home: Path) -> tuple[bool, str]:
                     except OSError:
                         break
             if still_alive:
-                return False, f"Trade 服务（PID={old_pid}）未能停止，已中止还原以避免在线覆盖写坏数据库。"
+                return False, f"Trade 服务（PID={old_pid}）未能停止，已中止还原以避免在线覆盖写坏数据库。", False
 
     try:
         pid_file.unlink(missing_ok=True)
     except OSError:
         pass
-    return True, ""
+    return True, "", stopped_any
 
 
 def _check_db_exclusive_available(db_path: Path) -> str:
-    """尝试以短超时获取目标库 EXCLUSIVE 锁，检测是否存在活动写连接。
+    """检测目标库是否存在任何活动连接（包括正在写与空闲 WAL 连接）。
 
-    返回空串表示无活连接占用可安全还原；返回非空错误说明表示库正被占用。
+    SQLite 在 WAL 模式下，只要有任何其他空闲连接映射了 `-shm`，
+    `PRAGMA journal_mode=DELETE` 就会立刻返回 `database is locked`。
+    若目标库原本就是 WAL 模式，探针通过后会干净切回原模式或保持独占安全窗口。
     """
     import sqlite3
 
     conn = sqlite3.connect(str(db_path), timeout=0.5, isolation_level=None)
     try:
+        orig_mode_row = conn.execute("PRAGMA journal_mode").fetchone()
+        orig_mode = str(orig_mode_row[0] or "").lower() if orig_mode_row else ""
+        # 先验证无活动写事务占用
         conn.execute("BEGIN EXCLUSIVE")
         conn.execute("ROLLBACK")
+        if orig_mode == "wal":
+            # WAL 模式关键探针：只要存在任意其他空闲活连接，切出 WAL 会立即报 database is locked
+            new_mode_row = conn.execute("PRAGMA journal_mode = DELETE").fetchone()
+            new_mode = str(new_mode_row[0] or "").lower() if new_mode_row else ""
+            if new_mode == "wal":
+                return "数据库正被其他活动连接（含空闲连接）占用，无法安全还原，请先停止所有访问 Trade 的进程后重试。"
+        else:
+            # 非 WAL 模式下尝试独占模式切换 + 立即写锁探针，进一步排查其它连接
+            conn.execute("PRAGMA locking_mode = EXCLUSIVE")
+            conn.execute("BEGIN EXCLUSIVE")
+            conn.execute("ROLLBACK")
+            conn.execute("PRAGMA locking_mode = NORMAL")
         return ""
     except sqlite3.OperationalError:
-        return "数据库正被其他活动连接占用，无法安全还原，请先停止 Trade 服务后再重试。"
+        return "数据库正被其他活动连接（含空闲连接）占用，无法安全还原，请先停止 Trade 服务后再重试。"
     finally:
         conn.close()
 

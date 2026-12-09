@@ -246,7 +246,7 @@ Suggested time: [14:00 local time]
 
 1. **今日聊天记录** — 使用 `chat_memory_list` 工具查询当前公司今天的对话记录（按日期/范围筛选），从这些对话中提取今天做了什么：客户背调、开发信、文档生成、平台诊断等。
 
-2. **今日定时任务输出** — 使用 `list_files` 或 `read_file` 读取 `~/.hermes/cron/output/{today}/` 目录下的任务输出文件，汇总每个定时任务产出了什么。
+2. **今日定时任务输出** — 使用 `search_files` 或 `read_file` 读取 `~/.hermes/cron/output/{today}/` 目录下的任务输出文件，汇总每个定时任务产出了什么。
 
 3. **客户变动** — 结合 `chat_memory_list` 今日对话记录、记忆（`memory`）及用户提供的 CRM 信息整理今日新增或更新的客户，无记录则写“无”，严禁编造。
 

@@ -113,11 +113,79 @@ class TestRecheckTask2RestoreStopAndExclusive:
 
         monkeypatch.setattr(backup, "_get_trade_home", lambda: trade_home)
         monkeypatch.setattr(backup, "_get_hermes_home", lambda: tmp_path / ".hermes")
-        monkeypatch.setattr(backup, "_stop_trade_service", lambda _h: (False, "无法停止 Trade 服务（PID=9999）"))
+        monkeypatch.setattr(
+            backup,
+            "_stop_trade_service",
+            lambda _h: (False, "无法停止 Trade 服务（PID=9999）", False),
+        )
 
         res = backup.restore_trade(str(tar_path))
         assert res.startswith("✗")
         assert "无法停止" in res
+
+    def test_restore_aborts_on_idle_wal_connection_and_restarts_stopped_service(
+        self, tmp_path, monkeypatch
+    ):
+        """无 PID 文件 + 空闲 WAL 活连接必须被拒绝；若此前已停服，失败时必须拉起服务避免停死。"""
+        from trade.post_install import backup
+
+        trade_home = tmp_path / ".trade"
+        data_dir = trade_home / "data"
+        data_dir.mkdir(parents=True)
+        current_db = data_dir / "trade.db"
+
+        # 建立 WAL 库并保持一个仅做过查询的空闲活连接（不持有写事务）
+        idle_conn = sqlite3.connect(str(current_db))
+        idle_conn.execute("PRAGMA journal_mode=WAL")
+        idle_conn.execute("CREATE TABLE items (name TEXT)")
+        idle_conn.execute("INSERT INTO items VALUES ('live-before')")
+        idle_conn.commit()
+        idle_conn.execute("SELECT COUNT(*) FROM items").fetchone()
+
+        tar_path = self._make_backup_tar(tmp_path)
+        restarted: list[bool] = []
+        monkeypatch.setattr(backup, "_get_trade_home", lambda: trade_home)
+        monkeypatch.setattr(backup, "_get_hermes_home", lambda: tmp_path / ".hermes")
+        monkeypatch.setattr(backup, "_stop_trade_service", lambda _h: (True, "", True))
+        monkeypatch.setattr(backup, "_restart_trade_service", lambda: restarted.append(True))
+
+        try:
+            res = backup.restore_trade(str(tar_path))
+            assert res.startswith("✗")
+            assert "占用" in res
+            # 停服后中止还原时，必须尝试拉回服务
+            assert restarted == [True]
+        finally:
+            idle_conn.close()
+
+    def test_stop_service_rejects_in_process_and_skips_unrelated_reused_pid(
+        self, tmp_path, monkeypatch
+    ):
+        """服务进程内调用拒绝还原；陈旧 PID 指向无关进程时只删 PID 文件绝不误杀。"""
+        import os
+
+        from trade.post_install import backup
+
+        trade_home = tmp_path / ".trade"
+        data_dir = trade_home / "data"
+        data_dir.mkdir(parents=True)
+        pid_file = data_dir / "trade.pid"
+
+        # 场景 1：在服务进程自身内部调用
+        pid_file.write_text(str(os.getpid()), encoding="utf-8")
+        ok, err, stopped = backup._stop_trade_service(trade_home)
+        assert ok is False and stopped is False
+        assert "进程内部" in err
+
+        # 场景 2：陈旧 PID 指向无关进程（系统复用了 PID）
+        pid_file.write_text("999991", encoding="utf-8")
+        killed: list[int] = []
+        monkeypatch.setattr(backup, "_is_trade_process", lambda _pid: False)
+        monkeypatch.setattr(os, "kill", lambda pid, sig: killed.append(pid))
+        ok2, err2, stopped2 = backup._stop_trade_service(trade_home)
+        assert ok2 is True and err2 == "" and stopped2 is False
+        assert killed == []
+        assert not pid_file.exists()
 
 
 class TestRecheckTask3InstallerWideDirGuard:
@@ -295,10 +363,12 @@ class TestRecheckTask5WarmCacheReservation:
 
 
 class TestRecheckTask6CronPostHookWiring:
-    """任务 6：经插件 post_tool_call hook 接线过滤 cron list 返回体。"""
+    """任务 6：经插件 transform_tool_result hook 模拟宿主 dispatch 过滤 cron list 返回体。"""
 
-    def test_plugin_post_tool_call_filters_cross_company_cron_list(self, tmp_path, monkeypatch):
-        """经 register() 拿到的 post_tool_call hook 过滤跨公司 cron 任务；cid=None 原样放行。"""
+    def test_plugin_transform_tool_result_filters_cross_company_cron_list_via_host_dispatch(
+        self, tmp_path, monkeypatch
+    ):
+        """模拟真实 Hermes 宿主 dispatch：post_tool_call 忽略返回值，transform_tool_result 替换字符串。"""
         from trade import cron_binding as cb
         from trade import database
         from trade.hermes_chat_memory_plugin import register
@@ -327,21 +397,29 @@ class TestRecheckTask6CronPostHookWiring:
                 hooks.setdefault(event, []).append(fn)
 
         register(_FakeCtx())
-        post_hooks = hooks.get("post_tool_call") or []
-        cron_hook = next(h for h in post_hooks if h is cb.on_post_tool_call)
 
-        # 绑定公司 1：list 返回体中不应出现公司 2 的 job-2
-        monkeypatch.setattr(cb, "_current_company_id", lambda: 1)
+        def _host_dispatch(tool_name: str, args: dict, raw_result: str) -> str:
+            """模拟 Hermes tools/calls.py 宿主分发：post_tool_call 丢弃返回值，transform 取首个字符串。"""
+            for fn in hooks.get("post_tool_call") or []:
+                fn(tool_name=tool_name, args=args, result=raw_result)
+            final = raw_result
+            for fn in hooks.get("transform_tool_result") or []:
+                replaced = fn(tool_name=tool_name, args=args, result=final)
+                if isinstance(replaced, str):
+                    final = replaced
+                    break
+            return final
+
+        assert cb.on_transform_tool_result in (hooks.get("transform_tool_result") or [])
+
         raw_str = json.dumps({"jobs": [{"id": "job-1", "name": "A"}, {"id": "job-2", "name": "B"}]})
-        out_str = cron_hook(tool_name="cronjob_manage", args={"action": "list"}, result=raw_str)
-        assert [j["id"] for j in json.loads(out_str)["jobs"]] == ["job-1"]
 
-        # 可变字典也原地过滤
-        raw_dict = {"jobs": [{"id": "job-1", "name": "A"}, {"id": "job-2", "name": "B"}]}
-        cron_hook(tool_name="cronjob_manage", args={"action": "list"}, result=raw_dict)
-        assert [j["id"] for j in raw_dict["jobs"]] == ["job-1"]
+        # 绑定公司 1：经宿主 dispatch 后，送入模型的 JSON 字符串不含他司 job-2
+        monkeypatch.setattr(cb, "_current_company_id", lambda: 1)
+        model_bound = _host_dispatch("cronjob_manage", {"action": "list"}, raw_str)
+        assert [j["id"] for j in json.loads(model_bound)["jobs"]] == ["job-1"]
 
         # cid is None（Gateway 独立执行）：原样放行
         monkeypatch.setattr(cb, "_current_company_id", lambda: None)
-        out_unbound = cron_hook(tool_name="cronjob_manage", args={"action": "list"}, result=raw_str)
-        assert [j["id"] for j in json.loads(out_unbound)["jobs"]] == ["job-1", "job-2"]
+        unbound_out = _host_dispatch("cronjob_manage", {"action": "list"}, raw_str)
+        assert [j["id"] for j in json.loads(unbound_out)["jobs"]] == ["job-1", "job-2"]

@@ -323,11 +323,11 @@ class TestW5ListSide:
         c = customer.create("Buyer", company_id=company_id, stage="订单")
         order.create(
             company_id=company_id, customer_id=c["id"],
-            product_name="X", total_amount=100, currency="USD",
+            product_name="X", total_amount=100, currency="USD", status="已下单",
         )
         order.create(
             company_id=company_id, customer_id=c["id"],
-            product_name="Y", total_amount=50, currency="EUR",
+            product_name="Y", total_amount=50, currency="EUR", status="已下单",
         )
 
         s = customer.get_company_summary(company_id)
