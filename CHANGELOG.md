@@ -1,5 +1,21 @@
 # CHANGELOG
 
+## v0.9.74 — 2026-12-09
+
+- **隐私脱敏与对外合规口径收口**（`3917fbf`、`16444f4`、`46e0f48`、`6c14e24`、`886d1f6`）
+  - 新增共享低误伤 PII 脱敏模块，主循环改为按需注入客户联系方式，画像邮件清洗与文档抽取统一走低误伤脱敏；
+  - 图纸与图片上传新增每会话首次确认弹窗与常驻说明；
+  - 对齐中英文 README、`TRADE-GUIDE.md`、`docs/功能介绍.md` 与技能说明，如实告知单机定位、DeepSeek API / Tavily / 背调公开数据源外发边界。
+- **Windows 旧数据就地认回与安装/卸载加固**（`9e9a8e7`、`6d78ff8`、`809bb47`、`6c70fa8`）
+  - Windows 安装包流水线接入 SignPath 签名与校验；
+  - 实现 Windows 旧数据目录就地认回；卸载器无条件清理 `SmartTradeAI` 计划任务与桌面 `Trade.lnk`，动态识别自定义 `TRADE_HOME`/`HERMES_HOME` 并增加宽目录与特征文件安全护栏（静默卸载与默认保留数据不变）；
+  - `pyinstaller.spec` 与本地同步补齐 `skills/*/references/`，构建默认强制校验 Hermes 快照存在。
+- **全面审计收尾修复（许可、订单、公司隔离、备份还原、暖缓存与 Hermes 边界）**（`72a2f4a`、`19bc63a`、`7dfb051`、`b50a79a`、`058a8f7`、`6c70fa8`、`0c984f2`）
+  - **许可与订单**：修复损坏日期导致 `/license/status` 500、损坏 `license.json` 被只读路径覆写洗盘、未来试用锚点无限续命及激活码降级覆盖问题；支持损坏文件以合法激活码恢复；4 处付费门禁统一走 `ensure_license_state()`；公司顶栏/客户列表/客户概览与简报统一排除「报价中 / 已取消」，简报改为按全量订单汇总。
+  - **公司隔离与备份还原**：新建与导入新建统一隔离 `purge` 残留非空目录；`purge` 同步清理 Hermes 定时任务与本公司邮件；`jobs.json` 损坏时拒绝覆写保护旧任务；`restore_trade` 还原前核对进程身份并停服、检测含空闲 WAL 连接在内的独占访问、走 SQLite backup API 写回并清理 `-wal`/`-shm`，失败路径自动拉起已停服务。
+  - **防烧 Token 与文档/画像可靠性**：后台暖缓存增加每公司每日预留式硬上限、预算硬拦截与并发去重，原文按预算截断；修复表格拆碎 HS 码/SKU/PO/日期及混合 PDF 单页空白丢字问题；礼物往来全量硬锁 `ai_visible=0` 并移除前端开关；用量读取失败返回 `read_failed` 并在前端明确提示，软预算读库失败回退保守默认。
+  - **Hermes 边界**：`cronjob_manage` 接入 `transform_tool_result` 钩子按公司过滤 `list` 返回体；`start_upgrade()` 并发加锁幂等；LinkedIn 搜索空结果回退 DeepSeek。
+
 ## v0.9.73 — 2026-12-04
 
 - `f1a1ffb` fix: 修复 Windows 离线安装包 4 项真机问题
