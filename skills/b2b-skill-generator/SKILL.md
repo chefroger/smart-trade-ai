@@ -41,9 +41,8 @@ injection_prompt: |
      - browser_navigate → 访问网页
      - read_file → 读本地文件
      - write_file → 生成文件
-     - database → 读写 trade 数据库（customers / orders / conversations）
-     - execute_code → 数据处理/计算
-     - 如果涉及 trade 系统的客户/订单/文档库，在 prompt 中写明调用 trade 模块的函数
+     - chat_memory_list → 查询当前公司历史对话记录
+     - terminal → 执行 CLI 命令（如 `trade osint`）
 
   ## Phase 2: 生成 SKILL.md
 
@@ -81,8 +80,7 @@ injection_prompt: |
 
   模板填写要点：
   - `injection_prompt` 要像 b2b-osint 那样分 Phase，每个 Phase 有具体的工具调用说明
-  - 用具体的工具名：`web_search`、`browser_navigate`、`database` 等
-  - 如果涉及数据库，写明 SQL 示例
+  - 用具体的真实工具名：`web_search`、`browser_navigate`、`read_file`、`write_file`、`chat_memory_list` 等（不得虚构不存在的工具名）
   - 输出格式要给出具体模板（markdown 表格/列表/文档结构）
   - 语言规则：中文用户用中文输出，外贸场景匹配目标客户语言
   - 复用现有 trade 模块函数：_cust.bulk_save、customer.get、search_history 等

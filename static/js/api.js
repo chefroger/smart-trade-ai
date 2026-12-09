@@ -478,6 +478,11 @@ function _setBtnWait(btn, en, zh) {
 function formatUsageLine(d, trFn) {
     const tr = typeof trFn === 'function' ? trFn : (typeof t === 'function' ? t : (k) => k);
     const data = d && typeof d === 'object' ? d : {};
+    // 复审任务 7：后端用量读取失败时明确提示，不展示假 0
+    if (data.read_failed) {
+        const msg = tr('usage.read_failed');
+        return msg && msg !== 'usage.read_failed' ? msg : '今日用量读取失败';
+    }
     const used = Number(data.used) || 0;
     const limit = Number(data.limit) || 0;
     const fmt = (n) => Number(n).toLocaleString('en-US');
@@ -705,6 +710,13 @@ async function loadUsageToday() {
         const used = Number(d.used) || 0;
         const limit = Number(d.limit) || 0;
         el.hidden = false;
+        if (d.read_failed) {
+            // 复审任务 7：读取失败时显示提示文案，不误报超限也不显示假 0
+            el.classList.remove('over');
+            el.classList.add('warn');
+            el.textContent = formatUsageLine(d, t);
+            return;
+        }
         // 保留原有的今日 token 上限颜色提示（仅提示不拦截）；新增金额展示不加警告样式
         el.classList.toggle('over', !!d.exceeded);
         el.classList.toggle('warn', !d.exceeded && limit > 0 && used >= limit * 0.8);

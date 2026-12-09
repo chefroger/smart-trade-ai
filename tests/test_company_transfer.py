@@ -568,16 +568,17 @@ def test_created_mode_does_not_overwrite_leftover_data_dir(desktop, tmp_path):
     finally:
         conn.close()
     (company_dir / "products.md").write_text("LOCAL-EDIT", encoding="utf-8")
+    (company_dir / "local-leftover.txt").write_text("ONLY-IN-LEFTOVER", encoding="utf-8")
 
     report = import_company(package)
     assert report["mode"] == "created"
-    # 残留文件不被覆盖；包里的版本进了 import_conflicts
-    assert (company_dir / "products.md").read_text(encoding="utf-8") == "LOCAL-EDIT"
-    assert (company_dir / "keep.txt").read_text(encoding="utf-8") == "LEFTOVER"
-    # 冲突归档在 data_dir/import_conflicts（company_dir 的上一级上一级）
-    conflicts = list((company_dir.parent.parent / "import_conflicts").rglob("products.md"))
-    assert conflicts and conflicts[0].read_text(encoding="utf-8") == marker
-    assert any("残留" in warning for warning in report["warnings"])
+    # 复审任务 1：新建导入隔离 purge 残留目录，旧文件保留在 *.orphan-*，新公司目录不继承残留文件
+    assert (company_dir / "products.md").read_text(encoding="utf-8") == marker
+    assert not (company_dir / "local-leftover.txt").exists()
+    orphans = list(company_dir.parent.parent.parent.glob(f"{source['slug']}.orphan-*"))
+    assert len(orphans) == 1
+    assert (orphans[0] / "companies" / source["slug"] / "products.md").read_text(encoding="utf-8") == "LOCAL-EDIT"
+    assert (orphans[0] / "companies" / source["slug"] / "local-leftover.txt").read_text(encoding="utf-8") == "ONLY-IN-LEFTOVER"
 
 
 def test_same_name_different_slug_merges_and_is_idempotent(desktop, tmp_path):

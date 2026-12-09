@@ -8,6 +8,7 @@ const ZH_DICT = {
     'usage.today': '今日 {used} / {limit} tokens',
     'usage.unlimited': '今日 {used} tokens',
     'usage.cost': ' · 约 ¥{cny}',
+    'usage.read_failed': '今日用量读取失败',
 };
 const tr = (k) => ZH_DICT[k] || k;
 
@@ -42,4 +43,44 @@ test('formatUsageLine: 含搜索费用合并后的合计金额正确且无 warn 
     );
     assert.equal(out, '今日 5,000 tokens · 约 ¥1.25');
     assert.doesNotMatch(out, /warn|over|警告|拦截/i);
+});
+
+
+test('formatUsageLine: read_failed=true 时显示读取失败提示，不显示假 0', () => {
+    const out = formatUsageLine({ used: 0, limit: 20000000, read_failed: true, cost_cny: null }, tr);
+    assert.equal(out, '今日用量读取失败');
+    assert.doesNotMatch(out, /0\s*tokens/);
+});
+
+test('loadUsageToday: 收到 read_failed=true 时展示失败文案并标记 warn', async () => {
+    const cls = new Set(['over']);
+    const el = {
+        hidden: true,
+        textContent: '',
+        dataset: {},
+        addEventListener: () => {},
+        classList: {
+            add: (c) => cls.add(c),
+            remove: (c) => cls.delete(c),
+            toggle: (c, on) => (on ? cls.add(c) : cls.delete(c)),
+        },
+    };
+    const { loadUsageToday } = loadRegion('usage_today_poll', '{ loadUsageToday }', {
+        $: (id) => (id === 'usage-today' ? el : null),
+        currentCompanyId: 1,
+        TOKEN: 'tok',
+        _buildApiOpts: () => ({}),
+        openUsagePanel: () => {},
+        t: tr,
+        formatUsageLine,
+        fetch: async () => ({
+            ok: true,
+            json: async () => ({ used: 0, limit: 1000, exceeded: false, read_failed: true }),
+        }),
+    });
+    await loadUsageToday();
+    assert.equal(el.hidden, false);
+    assert.equal(el.textContent, '今日用量读取失败');
+    assert.equal(cls.has('warn'), true);
+    assert.equal(cls.has('over'), false);
 });

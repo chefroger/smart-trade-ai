@@ -503,8 +503,8 @@ def import_company(zip_path: Path, *, target_company_id: int | None = None,
                 contact_name=source_company.get("contact_name") or "",
                 contact_email=source_company.get("contact_email") or "",
                 address=source_company.get("address") or "",
-                # 导入器自带 preexisting_roots 与 import_conflicts 残留保护机制
-                isolate_nonempty_data_dir=False,
+                # 复审任务 1：导入新建与普通新建同一口径，隔离 purge 残留非空目录，严禁继承旧文件
+                isolate_nonempty_data_dir=True,
             )
             target_id = int(created["id"])
             created_company_id = target_id
@@ -512,10 +512,13 @@ def import_company(zip_path: Path, *, target_company_id: int | None = None,
                 "SELECT data_dir FROM trade_companies WHERE company_id = ?", (target_id,)
             ).fetchone()
             created_data_dir = created_row[0] if created_row else None
-            created_data_dir_is_new = bool(
-                created_data_dir
-                and Path(created_data_dir).resolve() not in preexisting_roots
-            )
+            # 复审任务 1：isolate_nonempty_data_dir=True 已将任何非空残留目录隔离改名为 *.orphan-*，
+            # 因此 created_data_dir 必定是本次新建的干净目录，允许正常写入导入包内文件。
+            created_data_dir_is_new = bool(created_data_dir)
+            if created_data_dir and Path(created_data_dir).resolve() in preexisting_roots:
+                report["warnings"].append(
+                    f"检测到同 slug 残留目录，已隔离改名保留旧文件并新建干净目录：{created_data_dir}"
+                )
             created_work_dir = created.get("work_dir")
             work_dir_is_new = bool(created.get("work_dir_is_new"))
             report["mode"] = "created"

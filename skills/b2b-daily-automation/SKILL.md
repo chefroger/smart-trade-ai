@@ -244,14 +244,11 @@ Suggested time: [14:00 local time]
 
 **Data Sources** (use tools to query, never fabricate):
 
-1. **今日聊天记录** — 使用 `database` 工具查询 `conversations` 表：
-   `SELECT query, response, created_at FROM conversations WHERE company_id = {当前公司ID} AND date(created_at) = date('now', 'localtime') ORDER BY id ASC`
-   从这些对话中提取今天做了什么：客户背调、开发信、文档生成、平台诊断等。
+1. **今日聊天记录** — 使用 `chat_memory_list` 工具查询当前公司今天的对话记录（按日期/范围筛选），从这些对话中提取今天做了什么：客户背调、开发信、文档生成、平台诊断等。
 
 2. **今日定时任务输出** — 使用 `list_files` 或 `read_file` 读取 `~/.hermes/cron/output/{today}/` 目录下的任务输出文件，汇总每个定时任务产出了什么。
 
-3. **客户变动** — 使用 `database` 工具查询今日新增/更新的客户：
-   `SELECT name, created_at FROM customers WHERE company_id = {当前公司ID} AND date(created_at) = date('now', 'localtime')`
+3. **客户变动** — 结合 `chat_memory_list` 今日对话记录、记忆（`memory`）及用户提供的 CRM 信息整理今日新增或更新的客户，无记录则写“无”，严禁编造。
 
 4. **待跟进提醒** — 从今日聊天记录中找出涉及具体客户名称的对话，提取需要明天跟进的事项。
 
@@ -420,7 +417,7 @@ trade cron create \
   --name "Daily Summary" \
   --schedule "30 17 * * 1-5" \
   --deliver local \
-  --prompt "生成每日工作总结。按以下步骤从实际数据中收集信息，不编造任何内容：1) database 工具查询 conversations 表今天的所有对话，提取实际操作类型；2) read_file 读取 ~/.hermes/cron/output/ 下今天各任务的输出文件；3) database 工具查询 customers 表今天新增/更新的客户；4) 从聊天记录中提取涉及客户沟通的内容生成待跟进提醒。所有数据必须来自工具查询结果，没有数据则写'今日无记录'。遵循 b2b-daily-automation SKILL.md 中 Task 7 的模板格式。"
+  --prompt "生成每日工作总结。按以下步骤从实际数据中收集信息，不编造任何内容：1) 使用 chat_memory_list 工具查询今天的所有对话，提取实际操作类型；2) read_file 读取 ~/.hermes/cron/output/ 下今天各任务的输出文件；3) 从今日对话记录与记忆中整理新增/更新的客户信息；4) 从聊天记录中提取涉及客户沟通的内容生成待跟进提醒。所有数据必须来自工具查询结果，没有数据则写'今日无记录'。遵循 b2b-daily-automation SKILL.md 中 Task 7 的模板格式。"
 ```
 
 ### Cron Schedule Reference

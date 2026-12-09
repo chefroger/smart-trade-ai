@@ -306,10 +306,10 @@ def _trial_anchor_path() -> Path:
 
 
 def _read_trial_anchor() -> str | None:
-    """读取试用锚点；损坏/缺失返回 None（可用性优先）。"""
+    """读取试用锚点；损坏/非 UTF-8/缺失返回 None（可用性优先，复审任务 4）。"""
     try:
         value = _trial_anchor_path().read_text(encoding="utf-8").strip()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     if not value:
         return None
@@ -405,6 +405,12 @@ def _get_license_data(company_id: int | None = None) -> dict:
     anchor = _read_trial_anchor()
     if anchor:
         clamped_anchor = _clamp_future_stamp(anchor, now)
+        if clamped_anchor != anchor:
+            # 复审任务 4：锚点为未来时间时回写钳制后的当前 UTC 时间，避免每次重读都无限续命
+            try:
+                _write_trial_anchor(clamped_anchor)
+            except OSError as exc:
+                _log.warning("回写钳制试用锚点失败（不影响使用）: %s", exc)
         earliest = _earliest_stamp(data.get("first_launch_at"), clamped_anchor)
         if earliest:
             data["first_launch_at"] = _clamp_future_stamp(earliest, now)
@@ -958,15 +964,17 @@ def activate(code: str, company_id: int | None = None) -> tuple[bool, str]:
 
     # 写入激活信息（含 Ed25519 签名用于运行时防篡改验签）
     # 签名直接从激活码中提取，无需作者私钥（用户端无私钥）
-    if _license_file_is_corrupted():
-        # 原文件损坏时拒绝盲目覆写，提示检查后再激活
-        return False, "许可证数据读取异常，请检查 license.json 后重试。"
-    try:
-        data = _get_license_data(company_id)
-    except Exception:
-        # O-新24：读取异常时不能把激活接口打成 500，也不能覆盖用户数据
-        _log.exception("读取许可证数据失败")
-        return False, "许可证数据读取异常，请检查 license.json 后重试。"
+    # 复审任务 4：原文件损坏时允许合法激活码恢复覆盖（失败时前面已提前返回，绝不动原文件）
+    corrupted = _license_file_is_corrupted()
+    if corrupted:
+        data: dict = {}
+    else:
+        try:
+            data = _get_license_data(company_id)
+        except Exception:
+            # O-新24：读取异常时不能把激活接口打成 500，也不能覆盖用户数据
+            _log.exception("读取许可证数据失败")
+            return False, "许可证数据读取异常，请检查 license.json 后重试。"
 
     # 降级保护（审计 P2-3）：若本机已有更长有效期的有效付费许可，拒绝被旧码覆盖缩短
     if (

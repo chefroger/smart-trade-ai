@@ -175,7 +175,7 @@
       var stage = el('div', 'sw-stage'); stage.appendChild(this.cv);
       var hud = el('div', 'sw-hud');
       var hl = el('span', 'lbl'); var t2 = el('span', 'tri'); t2.style.marginRight = '8px';
-      hl.appendChild(t2); hl.appendChild(document.createTextNode('/// SURVEILLANCE · 监视画面'));
+      hl.appendChild(t2); hl.appendChild(document.createTextNode('/// LIVE FEED · 实时画面'));
       this.countEl = el('span', 'lbl', '0 / 0 SOURCES');
       hud.appendChild(hl); hud.appendChild(this.countEl);
       stage.appendChild(hud); stage.appendChild(center);

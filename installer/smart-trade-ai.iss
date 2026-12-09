@@ -191,12 +191,86 @@ end;
 // 卸载后默认完整保留用户数据目录（~/.trade、%LOCALAPPDATA%\trade、~/.hermes、%LOCALAPPDATA%\hermes）。
 // 仅在非静默卸载、且用户于二次确认框中明确点击「是」时才删除全部用户数据（含 trade.db、license.json、公司目录与 Hermes 配置）；
 // 默认按钮为「否（保留）」。
+// 复审任务 3：校验自定义 TRADE_HOME / HERMES_HOME 是否允许卸载删除
+// 拒绝盘符根、用户主目录、系统目录等宽目录，并要求存在对应特征文件/子目录
+function IsSafeCustomDataDir(const DirPath, Kind: String): Boolean;
+var
+  Norm, Blocked: String;
+  I, SlashCount: Integer;
+begin
+  Result := False;
+  Norm := RemoveBackslashUnlessRoot(Trim(DirPath));
+  if (Norm = '') or (not DirExists(Norm)) then
+    Exit;
+
+  // 拒绝盘符根（如 C:\ / D:）
+  if (Length(Norm) <= 3) and (Length(Norm) >= 2) and (Norm[2] = ':') then
+    Exit;
+
+  // 拒绝 UNC 根（\\server 或 \\server\share）
+  if (Length(Norm) >= 2) and (Norm[1] = '\') and (Norm[2] = '\') then
+  begin
+    SlashCount := 0;
+    for I := 3 to Length(Norm) do
+      if Norm[I] = '\' then
+        SlashCount := SlashCount + 1;
+    if SlashCount < 2 then
+      Exit;
+  end;
+
+  // 拒绝常见宽目录：用户主目录、AppData、Program Files、Windows、Temp、桌面、文档
+  Blocked := RemoveBackslashUnlessRoot(Trim(GetEnv('USERPROFILE')));
+  if (Blocked <> '') and (CompareText(Norm, Blocked) = 0) then Exit;
+  Blocked := RemoveBackslashUnlessRoot(ExpandConstant('{localappdata}'));
+  if (Blocked <> '') and (CompareText(Norm, Blocked) = 0) then Exit;
+  Blocked := RemoveBackslashUnlessRoot(ExpandConstant('{userappdata}'));
+  if (Blocked <> '') and (CompareText(Norm, Blocked) = 0) then Exit;
+  Blocked := RemoveBackslashUnlessRoot(Trim(GetEnv('PROGRAMFILES')));
+  if (Blocked <> '') and (CompareText(Norm, Blocked) = 0) then Exit;
+  Blocked := RemoveBackslashUnlessRoot(Trim(GetEnv('PROGRAMFILES(X86)')));
+  if (Blocked <> '') and (CompareText(Norm, Blocked) = 0) then Exit;
+  Blocked := RemoveBackslashUnlessRoot(Trim(GetEnv('SYSTEMROOT')));
+  if (Blocked <> '') and (CompareText(Norm, Blocked) = 0) then Exit;
+  Blocked := RemoveBackslashUnlessRoot(Trim(GetEnv('WINDIR')));
+  if (Blocked <> '') and (CompareText(Norm, Blocked) = 0) then Exit;
+  Blocked := RemoveBackslashUnlessRoot(Trim(GetEnv('TEMP')));
+  if (Blocked <> '') and (CompareText(Norm, Blocked) = 0) then Exit;
+  Blocked := RemoveBackslashUnlessRoot(Trim(GetEnv('TMP')));
+  if (Blocked <> '') and (CompareText(Norm, Blocked) = 0) then Exit;
+  Blocked := RemoveBackslashUnlessRoot(ExpandConstant('{userdesktop}'));
+  if (Blocked <> '') and (CompareText(Norm, Blocked) = 0) then Exit;
+  Blocked := RemoveBackslashUnlessRoot(ExpandConstant('{commondesktop}'));
+  if (Blocked <> '') and (CompareText(Norm, Blocked) = 0) then Exit;
+  Blocked := RemoveBackslashUnlessRoot(ExpandConstant('{userdocs}'));
+  if (Blocked <> '') and (CompareText(Norm, Blocked) = 0) then Exit;
+
+  // 必须包含 Trade / Hermes 特征文件或子目录才允许删除
+  if Kind = 'trade' then
+  begin
+    Result :=
+      FileExists(AddBackslash(Norm) + 'data\trade.db') or
+      FileExists(AddBackslash(Norm) + 'data\license.json') or
+      DirExists(AddBackslash(Norm) + 'companies') or
+      DirExists(AddBackslash(Norm) + 'backups');
+  end
+  else if Kind = 'hermes' then
+  begin
+    Result :=
+      FileExists(AddBackslash(Norm) + '.env') or
+      FileExists(AddBackslash(Norm) + 'config.yaml') or
+      DirExists(AddBackslash(Norm) + 'skills') or
+      DirExists(AddBackslash(Norm) + 'memories');
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-// 卸载后无条件清理旧版自启计划任务与 Trade.lnk，并询问是否删除全部用户数据（审计 P1-8 & P2-24）
+// 卸载后无条件清理旧版自启计划任务与 Trade.lnk，并询问是否删除全部用户数据（审计 P1-8 & P2-24 & 复审任务 3）
 var
   UserProfileDir, LocalAppDataDir: String;
   TradeDotDir, TradeLocalDir, HermesDotDir, HermesLocalDir: String;
   CustomTradeHome, CustomHermesHome: String;
+  SafeCustomTrade, SafeCustomHermes: Boolean;
+  SkippedText: String;
   UserDesktopLnk, CommonDesktopLnk: String;
   ResultCode: Integer;
   PromptText: String;
@@ -227,7 +301,7 @@ begin
   HermesDotDir := AddBackslash(UserProfileDir) + '.hermes';
   HermesLocalDir := AddBackslash(LocalAppDataDir) + 'hermes';
 
-  // 审计 P2-24：动态读取自定义 TRADE_HOME / HERMES_HOME 环境变量，避免卸载漏删自定义目录
+  // 审计 P2-24 & 复审任务 3：动态读取自定义 TRADE_HOME / HERMES_HOME 并通过宽目录护栏校验
   CustomTradeHome := RemoveBackslashUnlessRoot(Trim(GetEnv('TRADE_HOME')));
   if (CompareText(CustomTradeHome, RemoveBackslashUnlessRoot(TradeDotDir)) = 0) or
      (CompareText(CustomTradeHome, RemoveBackslashUnlessRoot(TradeLocalDir)) = 0) then
@@ -238,11 +312,19 @@ begin
      (CompareText(CustomHermesHome, RemoveBackslashUnlessRoot(HermesLocalDir)) = 0) then
     CustomHermesHome := '';
 
+  SafeCustomTrade := (CustomTradeHome <> '') and IsSafeCustomDataDir(CustomTradeHome, 'trade');
+  SafeCustomHermes := (CustomHermesHome <> '') and IsSafeCustomDataDir(CustomHermesHome, 'hermes');
+
+  SkippedText := '';
+  if (CustomTradeHome <> '') and DirExists(CustomTradeHome) and (not SafeCustomTrade) then
+    SkippedText := SkippedText + '  - ' + CustomTradeHome + ' (TRADE_HOME，未删除)' + #13#10;
+  if (CustomHermesHome <> '') and DirExists(CustomHermesHome) and (not SafeCustomHermes) then
+    SkippedText := SkippedText + '  - ' + CustomHermesHome + ' (HERMES_HOME，未删除)' + #13#10;
+
   HasAnyData :=
     DirExists(TradeDotDir) or DirExists(TradeLocalDir) or
     DirExists(HermesDotDir) or DirExists(HermesLocalDir) or
-    ((CustomTradeHome <> '') and DirExists(CustomTradeHome)) or
-    ((CustomHermesHome <> '') and DirExists(CustomHermesHome));
+    SafeCustomTrade or SafeCustomHermes;
 
   if not HasAnyData then
     Exit;
@@ -253,10 +335,14 @@ begin
     '  - ' + TradeLocalDir + #13#10 +
     '  - ' + HermesDotDir + #13#10 +
     '  - ' + HermesLocalDir + #13#10;
-  if (CustomTradeHome <> '') and DirExists(CustomTradeHome) then
+  if SafeCustomTrade then
     PromptText := PromptText + '  - ' + CustomTradeHome + ' (TRADE_HOME)' + #13#10;
-  if (CustomHermesHome <> '') and DirExists(CustomHermesHome) then
+  if SafeCustomHermes then
     PromptText := PromptText + '  - ' + CustomHermesHome + ' (HERMES_HOME)' + #13#10;
+  if SkippedText <> '' then
+    PromptText := PromptText + #13#10 +
+      '以下自定义目录未通过安全校验（宽目录或缺少特征文件），已跳过、未删除：' + #13#10 +
+      SkippedText;
   PromptText := PromptText + #13#10 +
     '是否要一并删除上述全部个人数据？（推荐选「否」以保留数据，重装或升级后可直接继续使用）';
 
@@ -266,7 +352,7 @@ begin
     if DirExists(TradeLocalDir) then DelTree(TradeLocalDir, True, True, True);
     if DirExists(HermesDotDir) then DelTree(HermesDotDir, True, True, True);
     if DirExists(HermesLocalDir) then DelTree(HermesLocalDir, True, True, True);
-    if (CustomTradeHome <> '') and DirExists(CustomTradeHome) then DelTree(CustomTradeHome, True, True, True);
-    if (CustomHermesHome <> '') and DirExists(CustomHermesHome) then DelTree(CustomHermesHome, True, True, True);
+    if SafeCustomTrade then DelTree(CustomTradeHome, True, True, True);
+    if SafeCustomHermes then DelTree(CustomHermesHome, True, True, True);
   end;
 end;

@@ -1006,6 +1006,7 @@ class TestCorruptLicenseFileDefense:
                           "signature": b"\x00"},
         )
 
+        # 复审任务 4：损坏文件遇到合法激活码应允许恢复覆盖，激活成功且写入合法 JSON
         ok, msg = license_mod.activate("TRADE-VALIDFORMAT")
-        assert ok is False
-        assert "读取" in msg
+        assert ok is True
+        assert "激活成功" in msg

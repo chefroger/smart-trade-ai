@@ -258,11 +258,6 @@ def warm_cache(paths, *, tenant_id, limit: int | None = None) -> int:
         for path in paths:
             if warmed >= total:
                 break
-            # 每日累计预热文件数硬上限（审计 P1-5）
-            with _WARM_LOCK:
-                if _WARM_DAILY_COUNTS.get(today_key, 0) >= daily_limit:
-                    _log.warning("公司 %s 今日后台文档预热已达上限（%d 个），停止预热", tenant_id, daily_limit)
-                    break
             if _is_daily_budget_exceeded(_cid):
                 _log.warning("公司 %s 今日预算已达上限，停止剩余文档预热", tenant_id)
                 break
@@ -280,17 +275,43 @@ def warm_cache(paths, *, tenant_id, limit: int | None = None) -> int:
                 if existing.attempts >= MAX_CACHE_ATTEMPTS:
                     continue
             inflight_key = (str(tenant_id), digest)
+            # 复审任务 5：提取前在同一把锁内原子占额 + 并发去重，杜绝并发穿透每日上限
+            quota_exhausted = False
+            already_inflight = False
             with _WARM_LOCK:
-                # 并发去重：同一租户同一文件正在预热中则跳过，避免重复调模型
-                if inflight_key in _WARM_INFLIGHT:
-                    continue
-                _WARM_INFLIGHT.add(inflight_key)
+                cur_count = _WARM_DAILY_COUNTS.get(today_key, 0)
+                if cur_count >= daily_limit:
+                    quota_exhausted = True
+                elif inflight_key in _WARM_INFLIGHT:
+                    already_inflight = True
+                else:
+                    _WARM_INFLIGHT.add(inflight_key)
+                    _WARM_DAILY_COUNTS[today_key] = cur_count + 1
+            if quota_exhausted:
+                _log.warning("公司 %s 今日后台文档预热已达上限（%d 个），停止预热", tenant_id, daily_limit)
+                break
+            if already_inflight:
+                continue
             attempts = existing.attempts + 1 if existing else 1
             try:
                 result = asyncio.run(extract_document(path, company_id=_cid))
             except Exception as exc:
-                # 单个文件的解析/提取异常不能带走整轮预热线程。
+                # 单个文件的解析/提取异常不能带走整轮预热线程；
+                # 复审任务 5：已预留的当日额度不退回，并落库 failed 标记防止无限重试
                 _log.warning("预热提取失败（%s）：%s", path, exc)
+                try:
+                    doc_cache.save(
+                        conn,
+                        to_cache_entry(
+                            _failed("extract_exception"),
+                            tenant_id=tenant_id,
+                            sha256=digest,
+                            model=model_key,
+                            attempts=attempts,
+                        ),
+                    )
+                except Exception:
+                    pass
                 continue
             finally:
                 with _WARM_LOCK:
@@ -299,8 +320,6 @@ def warm_cache(paths, *, tenant_id, limit: int | None = None) -> int:
                 result, tenant_id=tenant_id, sha256=digest,
                 model=model_key, attempts=attempts,
             ))
-            with _WARM_LOCK:
-                _WARM_DAILY_COUNTS[today_key] = _WARM_DAILY_COUNTS.get(today_key, 0) + 1
             warmed += 1
     except (sqlite3.Error, OSError) as exc:
         _log.debug("预热文档缓存失败（不影响主流程）：%s", exc)
