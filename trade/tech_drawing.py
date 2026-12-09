@@ -192,6 +192,19 @@ def _call_llm(prompt: str, images: list[bytes] | None = None) -> dict | None:
             temperature=0.1,
             max_tokens=2000,
         )
+        # 审计 P2-22：补齐图纸分析 LLM 调用记账，失败静默不影响图纸解析
+        try:
+            from trade.usage import record_response_usage
+
+            record_response_usage(
+                getattr(response, "usage", None),
+                skill="tech-drawing",
+                provider=str(kwargs.get("provider") or ""),
+                model=model,
+                company_id=int(kwargs.get("company_id") or 0),
+            )
+        except Exception:
+            pass
         parsed = parse_json_object(response.choices[0].message.content)
         if parsed is None:
             _log.warning("图纸分析结果不是有效 JSON，已放弃本次结果")

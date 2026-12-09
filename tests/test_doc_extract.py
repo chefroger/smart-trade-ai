@@ -18,6 +18,7 @@ from trade import doc_cache, doc_extract
 # 只改文本不改版本会直接失败（旧版本号对不上新指纹）。
 TRADE_EXTRACTOR_FINGERPRINTS = {
     "5": "f00ed89d6b950c30158799bed773ce317a376a1bfbae6c5e731bd8edd844953c",
+    "6": "1e835ad40091c4d84872080f13928a3e5a2cb9a55852844742b69762354cf23a",
 }
 
 
@@ -198,14 +199,17 @@ class TestParsing:
         scanned.close()
         assert doc_extract.parse_document(scanned_path).needs_ocr is True
 
-        # 混合 PDF：一页有文字、一页没有 → 不写缓存（无法确认整份读过）
+        # 混合 PDF（审计 P2-17）：一页有文字、一页空白 → 保留有文字页并披露空白页，不再整份判 needs_ocr
         mixed_path = tmp_path / "mixed.pdf"
         mixed = fitz.open()
         mixed.new_page().insert_text((72, 72), "page one")
         mixed.new_page()
         mixed.save(mixed_path)
         mixed.close()
-        assert doc_extract.parse_document(mixed_path).needs_ocr is True
+        mixed_parsed = doc_extract.parse_document(mixed_path)
+        assert mixed_parsed.needs_ocr is False
+        assert "page one" in mixed_parsed.text
+        assert "1 页为空白页" in mixed_parsed.text
 
     def test_unsupported_type(self, tmp_path):
         path = tmp_path / "raw.bin"

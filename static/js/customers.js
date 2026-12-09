@@ -2285,10 +2285,7 @@ function renderProfilePrefsSection(cid, factsPayload, giftsPayload, people, dela
                 '<p class="muted"><a href="#" class="profile-edit-gift">' + t('profile.edit') + '</a> · ' +
                 '<a href="#" class="profile-void-gift">' + t('profile.void') + '</a>' +
                 (g.source_type === 'manual' ? (' · <a href="#" class="profile-del-gift">' + t('profile.delete') + '</a>') : '') +
-                (isAsk ? '' : (' · <label class="profile-ai-lab"><input type="checkbox" class="profile-ai-vis-gift"' +
-                    (g.ai_visible ? ' checked' : '') + '> <span class="ai-state" data-on="' +
-                    esc(t('profile.ai_on')) + '" data-off="' + esc(t('profile.ai_off')) + '"></span> ' +
-                    t('profile.ai_use') + '</label>')) +
+                ' · <span class="muted">敏感往来不发送给 AI</span>' +
                 '</p></article>';
         });
     }

@@ -1676,6 +1676,7 @@ def build_briefing(
         # 联系人姓名属于基础业务事实，始终保留以便正确称呼
         contact_parts.append(f"联系人: {contact_name}")
 
+    has_contact_channel = False
     if include_contact:
         # 命中外联/单据场景，注入完整联系方式与地址
         email = (extra2.get("email") or "").strip()
@@ -1686,22 +1687,31 @@ def build_briefing(
         address = (extra1.get("address") or extra2.get("address") or "").strip()
         if email:
             contact_parts.append(f"邮箱: {email}")
+            has_contact_channel = True
         if phone:
             contact_parts.append(f"电话: {phone}")
+            has_contact_channel = True
         if whatsapp:
             contact_parts.append(f"WhatsApp: {whatsapp}")
+            has_contact_channel = True
         if wechat:
             contact_parts.append(f"微信: {wechat}")
+            has_contact_channel = True
         if linkedin:
             contact_parts.append(f"LinkedIn: {linkedin}")
+            has_contact_channel = True
         if address:
             contact_parts.append(f"地址: {address}")
+            has_contact_channel = True
 
     if contact_parts:
         lines.append("**联系方式**：" + "，".join(contact_parts))
     if not include_contact:
         # 未注入联系方式时附加防幻觉提示（3.3 核查确认无 database/contacts 查询工具）
         lines.append("（联系方式默认未附；如任务确实需要联系方式，留空或问用户，严禁编造。）")
+    elif not has_contact_channel:
+        # 审计 P2-10：触发了注入但库里联系方式全空时，同样必须附加防幻觉提示
+        lines.append("（当前客户未登记任何联系方式；如任务需要联系方式，请留空或询问用户，严禁编造。）")
 
     # 2b. 其他联系人（contacts 表；缺表静默省略，不挡聊天）
     try:
@@ -1739,6 +1749,11 @@ def build_briefing(
 
         section = briefing_profile_section(customer_id, company_id=company_id)
         if section:
+            if not include_contact:
+                # 审计 P2-11：未开启联系方式注入时，画像自由文本同样过 PII 脱敏防止侧漏
+                from trade.pii_redact import redact_pii
+
+                section = redact_pii(section)
             lines.append(section)
     except Exception:
         pass

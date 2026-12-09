@@ -629,30 +629,40 @@ def record_response_usage(
         return 0.0
 
     own_conn = conn is None
-    try:
-        if own_conn:
-            from trade.database import get_connection
+    last_exc: Exception | None = None
+    # 审计 P2-40：遇到短暂锁库等写入失败时重试一次，降低账本漏记概率
+    for attempt in range(2):
+        try:
+            if own_conn:
+                from trade.database import get_connection
 
-            conn = get_connection()
-        assert conn is not None
-        return record_usage(
-            conn,
-            skill=skill,
-            provider=provider,
-            model=model,
-            prompt_tokens=parsed["prompt_tokens"],
-            completion_tokens=parsed["completion_tokens"],
-            cache_hit_tokens=parsed["cache_hit_tokens"] if parsed["has_cache_data"] else None,
-            cache_miss_tokens=parsed["cache_miss_tokens"] if parsed["has_cache_data"] else None,
-            company_id=company_id,
-            ts=ts,
-        )
-    except Exception as e:
-        logger.warning("辅助模型用量记录失败（不影响主流程）: %s", e)
-        return 0.0
-    finally:
-        if own_conn and conn is not None:
-            conn.close()
+                conn = get_connection()
+            assert conn is not None
+            return record_usage(
+                conn,
+                skill=skill,
+                provider=provider,
+                model=model,
+                prompt_tokens=parsed["prompt_tokens"],
+                completion_tokens=parsed["completion_tokens"],
+                cache_hit_tokens=parsed["cache_hit_tokens"] if parsed["has_cache_data"] else None,
+                cache_miss_tokens=parsed["cache_miss_tokens"] if parsed["has_cache_data"] else None,
+                company_id=company_id,
+                ts=ts,
+            )
+        except Exception as e:
+            last_exc = e
+            if attempt == 0:
+                continue
+        finally:
+            if own_conn and conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = None
+    logger.warning("辅助模型用量记录失败（已重试，不影响主流程）: %s", last_exc)
+    return 0.0
 
 
 def _day_start_ts() -> float:
@@ -689,24 +699,30 @@ def tokens_today(conn: sqlite3.Connection, company_id: int) -> int:
     return int(row[0] or 0)
 
 
-def daily_budget_state(company_id: int) -> tuple[int, int]:
-    """返回 (今日已用, 上限)；上限 0 表示不限。
-
-    额度只用于界面提示，不再拦截聊天（2026-10-26 用户决定）；读库失败返回
-    (0, 上限) —— 展示 0 好过把整个请求打挂。
-    """
+def daily_budget_state_checked(company_id: int) -> tuple[int, int, bool]:
+    """返回 (今日已用, 上限, 是否读取失败)；上限 0 表示不限（审计 P2-38）。"""
     limit = daily_token_limit()
     try:
         from trade.database import get_connection
 
         conn = get_connection()
         try:
-            return tokens_today(conn, company_id), limit
+            return tokens_today(conn, company_id), limit, False
         finally:
             conn.close()
     except Exception as e:
-        logger.warning("读取今日用量失败（界面显示 0）: %s", e)
-        return 0, limit
+        logger.warning("读取今日用量失败（返回 read_failed=True）: %s", e)
+        return 0, limit, True
+
+
+def daily_budget_state(company_id: int) -> tuple[int, int]:
+    """返回 (今日已用, 上限)；上限 0 表示不限。
+
+    额度只用于界面提示，不再拦截聊天（2026-10-26 用户决定）；读库失败返回
+    (0, 上限) —— 展示 0 好过把整个请求打挂。
+    """
+    used, limit, _failed = daily_budget_state_checked(company_id)
+    return used, limit
 
 
 def record_agent_usage(

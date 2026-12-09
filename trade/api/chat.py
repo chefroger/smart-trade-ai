@@ -602,14 +602,24 @@ def _read_agent_tokens(agent) -> int:
     return prompt + completion
 
 
+# 审计 P2-39：软预算读取失败时的进程内缓存与保守兜底值（不阻塞聊天、也不放开为无限）
+_LAST_SOFT_BUDGET: dict[tuple[int, str], int | None] = {}
+_FALLBACK_SOFT_BUDGET_TOKENS = 80_000
+
+
 def _resolve_chat_soft_budget(company_id: int, skill: str) -> int | None:
-    """查询本次对话的软 token 预算；读库异常时返回 None（不设上限、不阻塞聊天）。"""
+    """查询本次对话的软 token 预算；读库异常时回退上次缓存或保守默认值（不阻塞聊天）。"""
+    cache_key = (int(company_id), str(skill or ""))
     conn = None
     try:
         conn = get_connection()
-        return usage_module.resolve_soft_token_budget(conn, company_id, skill)
-    except Exception:  # noqa: BLE001 — 软预算读取失败降级为不设上限
-        return None
+        budget = usage_module.resolve_soft_token_budget(conn, company_id, skill)
+        _LAST_SOFT_BUDGET[cache_key] = budget
+        return budget
+    except Exception as exc:  # noqa: BLE001 — 读库失败不阻塞聊天，用缓存/保守默认值兜底
+        fallback = _LAST_SOFT_BUDGET.get(cache_key, _FALLBACK_SOFT_BUDGET_TOKENS)
+        _log.warning("软预算读取失败，使用兜底值 %s: %s", fallback, exc)
+        return fallback
     finally:
         if conn is not None:
             try:
@@ -832,7 +842,7 @@ def usage_today(response: Response, cid: int = Depends(require_company)):
     会一直显示旧值（实测升级后仍显示 2,000,000）。
     """
     response.headers["Cache-Control"] = "no-store"
-    used, limit = usage_module.daily_budget_state(cid)
+    used, limit, read_failed = usage_module.daily_budget_state_checked(cid)
     cost_cny = None
     cost_usd = 0.0
     calls = 0
@@ -851,12 +861,13 @@ def usage_today(response: Response, cid: int = Depends(require_company)):
             search_cost_cny = tsum.get("search_cost_cny")
         finally:
             conn.close()
-    except Exception:  # noqa: BLE001 — 费用汇总读取失败不影响原有额度字段
-        pass
+    except Exception:  # noqa: BLE001 — 费用汇总读取失败标 read_failed，不阻塞响应
+        read_failed = True
     return {
         "used": used,
         "limit": limit,  # 0 = 不限
         "exceeded": bool(limit and used >= limit),
+        "read_failed": read_failed,
         "cost_cny": cost_cny,
         "cost_usd": cost_usd,
         "calls": calls,
@@ -1836,6 +1847,9 @@ async def trade_chat_stream(
                         _log.warning("Agent returned empty in stream, retry %d/%d", attempt + 1, _MAX_AGENT_RETRIES)
                         time.sleep(2 ** attempt)
                         continue
+                    # 审计 P2-15：重试耗尽后仍为空响应，按失败处理，绝不作为正常回答入库及长期记忆
+                    _emit_threadsafe("error", {"message": "Agent 返回了空响应，请稍后重试。"})
+                    return None
 
                 return _finalize(result, elapsed)
             except ImportError as exc:

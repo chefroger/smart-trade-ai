@@ -18,7 +18,9 @@ import logging
 import os
 import re
 import sqlite3
+import threading
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -31,12 +33,21 @@ DEFAULT_EXTRACT_TIMEOUT = 60.0
 MAX_CACHE_ATTEMPTS = 3
 # 单次请求最多预热多少个文件（大目录靠多次请求逐步建缓存，不卡主流程）。
 DEFAULT_WARM_LIMIT = 5
+# 每公司每日累计后台预热硬上限（审计 P1-5：封死反复对话无限烧 token）
+DEFAULT_WARM_DAILY_LIMIT = 30
+# 单次文档抽取送入模型的原文字符预算（审计 P2-23：避免 12 万字全文无预算送审）
+DEFAULT_EXTRACT_PROMPT_CHARS = 30_000
 _MAX_TEXT_CHARS = 120_000
 _MAX_TABLE_ROWS = 200
 _MAX_TABLE_COLS = 50
 _MAX_SHEETS = 3
 _MAX_PARSED_FACTS = 500
 _MAX_MODEL_FACTS = 300
+
+# 后台预热并发去重与每日累计计数（进程内轻量状态，绝不阻塞聊天）
+_WARM_LOCK = threading.Lock()
+_WARM_INFLIGHT: set[tuple[str, str]] = set()
+_WARM_DAILY_COUNTS: dict[tuple[str, str], int] = {}
 
 _TEXT_SUFFIXES = frozenset({
     ".txt", ".md", ".markdown", ".json", ".yaml", ".yml", ".xml",
@@ -48,6 +59,21 @@ _SUBTOTAL_RE = re.compile(r"(合计|小计|总计|total|subtotal)", re.IGNORECAS
 _NUM_UNIT_RE = re.compile(
     r"^\s*(?:([^\d\s]{1,8})\s*)?([-+]?\d[\d,]*(?:\.\d+)?)\s*([^\d\s].*)?$"
 )
+# P2-16：识别明显属于日期/时间/HS 码/编码类的单元格，避免被 _split_value_unit 拆碎
+_DATE_OR_TIME_RE = re.compile(
+    r"^(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|\d{1,2}:\d{2}(?::\d{2})?)$"
+)
+_MULTI_DOT_CODE_RE = re.compile(r"^\d+(?:\.\d+){2,}$")
+_ALLOWED_CURRENCY_PREFIXES = frozenset({
+    "$", "¥", "￥", "€", "£", "USD", "EUR", "CNY", "RMB", "GBP", "HKD", "JPY", "AUD", "CAD", "SGD", "CHF", "US$", "HK$",
+})
+_ALLOWED_UNIT_SUFFIXES = frozenset({
+    "%", "usd", "eur", "cny", "rmb", "gbp", "hkd", "jpy",
+    "kg", "kgs", "g", "mg", "lb", "lbs", "oz", "ton", "tons", "mt", "t",
+    "mm", "cm", "m", "km", "in", "ft", "sqm", "m2", "m3", "cbm", "l", "ml",
+    "pc", "pcs", "set", "sets", "unit", "units", "box", "boxes", "ctn", "ctns", "bag", "bags", "roll", "rolls",
+    "元", "万元", "美元", "欧元", "人民币", "件", "个", "套", "箱", "台", "吨", "千克", "公斤", "克", "米", "厘米", "毫米", "天", "日", "周", "月", "年",
+})
 
 CLASSIFY_RULES = """\
 ## 分类（doc_kind，必填）
@@ -162,12 +188,50 @@ def _warm_limit() -> int:
     return value if value > 0 else DEFAULT_WARM_LIMIT
 
 
+def _warm_daily_limit() -> int:
+    """返回每公司每日累计后台预热文件数上限（可通过 TRADE_WARM_DAILY_LIMIT 覆写）。"""
+    raw = os.environ.get("TRADE_WARM_DAILY_LIMIT", "").strip()
+    if not raw:
+        return DEFAULT_WARM_DAILY_LIMIT
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_WARM_DAILY_LIMIT
+    return value if value > 0 else DEFAULT_WARM_DAILY_LIMIT
+
+
+def _extract_prompt_char_limit() -> int:
+    """返回单次文档抽取送入模型的原文字符预算上限（审计 P2-23）。"""
+    raw = os.environ.get("TRADE_EXTRACT_MAX_PROMPT_CHARS", "").strip()
+    if not raw:
+        return DEFAULT_EXTRACT_PROMPT_CHARS
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_EXTRACT_PROMPT_CHARS
+    return value if value > 0 else DEFAULT_EXTRACT_PROMPT_CHARS
+
+
+def _is_daily_budget_exceeded(company_id: int) -> bool:
+    """检查当日 token 预算是否已超限；仅用于拦截后台预热，异常时降级返回 False。"""
+    if company_id <= 0:
+        return False
+    try:
+        from trade import usage as usage_module
+
+        used, budget_limit = usage_module.daily_budget_state(company_id)
+        return bool(budget_limit and used >= budget_limit)
+    except Exception:
+        return False
+
+
 def warm_cache(paths, *, tenant_id, limit: int | None = None) -> int:
     """best-effort 预热：缓存未命中的文件做一次提取并写回。
 
     只在主流程已经读完文件后调用；任何失败都静默回落（不阻断聊天）。
     同一文件已有 complete/unclassified 行则跳过；failed 行最多重试
     `MAX_CACHE_ATTEMPTS` 次。
+    审计 P1-5 护栏：单公司每日累计预热上限 + 当日预算硬拦截 + 同文件并发去重。
     """
     if not doc_cache.cache_enabled():
         return 0
@@ -176,6 +240,15 @@ def warm_cache(paths, *, tenant_id, limit: int | None = None) -> int:
         return 0
     model_key = resolved[2]
     total = limit if limit is not None else _warm_limit()
+    daily_limit = _warm_daily_limit()
+    today_key = (str(tenant_id), datetime.now().strftime("%Y-%m-%d"))
+    _cid = int(tenant_id) if str(tenant_id or "").isdigit() else 0
+
+    # 预算硬拦截：当日已超预算时直接跳过后台预热，防止持续烧 token
+    if _is_daily_budget_exceeded(_cid):
+        _log.warning("公司 %s 今日预算已达上限，跳过后台文档预热", tenant_id)
+        return 0
+
     warmed = 0
     conn = None
     try:
@@ -184,6 +257,14 @@ def warm_cache(paths, *, tenant_id, limit: int | None = None) -> int:
         conn = get_connection()
         for path in paths:
             if warmed >= total:
+                break
+            # 每日累计预热文件数硬上限（审计 P1-5）
+            with _WARM_LOCK:
+                if _WARM_DAILY_COUNTS.get(today_key, 0) >= daily_limit:
+                    _log.warning("公司 %s 今日后台文档预热已达上限（%d 个），停止预热", tenant_id, daily_limit)
+                    break
+            if _is_daily_budget_exceeded(_cid):
+                _log.warning("公司 %s 今日预算已达上限，停止剩余文档预热", tenant_id)
                 break
             try:
                 digest = doc_cache.file_sha256(path)
@@ -198,18 +279,28 @@ def warm_cache(paths, *, tenant_id, limit: int | None = None) -> int:
                     continue
                 if existing.attempts >= MAX_CACHE_ATTEMPTS:
                     continue
+            inflight_key = (str(tenant_id), digest)
+            with _WARM_LOCK:
+                # 并发去重：同一租户同一文件正在预热中则跳过，避免重复调模型
+                if inflight_key in _WARM_INFLIGHT:
+                    continue
+                _WARM_INFLIGHT.add(inflight_key)
             attempts = existing.attempts + 1 if existing else 1
             try:
-                _cid = int(tenant_id) if str(tenant_id or "").isdigit() else 0
                 result = asyncio.run(extract_document(path, company_id=_cid))
             except Exception as exc:
                 # 单个文件的解析/提取异常不能带走整轮预热线程。
                 _log.warning("预热提取失败（%s）：%s", path, exc)
                 continue
+            finally:
+                with _WARM_LOCK:
+                    _WARM_INFLIGHT.discard(inflight_key)
             doc_cache.save(conn, to_cache_entry(
                 result, tenant_id=tenant_id, sha256=digest,
                 model=model_key, attempts=attempts,
             ))
+            with _WARM_LOCK:
+                _WARM_DAILY_COUNTS[today_key] = _WARM_DAILY_COUNTS.get(today_key, 0) + 1
             warmed += 1
     except (sqlite3.Error, OSError) as exc:
         _log.debug("预热文档缓存失败（不影响主流程）：%s", exc)
@@ -372,6 +463,13 @@ async def extract_document(
     clean_text = sanitize_document_text(
         parsed.text.strip(), filename=filename, preserve_bank_account=preserve_bank
     )
+    # 审计 P2-23：按预算上限截断送审原文并明示截断，避免单次抽取盲塞 12 万字
+    prompt_char_limit = _extract_prompt_char_limit()
+    if len(clean_text) > prompt_char_limit:
+        clean_text = (
+            clean_text[:prompt_char_limit]
+            + f"\n…（原文共 {len(clean_text)} 字，已按预算截取前 {prompt_char_limit} 字）"
+        )
     clean_facts = sanitize_document_facts(
         parsed.facts[:_MAX_PARSED_FACTS], preserve_bank_account=preserve_bank
     )
@@ -863,9 +961,13 @@ def _parse_pdf(path: Path) -> ParsedDocument:
             document.close()
         except Exception:
             pass
-    # 任一页没有文字层（扫描页/空白页）都不写缓存：无法确认这一页读过。
-    if not parts or empty_pages:
+    # 审计 P2-17：仅在全部页面无文字层时判 needs_ocr；部分空白页保留已提取文字并披露
+    if not parts:
         return ParsedDocument(path, needs_ocr=True)
+    if empty_pages:
+        parts.append(
+            f"（注：该 PDF 共 {len(parts) + empty_pages} 页，其中 {empty_pages} 页为空白页或无文字层，已省略。）"
+        )
     return _clip(ParsedDocument(path, text="\n\n".join(parts)))
 
 
@@ -924,10 +1026,29 @@ def _table_facts(
 
 
 def _split_value_unit(raw: str) -> tuple[str, str]:
-    """把 "USD 3.50" / "3.50 USD" / "12%" 拆成 (数值, 单位)；拆不出就原样。"""
-    match = _NUM_UNIT_RE.match(raw)
+    """把 "USD 3.50" / "3.50 USD" / "12%" 拆成 (数值, 单位)；编码/日期/时间原样保留（审计 P2-16）。"""
+    text = raw.strip()
+    if not text:
+        return raw, ""
+    # HS 码（如 8517.12.00）、日期（如 2024-01-15）、时间（如 10:30）原样保留
+    if _MULTI_DOT_CODE_RE.match(text) or _DATE_OR_TIME_RE.match(text):
+        return raw, ""
+    match = _NUM_UNIT_RE.match(text)
     if not match:
         return raw, ""
     prefix, number, suffix = match.groups()
-    unit = " ".join(part for part in (prefix, suffix) if part).strip()
+    p = (prefix or "").strip()
+    s = (suffix or "").strip()
+    # 纯数字直接返回
+    if not p and not s:
+        return number, ""
+    # 前缀仅允许常见货币符号/代码，防止把 PO2024001 / ABC-123 / SN-2024-088 拆碎
+    if p and p.upper() not in _ALLOWED_CURRENCY_PREFIXES and p not in _ALLOWED_CURRENCY_PREFIXES:
+        return raw, ""
+    # 后缀若存在，仅允许常见计量单位/货币/百分比（避免 .00 / :30 / -01-15 等碎片）
+    if s:
+        first_token = s.split()[0].rstrip(".").lower()
+        if first_token not in _ALLOWED_UNIT_SUFFIXES:
+            return raw, ""
+    unit = " ".join(part for part in (p, s) if part).strip()
     return number, unit

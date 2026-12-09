@@ -978,9 +978,8 @@ def update_gift(
     d, it, val, cur, gd = _validate_gift_fields(
         direction=d, item=it, approx_value=val, currency=cur, gift_date=gd,
     )
-    # 客户索要硬关 AI
-    if d == "客户索要":
-        ai_vis = 0
+    # 审计 P2-19：所有礼物往来均属高敏感商业信息，恒置 ai_visible=0，永不进 AI 上下文
+    ai_vis = 0
 
     fp = gift_fingerprint(d, it, gd, occ)
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1114,26 +1113,7 @@ def briefing_profile_section(customer_id: int, *, company_id: int) -> str:
     except Exception:
         pass
 
-    try:
-        if gifts_available():
-            n = 0
-            for g in list_gifts(customer_id, company_id=company_id, status="已确认"):
-                if g.get("direction") == "客户索要":
-                    continue  # 硬规矩：永不注入
-                if not int(g.get("ai_visible") or 0):
-                    continue
-                if n >= 5:
-                    break
-                item = (g.get("item") or "").strip()
-                direction = g.get("direction") or ""
-                bit = f"- [礼物·{direction}] {item}"
-                if g.get("gift_date"):
-                    bit += f"（{g['gift_date']}）"
-                if not _add(bit):
-                    break
-                n += 1
-    except Exception:
-        pass
+    # 审计 P2-19：所有礼物往来均属高敏感商业信息，恒不注入 AI 简报（与「家庭」敏感类拉齐）
 
     if not lines:
         return ""
@@ -1186,8 +1166,14 @@ def _parse_json_object(raw: str) -> dict | None:
     return None
 
 
-async def _call_extract_llm(messages: list, *, provider: str, model: str) -> str:
-    """无工具 LLM 调用。"""
+async def _call_extract_llm(
+    messages: list,
+    *,
+    provider: str,
+    model: str,
+    company_id: int = 0,
+) -> str:
+    """无工具 LLM 调用，并同步记录用量账本（审计 P2-22）。"""
     from agent.auxiliary_client import async_call_llm
 
     response = await async_call_llm(
@@ -1199,6 +1185,18 @@ async def _call_extract_llm(messages: list, *, provider: str, model: str) -> str
         timeout=90,
         reasoning_config={"enabled": True, "effort": "low"},
     )
+    try:
+        from trade.usage import record_response_usage
+
+        record_response_usage(
+            getattr(response, "usage", None),
+            skill="customer-profile",
+            provider=provider,
+            model=model,
+            company_id=company_id,
+        )
+    except Exception:
+        pass  # 记账失败不阻断画像提取
     from trade.doc_extract import _response_text
     return _response_text(response)
 
@@ -1609,7 +1607,7 @@ def extract_from_sources(
 
         try:
             raw = asyncio.run(_call_extract_llm(
-                messages, provider=provider, model=model,
+                messages, provider=provider, model=model, company_id=company_id,
             ))
         except Exception as exc:
             raise RuntimeError(f"提取失败：{exc}") from exc
