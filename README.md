@@ -132,12 +132,12 @@ Trade 已内置 **DeepSeek Search / Fetch** 作为默认联网搜索后端（未
 
 | 环境变量 | 作用 | 不配置时 |
 |---|---|---|
-| `TRADE_CONTACT_EMAIL` | SEC EDGAR 要求请求 UA 带真实联系邮箱 | 用项目维护者邮箱，SEC 可能拒绝请求 |
+| `TRADE_CONTACT_EMAIL` | SEC EDGAR 要求请求 UA 带真实联系邮箱 | 未配置或格式不合法时 EDGAR 层跳过（skipped） |
 | `GITHUB_TOKEN` | GitHub 公开资料查询配额 | 匿名 60 次/小时 |
 | `CERTSPOTTER_TOKEN` | 证书透明度查询配额 | 匿名严格限流，自动回退 crt.sh |
 
 配置方法：写进 Hermes 的环境文件 `~/.hermes/.env`（每行 `KEY=value`），重启 Trade 生效。
-这些变量只在本机进程内使用，不会上传到任何地方。
+Trade 是纯单机软件，没有开发者服务器，不会向开发者发送任何数据；执行背调时，上述变量仅按各公开数据源接口要求随请求直接发往对应服务商（如 SEC / GitHub / CertSpotter）。
 
 ### AI 输出仅供参考
 
@@ -398,9 +398,9 @@ $TradeHome\venv\Scripts\python.exe server.py
 
 ## 数据安全
 
-- **业务数据默认存储在本地**（`~/.trade/`），不上传任何服务器
+- **业务数据默认存储在本地**（`~/.trade/`）；使用 AI 分析时，仅将当前任务所需内容发送至 DeepSeek API（如配置了 Tavily Key，联网搜索查询词也会发往 Tavily）
 - 如使用 **Ollama 等本地模型**，可实现完整本地运行，数据完全不出电脑
-- 如使用 **DeepSeek 等云端 LLM**，用户输入和必要上下文会发送至所选服务商——不包含客户身份信息
+- 如使用 **DeepSeek 等云端 LLM**，用户输入和当前任务所需上下文会发送至所选服务商
 - 多公司数据隔离（`X-Company-ID` header）
 - 绑定 `127.0.0.1`，仅本机浏览器可访问；即使改用 `--host 0.0.0.0`，会话凭据也只下发给本机（见下方网络暴露警告）
 - **升级前自动备份数据库**到 `~/.trade/backups/`
