@@ -122,9 +122,9 @@ def _require_paid_feature() -> None:
     许可证读取异常时**放行**（可用性优先，不能因为读不到状态就锁住付费用户）。
     """
     try:
-        from trade.license import license_state
+        from trade.license import ensure_license_state
 
-        state, _message = license_state()
+        state, _message = ensure_license_state()
     except Exception:  # noqa: BLE001 — 读不到状态不阻断
         return
     if state != "active":

@@ -942,9 +942,9 @@ def _require_paid_chat_skill(
         return
 
     try:
-        from trade.license import license_state
+        from trade.license import ensure_license_state
 
-        state, _message = license_state()
+        state, _message = ensure_license_state()
     except Exception:  # noqa: BLE001 — 读不到许可证状态时不阻断付费用户
         return
 

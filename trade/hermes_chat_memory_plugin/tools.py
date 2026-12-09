@@ -600,9 +600,9 @@ def _check_supplier_license() -> str | None:
     读取异常时 fail-open 返回 None 放行。
     """
     try:
-        from trade.license import license_state
+        from trade.license import ensure_license_state
 
-        state, _message = license_state()
+        state, _message = ensure_license_state()
     except Exception:  # noqa: BLE001 — 读不到许可证状态时 fail-open 放行
         return None
     # 非 active 状态（试用/过期/异常）拦截，不返回数据也不执行写入

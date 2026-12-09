@@ -212,8 +212,8 @@ def _machine_id() -> str:
     cached = _binding_id(data)
 
     if hardware:
-        if cached != hardware and not data.get("signature"):
-            # 没有付费签名：缓存可以安全迁移到硬件
+        if cached != hardware and not data.get("signature") and not _license_file_is_corrupted():
+            # 没有付费签名且原文件未损坏：缓存可以安全迁移到硬件
             try:
                 data["_machine_id"] = hardware
                 _save_license_data(data)
@@ -226,11 +226,13 @@ def _machine_id() -> str:
         return cached
 
     mid = f"host:{_plat.node()}"
-    try:
-        data["_machine_id"] = mid
-        _save_license_data(data)
-    except Exception:
-        pass  # 持久化失败不影响使用，只是下次仍需重新检测
+    if not _license_file_is_corrupted():
+        # 原文件未损坏时才持久化兜底机器码，避免洗掉损坏的付费文件
+        try:
+            data["_machine_id"] = mid
+            _save_license_data(data)
+        except Exception:
+            pass  # 持久化失败不影响使用，只是下次仍需重新检测
     return mid
 
 # 暴力破解限流：持久化到 SQLite license_data 中，进程重启不清零
@@ -249,7 +251,10 @@ def _get_activate_attempts(company_id: int | None = None) -> list[float]:
 
 
 def _save_activate_attempts(attempts: list[float], company_id: int | None = None) -> None:
-    """将激活尝试时间戳持久化到 license_data（读取失败则跳过写入）。"""
+    """将激活尝试时间戳持久化到 license_data（读取失败或文件损坏则跳过写入）。"""
+    if _license_file_is_corrupted():
+        # 损坏的 license.json 绝不用「只有 attempts」覆盖原文件
+        return
     try:
         data = _get_license_data(company_id)
     except Exception:
@@ -344,28 +349,67 @@ def _earliest_stamp(*values: str | None) -> str | None:
     return best
 
 
+def _license_file_is_corrupted() -> bool:
+    """判断磁盘上的 license.json 是否存在且内容损坏（非 UTF-8、非合法 JSON 或非 dict）。"""
+    path = _license_file_path()
+    if not path.is_file():
+        # 文件尚未创建不算损坏
+        return False
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+        # 无法解码或解析失败，说明原文件已损坏，后续禁止覆盖写盘
+        return True
+    if not isinstance(raw, dict):
+        # 顶层非 JSON 对象同样视为损坏
+        return True
+    return False
+
+
+def _clamp_future_stamp(stamp: str, now: datetime) -> str:
+    """若试用起点晚于当前 UTC 时间，将其钳制为当前时间，防止改未来日期无限延长试用。"""
+    try:
+        parsed = datetime.fromisoformat(str(stamp))
+    except (TypeError, ValueError):
+        # 非法日期字符串留给上层容错逻辑处理
+        return str(stamp)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    if parsed > now:
+        # 未来时间戳一律钳制为当前 UTC 时间
+        return now.isoformat()
+    return str(stamp)
+
+
 def _get_license_data(company_id: int | None = None) -> dict:
     """读取全局 license 数据（一台电脑一份，所有公司共享）。
 
     company_id 参数保留向后兼容，实际被忽略。
-    试用起点取 license.json 与 Hermes 锚点的**最早值**（审计 P1-10）。
+    试用起点取 license.json 与 Hermes 锚点的**最早值**（审计 P1-10），
+    并对晚于当前时间的未来时间戳进行钳制（审计 P2-1）。
     """
     path = _license_file_path()
     data: dict = {}
     try:
         if path.is_file():
             data = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+        # 损坏或非 UTF-8 文件不在此处直接抛错，由调用方按损坏态处理且禁止覆盖写盘
         data = {}
     if not isinstance(data, dict):
         data = {}
+    now = datetime.now(UTC)
+    if data.get("first_launch_at"):
+        # 先钳制未来试用起点，防止把未来时间写入锚点「洗白」
+        data["first_launch_at"] = _clamp_future_stamp(str(data["first_launch_at"]), now)
     anchor = _read_trial_anchor()
     if anchor:
-        earliest = _earliest_stamp(data.get("first_launch_at"), anchor)
+        clamped_anchor = _clamp_future_stamp(anchor, now)
+        earliest = _earliest_stamp(data.get("first_launch_at"), clamped_anchor)
         if earliest:
-            data["first_launch_at"] = earliest
+            data["first_launch_at"] = _clamp_future_stamp(earliest, now)
     elif data.get("first_launch_at"):
-        # 老安装没有锚点：读到时顺手补写（失败只影响下一次，不影响本次）。
+        # 老安装没有锚点：读到合法起点时顺手补写（失败只影响下一次，不影响本次）。
         # 不做这步的话，升级用户删掉 license.json 仍能重置试用。
         try:
             _write_trial_anchor(str(data["first_launch_at"]))
@@ -471,6 +515,9 @@ def license_state(company_id: int | None = None) -> tuple[str, str]:
     只读判断，不会写 first_launch_at —— 供中间件/副驾门控频繁调用。
     到期是**软着陆**：数据仍可查看，只停起草；message 是给用户看的口径。
     """
+    if _license_file_is_corrupted():
+        # 磁盘上的 license.json 已损坏：不能静默重置成全新试用，直接报 tampered
+        return "tampered", "许可证数据读取异常，请使用激活码重新激活。"
     try:
         data = _get_license_data(company_id)
     except Exception:
@@ -549,6 +596,9 @@ def check_license(company_id: int | None = None) -> tuple[bool, str]:
     """
     global _LICENSE_WRITE_ERROR, _PROCESS_FIRST_LAUNCH
 
+    if _license_file_is_corrupted():
+        # 磁盘文件损坏时禁止覆写原文件，直接拒绝起草并提示重新激活
+        return False, "许可证数据读取异常，请重新激活后再起草。"
     try:
         data = _get_license_data(company_id)
     except Exception:
@@ -621,7 +671,10 @@ def is_read_only(company_id: int | None = None) -> bool:
 
 
 def days_remaining(company_id: int | None = None) -> int:
-    """返回剩余可用天数（到期日当天仍有效，返回 0 而非 -1）。"""
+    """返回剩余可用天数（到期日当天仍有效，返回 0 而非 -1；损坏数据返回 0）。"""
+    if _license_file_is_corrupted():
+        # 原文件损坏时按 0 天处理，绝不误报 30 天全新试用
+        return 0
     try:
         data = _get_license_data(company_id)
     except Exception:
@@ -632,13 +685,21 @@ def days_remaining(company_id: int | None = None) -> int:
 
     if (data.get("activated") and data.get("expires_at")
             and not _activation_owned_by_other_machine(data)):
-        expires = datetime.fromisoformat(data["expires_at"]).replace(tzinfo=UTC)
+        try:
+            expires = datetime.fromisoformat(data["expires_at"]).replace(tzinfo=UTC)
+        except (TypeError, ValueError):
+            # 到期日格式损坏时返回 0，与 license_state() 的 tampered 口径对齐
+            return 0
         # 使用日期对比确保到期日当天返回 0 而非 -1
         remaining = (expires.date() - now.date()).days
         return max(0, remaining)
 
     if "first_launch_at" in data:
-        first = datetime.fromisoformat(data["first_launch_at"]).replace(tzinfo=UTC)
+        try:
+            first = datetime.fromisoformat(data["first_launch_at"]).replace(tzinfo=UTC)
+        except (TypeError, ValueError):
+            # 试用起点格式损坏时返回 0，避免展示层抛 ValueError 500
+            return 0
         used = (now - first).days
         return max(0, _TRIAL_DAYS - used)
 
@@ -896,12 +957,35 @@ def activate(code: str, company_id: int | None = None) -> tuple[bool, str]:
 
     # 写入激活信息（含 Ed25519 签名用于运行时防篡改验签）
     # 签名直接从激活码中提取，无需作者私钥（用户端无私钥）
+    if _license_file_is_corrupted():
+        # 原文件损坏时拒绝盲目覆写，提示检查后再激活
+        return False, "许可证数据读取异常，请检查 license.json 后重试。"
     try:
         data = _get_license_data(company_id)
     except Exception:
         # O-新24：读取异常时不能把激活接口打成 500，也不能覆盖用户数据
         _log.exception("读取许可证数据失败")
         return False, "许可证数据读取异常，请检查 license.json 后重试。"
+
+    # 降级保护（审计 P2-3）：若本机已有更长有效期的有效付费许可，拒绝被旧码覆盖缩短
+    if (
+        data.get("activated")
+        and data.get("expires_at")
+        and not _activation_owned_by_other_machine(data)
+        and _verify_license(data)
+    ):
+        try:
+            existing_expires_raw = str(data["expires_at"])
+            existing_dt = datetime.fromisoformat(existing_expires_raw).replace(tzinfo=UTC)
+        except (TypeError, ValueError):
+            existing_dt = None
+        if existing_dt is not None and existing_dt.date() >= now.date() and expires_dt.date() < existing_dt.date():
+            # 新激活码到期日早于现有有效许可，拒绝降级覆盖
+            return (
+                False,
+                f"当前已有更长有效期的许可（有效期至 {existing_expires_raw[:10]}），"
+                f"拒绝被更早到期（{expires_at[:10]}）的激活码覆盖。",
+            )
     data["activated"] = True
     data["code"] = code
     data["expires_at"] = expires_at

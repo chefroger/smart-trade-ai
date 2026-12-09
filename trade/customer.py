@@ -299,6 +299,7 @@ def get_company_summary(company_id: int) -> dict:
             "SELECT COALESCE(NULLIF(TRIM(currency), ''), 'USD') AS currency, "
             "SUM(total_amount) AS total "
             "FROM orders WHERE company_id = ? AND total_amount IS NOT NULL "
+            "AND COALESCE(TRIM(status), '') NOT IN ('报价中', '已取消') "
             "GROUP BY currency",
             (company_id,),
         ).fetchall():
@@ -381,14 +382,16 @@ def _attach_list_aggregates(
     """
     if not customers:
         return
-    # customer_id -> list of currency rows（同时统计总单数与已定价单数）
+    # customer_id -> list of currency rows（仅汇总非报价中、非已取消的成交单）
     order_rows: dict[int, list] = {}
     for r in conn.execute(
         "SELECT customer_id, COALESCE(NULLIF(TRIM(currency), ''), 'USD') AS currency, "
         "COUNT(*) AS order_count, "
         "COUNT(total_amount) AS priced_count, "
         "COALESCE(SUM(total_amount), 0) AS order_total_amount "
-        "FROM orders WHERE company_id = ? GROUP BY customer_id, currency",
+        "FROM orders WHERE company_id = ? "
+        "AND COALESCE(TRIM(status), '') NOT IN ('报价中', '已取消') "
+        "GROUP BY customer_id, currency",
         (company_id,),
     ).fetchall():
         order_rows.setdefault(int(r["customer_id"]), []).append(r)
@@ -514,12 +517,17 @@ def get_overview(customer_id: int, *, company_id: int) -> dict | None:
     emails = [d["address"] for d in email_details]
 
     orders = order_module.list_by_customer(customer_id, company_id=company_id)
-    # 按币种汇总，禁止跨币种硬加（审计 P2）
+    # 按币种汇总已成交金额，排除「报价中」与「已取消」，禁止跨币种硬加（审计 P1-3）
     by_currency: dict[str, float] = {}
     quote_count = 0
     for o in orders:
-        if (o.get("status") or "") == "报价中":
+        st = (o.get("status") or "").strip()
+        if st == "报价中":
             quote_count += 1
+            continue
+        if st == "已取消":
+            # 已取消订单不计入成交总额
+            continue
         if o.get("total_amount") is None or o.get("total_amount") == "":
             continue
         cur = (o.get("currency") or "USD").strip() or "USD"
@@ -1735,45 +1743,48 @@ def build_briefing(
     except Exception:
         pass
 
-    # 4. 最近订单（5 笔）——明确区分已成交订单与报价单（未下单），并按币种预计算已成交合计
+    # 4. 关联订单——明细展示最近 5 笔，已成交汇总与报价中按全量订单计算（审计 P2-9）
     from trade.order import list_by_customer as _list_orders
     orders = _list_orders(customer_id, company_id=company_id)
     if orders:
         recent_orders = orders[:5]
-        lines.append("\n**关联订单**：")
+        lines.append("\n**关联订单**（展示最近 5 笔明细）：" if len(orders) > 5 else "\n**关联订单**：")
         confirmed_totals: dict[str, list[float]] = {}
         confirmed_count = 0
         quote_items: list[str] = []
 
-        for o in recent_orders:
+        for idx, o in enumerate(orders):
             status = str(o.get("status") or "").strip()
             currency = str(o.get("currency") or "USD").strip() or "USD"
             order_no = str(o.get("order_no") or "").strip()
             is_quote = status == "报价中"
             is_cancelled = status == "已取消"
 
-            if is_quote:
-                # 报价单未下单，必须显式标注不计入成交合计
-                status_tag = "报价中（报价单/未下单，不计入成交合计）"
-            else:
-                status_tag = status
-
-            parts = [f"  [{status_tag}] {o['product_name']}"]
-            if order_no:
-                parts.append(f"单号 {order_no}")
             amt_val: float | None = None
             if o.get("total_amount") is not None and o.get("total_amount") != "":
                 try:
                     amt_val = float(o["total_amount"])
                 except (TypeError, ValueError):
                     amt_val = None
-            if amt_val is not None:
-                parts.append(f"{amt_val:,.2f} {currency}")
-            elif o.get("total_amount"):
-                parts.append(f"{o['total_amount']} {currency}")
-            if o.get("created_at"):
-                parts.append(f"({o['created_at'][:10]})")
-            lines.append(" | ".join(parts))
+
+            if idx < len(recent_orders):
+                # 明细行仅展示最近 5 笔，控制上下文长度
+                if is_quote:
+                    # 报价单未下单，必须显式标注不计入成交合计
+                    status_tag = "报价中（报价单/未下单，不计入成交合计）"
+                else:
+                    status_tag = status
+
+                parts = [f"  [{status_tag}] {o['product_name']}"]
+                if order_no:
+                    parts.append(f"单号 {order_no}")
+                if amt_val is not None:
+                    parts.append(f"{amt_val:,.2f} {currency}")
+                elif o.get("total_amount"):
+                    parts.append(f"{o['total_amount']} {currency}")
+                if o.get("created_at"):
+                    parts.append(f"({o['created_at'][:10]})")
+                lines.append(" | ".join(parts))
 
             if is_quote:
                 # 报价单单独记录，避免混入已成交合计
@@ -1783,7 +1794,7 @@ def build_briefing(
                 else:
                     quote_items.append(label)
             elif not is_cancelled:
-                # 仅非报价、非取消的记录计入已成交订单汇总
+                # 仅非报价、非取消的记录计入全量已成交订单汇总
                 confirmed_count += 1
                 if amt_val is not None:
                     confirmed_totals.setdefault(currency, []).append(amt_val)

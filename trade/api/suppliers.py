@@ -56,9 +56,9 @@ def require_paid_supplier() -> None:
     语义完全一致：状态 != "active" 时返回 402；许可证读取异常时 fail-open 放行。
     """
     try:
-        from trade.license import license_state
+        from trade.license import ensure_license_state
 
-        state, _message = license_state()
+        state, _message = ensure_license_state()
     except Exception:  # noqa: BLE001 — 读不到许可证状态时不阻断付费用户
         return
     # 非 active 状态（试用/过期/篡改）统一拦截
