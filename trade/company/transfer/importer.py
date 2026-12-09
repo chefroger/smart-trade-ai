@@ -382,7 +382,8 @@ def _merge_copy(src: Path, dst: Path, conflict_root: Path, rel: str,
 
 def import_company(zip_path: Path, *, target_company_id: int | None = None,
                    force_new: bool = False,
-                   customer_decisions: dict[int | str, str] | None = None) -> dict:
+                   customer_decisions: dict[int | str, str] | None = None,
+                   allow_reactivate: bool = False) -> dict:
     """导入一个公司包，返回报告。异常时抛 TransferError / ValueError。
 
     customer_decisions：{源客户 id: "merge" | "create"}。None 时保持历史行为
@@ -468,6 +469,12 @@ def import_company(zip_path: Path, *, target_company_id: int | None = None,
             target_id = int(target["id"])
             report["mode"] = "merged"
             if not target.get("is_active"):
+                if not allow_reactivate:
+                    # 禁止静默复活已软删除的公司，必须先恢复或显式确认（审计 P2-7）
+                    raise InvalidPackageError(
+                        f"目标公司「{target['name']}」已归档/软删除，不能静默恢复合并；"
+                        "请先恢复该公司，或勾选新建公司后重试。"
+                    )
                 company_crud.update(target_id, is_active=True)
             db_path = _get_db_path()
             backup_dir = company_crud.TRADE_HOME / "backups"
@@ -496,6 +503,8 @@ def import_company(zip_path: Path, *, target_company_id: int | None = None,
                 contact_name=source_company.get("contact_name") or "",
                 contact_email=source_company.get("contact_email") or "",
                 address=source_company.get("address") or "",
+                # 导入器自带 preexisting_roots 与 import_conflicts 残留保护机制
+                isolate_nonempty_data_dir=False,
             )
             target_id = int(created["id"])
             created_company_id = target_id

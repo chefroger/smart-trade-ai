@@ -169,6 +169,7 @@ def create(
     address: str = "",
     *,
     work_dir_name: str = "",
+    isolate_nonempty_data_dir: bool = True,
 ) -> dict:
     """创建新公司，同时创建 trade_companies 记录 + 桌面工作目录 + 文档库。
 
@@ -216,8 +217,10 @@ def create(
             counter += 1
             slug = f"{base_slug}-{counter}"
 
-        # 1) 创建 ~/.trade/{slug}/ 数据目录
-        data_dir = str(_ensure_data_dir(slug, TRADE_HOME))
+        # 1) 创建 ~/.trade/{slug}/ 数据目录（默认隔离 purge 残留的非空目录，防旧文件复活）
+        data_dir = str(
+            _ensure_data_dir(slug, TRADE_HOME, isolate_nonempty=isolate_nonempty_data_dir)
+        )
 
         # 2) 创建桌面工作目录（含外贸分类子目录）
         work_dir, is_new = _setup_work_directory(
@@ -560,17 +563,25 @@ def purge(company_id: int) -> bool:
             slug=slug,
             data_dir_str=data_dir_str,
         )
+        # 先清理 Hermes 侧归属该公司的定时任务，避免删映射后变成不可见的后台孤儿任务（审计 P2-5）
+        try:
+            from trade.api.cron import purge_company_cron_jobs
+
+            purge_company_cron_jobs(company_id)
+        except Exception:
+            pass  # 定时任务清理失败不阻断公司物理删除（best-effort）
         n = conn.execute(
             "DELETE FROM companies WHERE id = ?", (company_id,)
         ).rowcount
         if n > 0:
             # 清理无外键级联的公司作用域表（缺表老库单表降级，不中断主流程）
+            # 邮件改为按 company_id 物理删除，防止置 NULL 后被全局重匹配串挂到其他公司（审计 P2-6）
             for cleanup_sql in (
                 "DELETE FROM visit_plans WHERE company_id = ?",
                 "DELETE FROM cron_job_companies WHERE company_id = ?",
                 "DELETE FROM usage_ledger WHERE company_id = ?",
                 "DELETE FROM trial_events WHERE company_id = ?",
-                "UPDATE emails SET company_id = NULL, customer_id = NULL WHERE company_id = ?",
+                "DELETE FROM emails WHERE company_id = ?",
             ):
                 try:
                     conn.execute(cleanup_sql, (company_id,))

@@ -77,7 +77,12 @@ def _validate_slug(slug: str) -> str:
 
 # ── 模板目录创建 ──────────────────────────────────────────────────────────
 
-def _ensure_data_dir(slug: str, trade_home: Path) -> Path:
+def _ensure_data_dir(
+    slug: str,
+    trade_home: Path,
+    *,
+    isolate_nonempty: bool = False,
+) -> Path:
     """创建并返回公司 slug 对应的数据目录（~/.trade/{slug}/）。
 
     复制 .trade-template 模板骨架，将内部的 'company-slug' 占位目录
@@ -90,6 +95,8 @@ def _ensure_data_dir(slug: str, trade_home: Path) -> Path:
     Args:
         slug: 公司 slug 标识
         trade_home: Trade 数据根目录（~/.trade/）
+        isolate_nonempty: 为 True 时，若目标目录已存在且非空（如上次 purge 残留），
+            先将其隔离改名再新建干净目录，防止旧公司文件复活（审计 P1-4）。
 
     Returns:
         创建或已存在的公司数据目录路径
@@ -109,7 +116,27 @@ def _ensure_data_dir(slug: str, trade_home: Path) -> Path:
             template_src = Path(__file__).resolve().parent.parent.parent / ".trade-template"
 
     if target.exists():
-        return target  # 目标目录已存在，无需重复创建
+        if isolate_nonempty and target.is_dir():
+            try:
+                has_residual = any(target.iterdir())
+            except OSError:
+                has_residual = True
+            if has_residual:
+                # 发现 purge 残留的非空旧目录：隔离改名后再建全新目录，避免旧文件复活
+                from datetime import datetime as _dt
+
+                stamp = _dt.now().strftime("%Y%m%d-%H%M%S")
+                orphan = trade_home / f"{slug}.orphan-{stamp}"
+                seq = 1
+                while orphan.exists():
+                    seq += 1
+                    orphan = trade_home / f"{slug}.orphan-{stamp}-{seq}"
+                target.rename(orphan)
+            else:
+                # 空目录直接移除以便完整复制模板
+                target.rmdir()
+        else:
+            return target  # 目标目录已存在，无需重复创建
 
     if template_src.exists():
         # 从源码目录复制模板骨架到用户数据目录

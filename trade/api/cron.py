@@ -300,17 +300,25 @@ class CronBatchCreateRequest(BaseModel):
     tasks: list[CronTaskSpec] = Field(default_factory=list)
 
 
-def _read_jobs_payload() -> dict:
-    """读取 jobs.json，文件不存在或损坏时返回标准空结构。"""
+def _read_jobs_payload_checked() -> tuple[dict, bool]:
+    """读取 jobs.json，返回 (payload, corrupted) 以区分「文件不存在」与「文件损坏」（审计 P2-37）。"""
     if not _JOBS_FILE.is_file():
-        return {"jobs": [], "updated_at": ""}
+        # 文件尚未创建不算损坏
+        return {"jobs": [], "updated_at": ""}, False
     try:
         data = json.loads(_JOBS_FILE.read_text(encoding="utf-8"))
         if isinstance(data, dict) and isinstance(data.get("jobs"), list):
-            return data
+            return data, False
     except Exception:
         pass
-    return {"jobs": [], "updated_at": ""}
+    # 文件存在但无法解析或结构非法：返回损坏标记，禁止写入路径盲目覆盖
+    return {"jobs": [], "updated_at": ""}, True
+
+
+def _read_jobs_payload() -> dict:
+    """读取 jobs.json，文件不存在或损坏时返回标准空结构（供只读场景）。"""
+    payload, _corrupted = _read_jobs_payload_checked()
+    return payload
 
 
 def _write_jobs_payload(payload: dict) -> None:
@@ -350,7 +358,10 @@ def _create_single_cron_job(cid: int, spec: CronTaskSpec) -> dict:
         "last_run_at": "",
     }
     with _jobs_file_lock:
-        payload = _read_jobs_payload()
+        payload, corrupted = _read_jobs_payload_checked()
+        if corrupted:
+            # 配置文件已损坏：拒绝写入，避免新建 1 条任务永久覆写丢失全部旧任务（审计 P2-37）
+            raise RuntimeError("定时任务配置 jobs.json 已损坏，已拒绝写入以保护原有任务，请检查或恢复备份。")
         payload["jobs"].append(entry)
         _write_jobs_payload(payload)
 
@@ -400,7 +411,13 @@ def delete_cron_job(job_id: str, cid: int = Depends(require_company)):
 
     removed = False
     with _jobs_file_lock:
-        payload = _read_jobs_payload()
+        payload, corrupted = _read_jobs_payload_checked()
+        if corrupted:
+            # 配置文件已损坏：拒绝覆写
+            raise HTTPException(
+                status_code=500,
+                detail="定时任务配置 jobs.json 已损坏，已拒绝修改以保护原有任务，请检查或恢复备份。",
+            )
         kept = []
         for job in payload["jobs"]:
             if not isinstance(job, dict):
@@ -424,12 +441,47 @@ def delete_cron_job(job_id: str, cid: int = Depends(require_company)):
     return {"ok": True, "deleted": target_id}
 
 
+def purge_company_cron_jobs(cid: int) -> list[str]:
+    """物理移除指定公司在 Hermes jobs.json 中的全部可见定时任务并解绑映射（供公司 purge 复用）。"""
+    deleted_ids: list[str] = []
+    with _jobs_file_lock:
+        payload, corrupted = _read_jobs_payload_checked()
+        if corrupted:
+            # 配置文件已损坏时不覆写，直接返回空列表
+            return []
+        kept = []
+        for job in payload["jobs"]:
+            if not isinstance(job, dict):
+                kept.append(job)
+                continue
+            jid = str(job.get("id") or "")
+            if jid and _job_visible(jid, cid, job=job):
+                deleted_ids.append(jid)
+                continue
+            kept.append(job)
+        if deleted_ids:
+            payload["jobs"] = kept
+            _write_jobs_payload(payload)
+    if deleted_ids:
+        from trade.cron_binding import unbind_job
+
+        for jid in deleted_ids:
+            unbind_job(jid)
+    return deleted_ids
+
+
 @router.delete("/cron/jobs")
 def clear_company_cron_jobs(cid: int = Depends(require_company)):
     """清空当前公司所有可见定时任务，不影响其他公司任务（P5）。"""
     deleted_ids: list[str] = []
     with _jobs_file_lock:
-        payload = _read_jobs_payload()
+        payload, corrupted = _read_jobs_payload_checked()
+        if corrupted:
+            # 配置文件已损坏：拒绝覆写
+            raise HTTPException(
+                status_code=500,
+                detail="定时任务配置 jobs.json 已损坏，已拒绝修改以保护原有任务，请检查或恢复备份。",
+            )
         kept = []
         for job in payload["jobs"]:
             if not isinstance(job, dict):

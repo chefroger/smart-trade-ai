@@ -265,19 +265,23 @@ def restore_trade(backup_file: str = "") -> str:
     # rglob 兜底碰巧救回，让整条路径看起来是对的。
     root = _resolve_backup_root(tmp_dir)
 
-    # 步骤 3: SQLite 完整性检查
+    # 步骤 3: SQLite 完整性检查（先锁定唯一还原源，确保校验对象与还原对象完全一致，审计 P2-20）
     # 用 Python 的 sqlite3 模块而不是命令行 —— Windows 不带 sqlite3.exe
     # （Python 只内置模块），精简 Linux 镜像同样没有。
-    db_candidates = list(root.rglob("trade.db"))
-    if not db_candidates:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        return "✗ 备份中未找到 trade.db"
+    preferred_db = root / "data" / "trade.db"
+    if preferred_db.is_file():
+        source_db = preferred_db
+    else:
+        db_candidates = list(root.rglob("trade.db"))
+        if not db_candidates:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return "✗ 备份中未找到 trade.db"
+        source_db = db_candidates[0]
 
-    db_file = db_candidates[0]
     try:
         import sqlite3
 
-        conn = sqlite3.connect(str(db_file))
+        conn = sqlite3.connect(str(source_db))
         try:
             row = conn.execute("PRAGMA integrity_check").fetchone()
             verdict = (row[0] if row else "").lower()
@@ -293,21 +297,39 @@ def restore_trade(backup_file: str = "") -> str:
 
     print("[restore] 数据库完整性检查通过")
 
-    # 步骤 4: 备份当前数据（还原前保护措施）
+    # 步骤 4: 备份当前数据（用 snapshot_db 走 SQLite backup API，完整保留 WAL 事务，审计 P1-6）
     # 当前库可能不存在（首次还原到全新安装）—— 此时没有东西可保护，跳过即可。
     backup_ts = _real_datetime.now().strftime("%Y%m%d-%H%M%S")
     current_db = trade_home / "data" / "trade.db"
     if current_db.is_file():
         current_db.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(
+        snapshot_db(
             current_db,
             trade_home / "data" / f"trade-before-restore-{backup_ts}.db",
         )
 
-    # 步骤 5: 替换数据库
+    # 步骤 5: 使用 SQLite backup API 在线安全写回，并清理残留的 -wal/-shm 避免旧事务重放（审计 P1-6）
     current_db.parent.mkdir(parents=True, exist_ok=True)
-    restored_db = root / "data" / "trade.db"
-    shutil.copy2(str(restored_db if restored_db.exists() else db_file), str(current_db))
+    src_conn = sqlite3.connect(f"file:{source_db}?mode=ro", uri=True)
+    try:
+        dst_conn = sqlite3.connect(str(current_db))
+        try:
+            src_conn.backup(dst_conn)
+            try:
+                dst_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+        finally:
+            dst_conn.close()
+    finally:
+        src_conn.close()
+    # 清理可能残留的旧 WAL/SHM 旁路文件，防止服务重启时重放旧事务顶掉还原结果
+    for suffix in ("-wal", "-shm"):
+        stale_sidecar = Path(f"{current_db}{suffix}")
+        try:
+            stale_sidecar.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     # 步骤 6: 还原其余数据目录
     # 逐个明确处理并**如实报告**：静默跳过是这条路径历史上最严重的问题

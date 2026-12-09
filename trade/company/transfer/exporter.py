@@ -469,6 +469,11 @@ def export_company(company_id: int, dest_zip: Path | None = None,
                 "*.pid", "caches", "~/.hermes/config.yaml", "~/.hermes/skills",
                 "customer_gifts(客户索要)",
                 "supplier_quote_drafts(未确认草稿不迁移)",
+                "todos(待办事项不迁移)",
+                "osint_jobs(背调任务不迁移)",
+                "osint_job_events(背调事件不迁移)",
+                "osint_facts(背调事实不迁移)",
+                "emails(原始邮件不迁移)",
             ],
         }
 
