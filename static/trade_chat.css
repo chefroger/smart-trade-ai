@@ -2578,6 +2578,7 @@ html[data-theme="dark"] .sp-cmp-grp,
 html[data-theme="dark"] .sp-seg2 button,
 html[data-theme="dark"] .sp-rsum,
 html[data-theme="dark"] .sp-draft,
+html[data-theme="dark"] .sp-draft .ex q,
 html[data-theme="dark"] .vcard input,
 html[data-theme="dark"] .vcard select,
 html[data-theme="dark"] .vcard textarea { background: var(--paper); color: var(--ink); }
