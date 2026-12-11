@@ -32,3 +32,7 @@ test('主题 P2-3: 深色扫描线层 z-index 降至浮层之下，且打印时�
 test('主题 P2-4: 深色模式下 .sp-lnk.danger 保持危险红而非强调黄', () => {
     assert.match(css, /html\[data-theme="dark"\]\s+\.sp-lnk\.danger\s*\{\s*color:\s*var\(--danger\);/);
 });
+
+test('主题深色: 左下角许可证状态条 #license-bar 覆盖内联浅底为深色细实线直角块', () => {
+    assert.match(css, /html\[data-theme="dark"\]\s+#license-bar\s*\{[^}]*background:\s*var\(--paper\)\s*!important;/);
+});

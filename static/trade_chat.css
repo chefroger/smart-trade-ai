@@ -2447,6 +2447,12 @@ html[data-theme="dark"] .sidebar { background: rgba(14, 16, 18, .86) !important;
 html[data-theme="dark"] .sidebar-bottom {
     background: #0E1012 !important; border-top-color: rgba(226, 230, 233, .14);
 }
+/* 许可证状态条：api.js 写死浅色内联底色，深色下改为深底细实线直角块 */
+html[data-theme="dark"] #license-bar {
+    background: var(--paper) !important; color: var(--ink-2) !important;
+    border: 1px solid var(--frame-line) !important; border-radius: 0 !important;
+}
+html[data-theme="dark"] #license-bar a { color: var(--machine-y) !important; }
 html[data-theme="dark"] .nav-item:hover { background: rgba(226, 230, 233, .05) !important; }
 html[data-theme="dark"] .nav-item.active {
     background: rgba(245, 197, 24, .07) !important; color: #FFFFFF !important;
