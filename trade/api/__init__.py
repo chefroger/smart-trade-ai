@@ -12,6 +12,7 @@ import re
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 
+from trade.api.api_keys import router as api_keys_router
 from trade.api.brief import router as brief_router
 from trade.api.chat import router as chat_router
 from trade.api.companies import router as companies_router
@@ -100,6 +101,7 @@ router = APIRouter(
 )
 
 # 按业务域挂载子路由
+router.include_router(api_keys_router)
 router.include_router(companies_router)
 router.include_router(onboarding_router)
 router.include_router(orders_router)

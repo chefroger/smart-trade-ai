@@ -408,3 +408,81 @@ function navToView(view, chatCtx, chatName) {
     }
 }
 
+
+// ═════════════════════ API KEY 配置弹窗 ═════════════════════
+/** 打开 DeepSeek / Tavily API Key 配置弹窗；保存后立即写入 .env 与进程环境，无需重启。 */
+async function showApiKeysModal() {
+    const isEn = typeof currentLang !== 'undefined' && currentLang === 'en';
+    document.querySelectorAll('#api-keys-modal').forEach(function (el) { el.remove(); });
+    const info = (await api('GET', '/api/trade/api-keys')) || {};
+    const dsPh = info.deepseek_configured
+        ? (isEn ? ('Configured: ' + info.deepseek_masked + ' (leave blank to keep)') : ('已配置：' + info.deepseek_masked + '（留空保持不变）'))
+        : 'sk-...';
+    const tvPh = info.tavily_configured
+        ? (isEn ? ('Configured: ' + info.tavily_masked + ' (leave blank to keep)') : ('已配置：' + info.tavily_masked + '（留空保持不变）'))
+        : (isEn ? 'tvly-... (optional, for web search)' : 'tvly-...（可选，用于联网搜索与核验）');
+    const modelLine = (info.provider || info.model)
+        ? ('<p class="hint" style="margin:0 0 12px;">' + (isEn ? 'Current model: ' : '当前模型：') +
+            esc([info.provider, info.model].filter(Boolean).join(' / ')) + '</p>')
+        : ('<p class="hint" style="margin:0 0 12px;">' + (isEn
+            ? 'Saving a DeepSeek API Key automatically enables deepseek-chat so you can chat right away.'
+            : '填写 DeepSeek API Key 保存后将自动启用默认模型 deepseek-chat，无需重启即可对话。') + '</p>');
+
+    const bd = document.createElement('div');
+    bd.id = 'api-keys-modal';
+    bd.className = 'modal-backdrop';
+    bd.innerHTML =
+        '<div class="modal">' +
+        '<h3>' + (isEn ? 'API Key Settings' : '配置 API Key') + '</h3>' +
+        modelLine +
+        '<div class="form-group">' +
+        '<label for="ak-deepseek">DeepSeek API Key' +
+        (info.deepseek_configured ? (' <span class="muted">(' + esc(info.deepseek_masked) + ')</span>') : '') +
+        '</label>' +
+        '<input type="password" id="ak-deepseek" autocomplete="off" placeholder="' + esc(dsPh) + '">' +
+        '</div>' +
+        '<div class="form-group">' +
+        '<label for="ak-tavily">Tavily API Key' +
+        (info.tavily_configured ? (' <span class="muted">(' + esc(info.tavily_masked) + ')</span>') : '') +
+        '</label>' +
+        '<input type="password" id="ak-tavily" autocomplete="off" placeholder="' + esc(tvPh) + '">' +
+        '</div>' +
+        '<p class="hint">' + (isEn
+            ? 'Keys are stored locally in your machine only and never sent to third-party servers.'
+            : '密钥仅保存在本机配置文件中，不会上传至第三方服务器。') + '</p>' +
+        '<div class="form-actions">' +
+        '<button type="button" class="btn" id="ak-cancel">' + (isEn ? 'Cancel' : '取消') + '</button>' +
+        '<button type="button" class="btn btn-primary" id="ak-save">' + (isEn ? 'Save' : '保存并立即生效') + '</button>' +
+        '</div></div>';
+    document.body.appendChild(bd);
+
+    function close() {
+        bd.remove();
+        document.removeEventListener('keydown', onEsc);
+    }
+    function onEsc(e) { if (e.key === 'Escape') close(); }
+    document.addEventListener('keydown', onEsc);
+    bd.addEventListener('click', function (e) { if (e.target === bd) close(); });
+    bd.querySelector('#ak-cancel').addEventListener('click', close);
+    bd.querySelector('#ak-save').addEventListener('click', async function () {
+        const ds = (bd.querySelector('#ak-deepseek')?.value || '').trim();
+        const tv = (bd.querySelector('#ak-tavily')?.value || '').trim();
+        if (!ds && !tv) {
+            toast(isEn ? 'Enter at least one API Key' : '请至少填写一项 API Key');
+            return;
+        }
+        const btn = bd.querySelector('#ak-save');
+        if (btn) btn.disabled = true;
+        const body = {};
+        if (ds) body.deepseek_api_key = ds;
+        if (tv) body.tavily_api_key = tv;
+        const res = await api('POST', '/api/trade/api-keys', body);
+        if (!res) {
+            if (btn) btn.disabled = false;
+            return;
+        }
+        close();
+        toast(isEn ? 'API Key saved and active immediately' : 'API Key 已保存，立即生效');
+    });
+    bd.querySelector('#ak-deepseek')?.focus();
+}

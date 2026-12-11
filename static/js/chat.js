@@ -1846,7 +1846,11 @@ async function describeStreamFailure(err, startedAtBefore, fetchStatus, opts) {
                     case 'done': sawDone = true; break;  // 服务端正常收尾的标记（用于区分「服务端没内容」与「连接断了」）
                     case 'error':
                         if (wait) { wait.finish({phase:'failed'}); wait = null; }
-                        progDiv.innerHTML=`<div class="msg-avatar" style="background:var(--accent-red);color:#fff;">⚠</div><div class="msg-body" style="color:var(--accent-red);">${esc(data.message)}</div>`;
+                        const apiKeyCta = /API Key/i.test(data.message || '')
+                            ? ('<div style="margin-top:8px;"><button type="button" class="btn btn-primary" data-act="showApiKeysModal">' +
+                                (currentLang === 'en' ? 'Configure API Key' : '立即配置 API Key') + '</button></div>')
+                            : '';
+                        progDiv.innerHTML = '<div class="msg-avatar" style="background:var(--accent-red);color:#fff;">⚠</div><div class="msg-body" style="color:var(--accent-red);">' + esc(data.message) + apiKeyCta + '</div>';
                         sendBtn.disabled = false; return;
                     }
                     armSilence();
