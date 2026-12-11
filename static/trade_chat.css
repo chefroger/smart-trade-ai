@@ -2415,9 +2415,9 @@ html[data-theme="dark"] {
 html[data-theme="dark"] body { background: var(--bg); color: var(--ink); }
 html[data-theme="dark"] ::selection { background: rgba(245, 197, 24, .35); color: #FFFFFF; }
 
-/* ── 监控画面质感：扫描线 + 暗角（不拦鼠标；reduced-motion 下整层关闭）── */
+/* ── 监控画面质感：扫描线 + 暗角（z-index 55 低于浮层/弹窗/打印预览；reduced-motion 与打印下关闭）── */
 html[data-theme="dark"] body::after {
-    content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 2147483000;
+    content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 55;
     background:
         repeating-linear-gradient(0deg, rgba(255, 255, 255, .022) 0 1px, transparent 1px 3px),
         radial-gradient(ellipse at center, transparent 62%, rgba(0, 0, 0, .38) 100%);
@@ -2430,6 +2430,9 @@ html[data-theme="dark"] body::after {
     100% { box-shadow: 0 0 0 0 rgba(245, 197, 24, 0); }
 }
 @media (prefers-reduced-motion: reduce) {
+    html[data-theme="dark"] body::after { display: none; }
+}
+@media print {
     html[data-theme="dark"] body::after { display: none; }
 }
 html[data-theme="dark"] .sys-strip .dot,
@@ -2555,6 +2558,13 @@ html[data-theme="dark"] .sidebar-footer button::after,
 html[data-theme="dark"] .btn-primary,
 html[data-theme="dark"] .empty-state button,
 html[data-theme="dark"] .composer button { color: var(--on-ink) !important; }
+/* 主按钮悬停：深色下不用原蓝渐变 #1D4ED8，改用高对比 Machine 黄底深字 */
+html[data-theme="dark"] .btn-primary:hover {
+    background: var(--machine-y) !important; border-color: var(--machine-y) !important;
+    color: var(--on-ink) !important; box-shadow: none;
+}
+/* 画像页人物卡头像：与 .ps-card .avatar 对齐，避免白底浅字 */
+html[data-theme="dark"] #customer-profile .pf-card .avatar { background: var(--ink); color: var(--on-ink); }
 /* 发送：Machine 黄底 */
 html[data-theme="dark"] .chat-send-btn {
     background: var(--machine-y) !important; border-color: var(--machine-y) !important; color: var(--on-ink) !important;
@@ -2601,6 +2611,7 @@ html[data-theme="dark"] .osint-status.st-cancelled { color: var(--danger); }
 html[data-theme="dark"] .data-table tr.cust-overdue td,
 html[data-theme="dark"] .data-table tr.cust-overdue .cust-follow,
 html[data-theme="dark"] .chat-draft .warn { color: var(--danger); }
+html[data-theme="dark"] .sp-lnk.danger { color: var(--danger); border-color: var(--danger); }
 html[data-theme="dark"] .cust-row.overdue { background: rgba(229, 72, 61, .08); }
 html[data-theme="dark"] .sp-warn-box { border-color: var(--danger); background: rgba(229, 72, 61, .08); }
 
