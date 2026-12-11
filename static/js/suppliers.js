@@ -1396,12 +1396,16 @@ function _spOpenSupplierModal(existing) {
 }
 
 function _spOpenDeleteSupplierModal(d) {
+    // 兼容详情对象（数组 + quotes_total）与列表回退对象（*_count），避免回退时误显示 0
+    const nContacts = Array.isArray(d.contacts) ? d.contacts.length : Number(d.contacts_count || 0);
+    const nProducts = Array.isArray(d.products) ? d.products.length : Number(d.products_count || 0);
+    const nQuotes = d.quotes_total != null ? Number(d.quotes_total) : Number(d.quotes_count || 0);
     const modal = _spMountModal(
         '<h3>确认删除供应商</h3>'
         + '<div class="sp-warn-box">将永久删除供应商 <b>' + esc(d.name) + '</b>，并级联删除其全部 '
-        + '<b>' + esc(String((d.contacts || []).length)) + '</b> 位联系人、'
-        + '<b>' + esc(String((d.products || []).length)) + '</b> 条产品能力及 '
-        + '<b>' + esc(String(d.quotes_total || 0)) + '</b> 条报价历史，删除后不可恢复。</div>'
+        + '<b>' + esc(String(nContacts)) + '</b> 位联系人、'
+        + '<b>' + esc(String(nProducts)) + '</b> 条产品能力、'
+        + '<b>' + esc(String(nQuotes)) + '</b> 条报价历史，以及关联的采购单与采购询价回复行，删除后不可恢复。</div>'
         + '<div class="form-actions"><button type="button" class="btn" data-sp-close="1">取消</button>'
         + '<button type="button" class="btn btn-danger" id="sp-confirm-del">确认级联删除</button></div>'
     );

@@ -1337,6 +1337,7 @@ async function showCustomerDetail(cid) {
         </div>
         </div>
         <button class="btn btn-primary" style="width:100%;" data-chat-cust-id="${c.id}" data-chat-cust-name="${esc(c.name)}">${t('customer.detail.chat_btn')}</button>
+        <button type="button" class="btn btn-danger" style="width:100%;margin-top:8px;" id="detail-delete-customer">${currentLang === 'en' ? 'Delete customer' : '删除客户'}</button>
     </div>`;
     document.body.appendChild(backdrop);
 
@@ -1348,6 +1349,8 @@ async function showCustomerDetail(cid) {
             this.getAttribute('data-chat-cust-name')
         );
     });
+    const delBtn = backdrop.querySelector('#detail-delete-customer');
+    if (delBtn) delBtn.addEventListener('click', function () { openDeleteCustomerModal(cid); });
 
     // Load library options for linking
     const allLibs = await api('GET', '/api/trade/libraries') || [];
@@ -1731,6 +1734,9 @@ function openDeleteCustomerModal(cid) {
     if (!id) return;
     const c = allCustomers.find(function (x) { return Number(x.id) === id; });
     const name = (c && c.name) ? c.name : ('#' + id);
+    const orderCount = c && c.order_count != null ? Number(c.order_count) : null;
+    const orderHintZh = orderCount !== null ? ('（含 <b>' + esc(String(orderCount)) + '</b> 笔订单）') : '';
+    const orderHintEn = orderCount !== null ? (' (including <b>' + esc(String(orderCount)) + '</b> order(s))') : '';
     const isEn = currentLang === 'en';
     document.querySelectorAll('#cust-del-modal').forEach(function (el) { el.remove(); });
     const bd = document.createElement('div');
@@ -1741,8 +1747,8 @@ function openDeleteCustomerModal(cid) {
         '<h3>' + (isEn ? 'Delete Customer' : '确认删除客户') + '</h3>' +
         '<div class="sp-warn-box">' +
         (isEn
-            ? ('Permanently delete customer <b>' + esc(name) + '</b> along with linked contacts and inquiries. This cannot be undone.')
-            : ('将永久删除客户 <b>' + esc(name) + '</b>，并同步清理其关联的联系人、询盘等数据，删除后不可恢复。')) +
+            ? ('Permanently delete customer <b>' + esc(name) + '</b>' + orderHintEn + ', cascading to all orders, contacts, inquiries, profile facts/gifts, and linked libraries. This cannot be undone.')
+            : ('将永久删除客户 <b>' + esc(name) + '</b>' + orderHintZh + '，并级联删除其全部订单、联系人、询盘、画像事实与送礼记录、文档库关联，删除后不可恢复。')) +
         '</div>' +
         '<div class="form-actions">' +
         '<button type="button" class="btn" id="cd-cancel">' + (isEn ? 'Cancel' : '取消') + '</button>' +
@@ -1766,7 +1772,8 @@ function openDeleteCustomerModal(cid) {
             return;
         }
         close();
-        // 从详情页或画像页触发删除时，顺带退出已失效的详情视图
+        // 从详情页、侧滑面板或画像页触发删除时，顺带退出已失效的视图
+        if ($('customer-detail-panel')) closeCustomerDetail();
         if ($('customer-wall')?.classList.contains('open')) closeCustomerWall();
         if (typeof closeCustomerProfile === 'function' && $('customer-profile')?.classList.contains('open')) {
             closeCustomerProfile();
@@ -2809,6 +2816,8 @@ async function openCustomerProfile(cid) {
         '</div>' +
         '<button type="button" class="btn-xs profile-extract-chat profile-extract-head">' +
         t('profile.extract_chat') + '</button>' +
+        '<button type="button" class="btn-xs btn-danger" id="profile-delete-customer">' +
+        (currentLang === 'en' ? 'Delete customer' : '删除客户') + '</button>' +
         '</div>' +
         '<div class="wall-scroll profile-dossier">' + strip +
         '<div class="profile-cols">' + left + right + '</div></div>' +
@@ -2818,6 +2827,7 @@ async function openCustomerProfile(cid) {
     panel.removeAttribute('inert');
     panel.setAttribute('aria-hidden', 'false');
     document.body.classList.add('profile-open');
+    $('profile-delete-customer')?.addEventListener('click', function () { openDeleteCustomerModal(cid); });
     // 顶栏状态改为画像统计（fx.js 的状态轮播在 profile-open 时会跳过）
     _setProfileStatus(factsPayload, giftsPayload);
     if (typeof TradeWaitStatus !== 'undefined') TradeWaitStatus.refresh();

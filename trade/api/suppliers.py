@@ -564,7 +564,7 @@ def delete_supplier_api(
     supplier_id: int,
     cid: int = Depends(require_company),
 ):
-    """删除供应商（级联删除联系人、能力、报价）。"""
+    """删除供应商（级联删除联系人、产品能力、报价历史、采购单与询价回复行）。"""
     # 不存在或跨公司返回 404
     if not supplier_mod.delete_supplier(supplier_id, cid):
         raise HTTPException(status_code=404, detail="供应商不存在")
