@@ -124,6 +124,7 @@ class TestW7OrderLogistics:
             "customer_facts", "customer_gifts", "inquiries", "visit_plans",
             "app_settings", "todos",
             "osint_jobs", "osint_job_events", "osint_facts",
+            "memory_curation_state", "memory_ai_suppressions", "memory_curation_metrics",
         ):
             if table == "orders":
                 conn.execute(
@@ -195,6 +196,14 @@ class TestW7OrderLogistics:
         conn.execute(
             "INSERT INTO schema_migrations (version, name) "
             "VALUES (9, 'osint_facts_status')"
+        )
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name) "
+            "VALUES (10, 'usage_ledger_call_type')"
+        )
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name) "
+            "VALUES (11, 'memory_evolution_round1')"
         )
         conn.commit()
 

@@ -408,7 +408,12 @@ CREATE TABLE IF NOT EXISTS customer_facts (
     fingerprint   TEXT    NOT NULL,
     created_at    TEXT DEFAULT (datetime('now', 'localtime')),
     updated_at    TEXT DEFAULT (datetime('now', 'localtime')),
-    confirmed_at  TEXT
+    confirmed_at  TEXT,
+    -- 记忆进化第一轮（v11）：交易条款槽位、临时约束到期日与覆盖历史链
+    slot          TEXT    NOT NULL DEFAULT '',
+    expires_at    TEXT,
+    supersedes    INTEGER,
+    superseded_by INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_facts_customer ON customer_facts(company_id, customer_id, status);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_facts_fingerprint ON customer_facts(customer_id, fingerprint);
@@ -435,7 +440,12 @@ CREATE TABLE IF NOT EXISTS customer_gifts (
     fingerprint   TEXT    NOT NULL,
     created_at    TEXT DEFAULT (datetime('now', 'localtime')),
     updated_at    TEXT DEFAULT (datetime('now', 'localtime')),
-    confirmed_at  TEXT
+    confirmed_at  TEXT,
+    -- 记忆进化第一轮（v11）：交易条款槽位、临时约束到期日与覆盖历史链
+    slot          TEXT    NOT NULL DEFAULT '',
+    expires_at    TEXT,
+    supersedes    INTEGER,
+    superseded_by INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_gifts_customer ON customer_gifts(company_id, customer_id, status);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_gifts_fingerprint ON customer_gifts(customer_id, fingerprint);
@@ -771,6 +781,31 @@ CREATE TABLE IF NOT EXISTS consolidation_items (
 CREATE INDEX IF NOT EXISTS idx_cons_items_cons ON consolidation_items(consolidation_id);
 CREATE INDEX IF NOT EXISTS idx_cons_items_po   ON consolidation_items(purchase_order_id);
 
+-- 记忆进化第一轮（v11）：按公司记录后台识别水位（已处理到的最新对话 ID）
+CREATE TABLE IF NOT EXISTS memory_curation_state (
+    company_id           INTEGER PRIMARY KEY REFERENCES companies(id) ON DELETE CASCADE,
+    last_conversation_id INTEGER NOT NULL DEFAULT 0,
+    updated_at           TEXT    DEFAULT (datetime('now', 'localtime'))
+);
+
+-- 记忆进化第一轮（v11）：用户删除/作废的 AI 识别屏蔽指纹（防同对话重复生成）
+CREATE TABLE IF NOT EXISTS memory_ai_suppressions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id  INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+    kind        TEXT    NOT NULL,  -- 'todo' | 'fact'
+    fingerprint TEXT    NOT NULL,  -- hash(company_id + conversation_id + 归一化原话)
+    created_at  TEXT    DEFAULT (datetime('now', 'localtime'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_memory_ai_suppressions
+    ON memory_ai_suppressions(company_id, kind, fingerprint);
+
+-- 记忆进化第一轮（v11）：每日识别调用与失败计数（供 trade doctor 观测静默失败）
+CREATE TABLE IF NOT EXISTS memory_curation_metrics (
+    day      TEXT    PRIMARY KEY,  -- YYYY-MM-DD（本地日期）
+    calls    INTEGER NOT NULL DEFAULT 0,
+    failures INTEGER NOT NULL DEFAULT 0
+);
+
 -- Schema migrations tracking (for versioned upgrades)
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version     INTEGER PRIMARY KEY,
@@ -1030,10 +1065,11 @@ _EXPECTED_TABLES = frozenset({
     "customer_facts", "customer_gifts", "inquiries", "visit_plans",
     "app_settings", "todos",
     "osint_jobs", "osint_job_events", "osint_facts",
+    "memory_curation_state", "memory_ai_suppressions", "memory_curation_metrics",
 })
 
 # 已知迁移版本集合；_needs_schema_work 与 _apply_pending_migrations 共用
-_KNOWN_MIGRATION_VERSIONS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9})
+_KNOWN_MIGRATION_VERSIONS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11})
 
 
 def _needs_schema_work(conn: sqlite3.Connection) -> bool:
@@ -1218,6 +1254,8 @@ def _apply_pending_migrations(conn: sqlite3.Connection) -> int:
         (9, "osint_facts_status", ""),
         # v10：usage_ledger 补 call_type 列（区分对话与搜索/抓取工具记账）
         (10, "usage_ledger_call_type", ""),
+        # v11：记忆进化第一轮（customer_facts 补槽位/到期/覆盖链列 + 识别水位/屏蔽/指标表）
+        (11, "memory_evolution_round1", ""),
     ]
 
     # 获取已应用的版本
@@ -1247,6 +1285,8 @@ def _apply_pending_migrations(conn: sqlite3.Connection) -> int:
             _migrate_osint_facts_status_v9(conn)
         elif version == 10:
             _migrate_usage_ledger_call_type_v10(conn)
+        elif version == 11:
+            _migrate_memory_round1_v11(conn)
         else:
             conn.executescript(sql)
         conn.execute(
@@ -1448,6 +1488,65 @@ def _migrate_usage_ledger_call_type_v10(conn: sqlite3.Connection) -> None:
     # 表尚未创建或已含 call_type 列时跳过，保证幂等
     if cols and "call_type" not in cols:
         conn.execute("ALTER TABLE usage_ledger ADD COLUMN call_type TEXT NOT NULL DEFAULT 'chat'")
+
+
+def _migrate_memory_round1_v11(conn: sqlite3.Connection) -> None:
+    """迁移 11：记忆进化第一轮（只做加法，不改写任何旧数据，可重复执行）。
+
+    - customer_facts 逐列补齐 slot / expires_at / supersedes / superseded_by，
+      并创建槽位查询索引（不在 SCHEMA_SQL 建，避免旧库未补列时报错）。
+    - 兜底创建 memory_curation_state / memory_ai_suppressions / memory_curation_metrics。
+    """
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(customer_facts)")}
+    except sqlite3.Error:
+        cols = set()
+
+    # 表已存在时逐列幂等补齐新列，不触碰任何历史行数据
+    if cols:
+        new_columns = (
+            ("slot", "TEXT NOT NULL DEFAULT ''"),
+            ("expires_at", "TEXT"),
+            ("supersedes", "INTEGER"),
+            ("superseded_by", "INTEGER"),
+        )
+        for col_name, col_def in new_columns:
+            # 仅在缺列时追加，避免重复迁移报 duplicate column
+            if col_name not in cols:
+                conn.execute(f"ALTER TABLE customer_facts ADD COLUMN {col_name} {col_def}")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_facts_slot "
+            "ON customer_facts(company_id, customer_id, slot, status)"
+        )
+
+    # 兜底建三张新表（逐条 execute 避免 executescript 隐式提交事务）
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS memory_curation_state (
+            company_id           INTEGER PRIMARY KEY REFERENCES companies(id) ON DELETE CASCADE,
+            last_conversation_id INTEGER NOT NULL DEFAULT 0,
+            updated_at           TEXT    DEFAULT (datetime('now', 'localtime'))
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS memory_ai_suppressions (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            company_id  INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+            kind        TEXT    NOT NULL,
+            fingerprint TEXT    NOT NULL,
+            created_at  TEXT    DEFAULT (datetime('now', 'localtime'))
+        )
+    """)
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_memory_ai_suppressions "
+        "ON memory_ai_suppressions(company_id, kind, fingerprint)"
+    )
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS memory_curation_metrics (
+            day      TEXT    PRIMARY KEY,
+            calls    INTEGER NOT NULL DEFAULT 0,
+            failures INTEGER NOT NULL DEFAULT 0
+        )
+    """)
 
 
 def init_db() -> Path:

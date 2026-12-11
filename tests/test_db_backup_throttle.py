@@ -30,7 +30,9 @@ def _fresh_db(tmp_path: Path) -> Path:
                   "mailboxes", "emails", "contacts",
                   "customer_facts", "customer_gifts", "inquiries", "visit_plans",
                   "app_settings", "todos",
-                  "osint_jobs", "osint_job_events", "osint_facts"):
+                  "osint_jobs", "osint_job_events", "osint_facts",
+                  "memory_curation_state", "memory_ai_suppressions",
+                  "memory_curation_metrics"):
         conn.execute(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, extra1 TEXT, extra2 TEXT, extra3 TEXT)")
     conn.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT, applied_at TEXT)")
     # 迁移 1~7 已应用 —— 否则 init_db 会写入，理应备份
@@ -43,6 +45,8 @@ def _fresh_db(tmp_path: Path) -> Path:
     conn.execute("INSERT INTO schema_migrations (version, name) VALUES (7, 'supplier_quote_drafts_moq')")
     conn.execute("INSERT INTO schema_migrations (version, name) VALUES (8, 'usage_ledger_duration_ms')")
     conn.execute("INSERT INTO schema_migrations (version, name) VALUES (9, 'osint_facts_status')")
+    conn.execute("INSERT INTO schema_migrations (version, name) VALUES (10, 'usage_ledger_call_type')")
+    conn.execute("INSERT INTO schema_migrations (version, name) VALUES (11, 'memory_evolution_round1')")
     conn.execute("ALTER TABLE conversations ADD COLUMN context TEXT DEFAULT ''")
     conn.execute("ALTER TABLE conversations ADD COLUMN customer_id INTEGER")
     # 与 _needs_schema_work / _add_context_column 对齐：缺 is_important 也会触发备份

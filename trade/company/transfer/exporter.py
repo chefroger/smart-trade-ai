@@ -474,6 +474,9 @@ def export_company(company_id: int, dest_zip: Path | None = None,
                 "osint_job_events(背调事件不迁移)",
                 "osint_facts(背调事实不迁移)",
                 "emails(原始邮件不迁移)",
+                "memory_curation_state(本机识别水位不迁移)",
+                "memory_ai_suppressions(本机屏蔽指纹不迁移)",
+                "memory_curation_metrics(本机识别指标不迁移)",
             ],
         }
 

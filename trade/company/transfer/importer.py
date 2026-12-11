@@ -836,31 +836,80 @@ def import_company(zip_path: Path, *, target_company_id: int | None = None,
 
         contact_unmapped = 0
         facts_inserted = facts_skipped = 0
+        fact_id_map: dict[int, int] = {}
+        pending_fact_links: list[tuple[int, object, object]] = []
         if _table_exists(conn, "customer_facts"):
+            fact_cols = set(_columns(conn, "customer_facts"))
+            has_chain_cols = {"supersedes", "superseded_by"} <= fact_cols
             for row in source_tables["customer_facts"]:
                 mapped_cust = customer_map.get(row.get("customer_id"))
+                # 源事实所属客户未导入目标库时跳过
                 if not mapped_cust:
                     facts_skipped += 1
                     continue
                 at, cid, unmapped = _remap_attach(row)
+                # 联系人映射失败时记账，不阻断事实导入
                 if unmapped:
                     contact_unmapped += 1
+                old_fact_id = row.get("id")
+                old_supersedes = row.get("supersedes")
+                old_superseded_by = row.get("superseded_by")
                 new_row = _without_id(dict(row))
                 new_row["company_id"] = target_id
                 new_row["customer_id"] = mapped_cust
                 new_row["attach_to"] = at
                 new_row["contact_id"] = cid
                 new_row["source_ref"] = _remap_source_ref(row)
+                # 第一遍写入先清空覆盖链外引用，避免写入源库旧 ID 污染目标库
+                if "supersedes" in new_row:
+                    new_row["supersedes"] = None
+                if "superseded_by" in new_row:
+                    new_row["superseded_by"] = None
                 before = conn.total_changes
                 try:
-                    _insert(conn, "customer_facts", new_row, or_ignore=True)
+                    new_fact_id = _insert(conn, "customer_facts", new_row, or_ignore=True)
                 except Exception:
                     facts_skipped += 1
                     continue
-                if conn.total_changes > before:
+                if conn.total_changes > before and new_fact_id is not None:
                     facts_inserted += 1
+                    # 记录源事实 ID → 目标事实 ID，供第二遍回填覆盖链
+                    if old_fact_id is not None:
+                        fact_id_map[int(old_fact_id)] = int(new_fact_id)
+                    # 仅在源行带有覆盖链引用且目标库有对应列时加入待回填队列
+                    if has_chain_cols and (old_supersedes is not None or old_superseded_by is not None):
+                        pending_fact_links.append((int(new_fact_id), old_supersedes, old_superseded_by))
                 else:
                     facts_skipped += 1  # INSERT OR IGNORE 被指纹去重
+                    # 若因指纹去重跳过，仍尝试找回目标库已有 ID 以便新导入节点续接覆盖链
+                    fp = row.get("fingerprint")
+                    if old_fact_id is not None and fp:
+                        existing_fact = conn.execute(
+                            "SELECT id FROM customer_facts WHERE customer_id = ? AND fingerprint = ?",
+                            (mapped_cust, fp),
+                        ).fetchone()
+                        if existing_fact:
+                            fact_id_map[int(old_fact_id)] = int(existing_fact["id"])
+            # 第二遍回填覆盖链（supersedes / superseded_by），映射不到则保持 NULL
+            if has_chain_cols and pending_fact_links:
+                def _remap_fact_ref(raw_val) -> int | None:
+                    """将源事实覆盖链引用重映射为目标库 ID；脏值或未命中返回 None。"""
+                    if raw_val is None:
+                        return None
+                    try:
+                        return fact_id_map.get(int(raw_val))
+                    except (TypeError, ValueError):
+                        return None
+
+                for target_fact_id, old_sup, old_sup_by in pending_fact_links:
+                    mapped_sup = _remap_fact_ref(old_sup)
+                    mapped_sup_by = _remap_fact_ref(old_sup_by)
+                    # 至少有一个重映射命中时才更新，否则保持第一遍写入的 NULL
+                    if mapped_sup is not None or mapped_sup_by is not None:
+                        conn.execute(
+                            "UPDATE customer_facts SET supersedes = ?, superseded_by = ? WHERE id = ?",
+                            (mapped_sup, mapped_sup_by, target_fact_id),
+                        )
         else:
             facts_skipped = len(source_tables["customer_facts"])
         report["tables"]["customer_facts"] = {
