@@ -72,7 +72,7 @@ function _spFormatQuotedAt(val) {
 
 function _spBuildDirectoryRowsHtml(items) {
     if (!items || !items.length) {
-        return '<tr><td colspan="7"><div class="sp-state"><h3>暂无供应商</h3><p>点击右上角「新建供应商」，或前往「导入与确认」通过 CSV 模板批量导入。</p></div></td></tr>';
+        return '<tr><td colspan="8"><div class="sp-state"><h3>暂无供应商</h3><p>点击右上角「新建供应商」，或前往「导入与确认」通过 CSV 模板批量导入。</p></div></td></tr>';
     }
     return items.map(function (s) {
         const stCls = _SP_STATUS_CLASS[s.status] || 's-cand';
@@ -89,6 +89,7 @@ function _spBuildDirectoryRowsHtml(items) {
             + '<td><span class="sp-st ' + stCls + '">' + esc(s.status || '候选') + '</span></td>'
             + '<td>' + _spFormatVat(s.can_issue_vat, s.tax_point) + '</td>'
             + '<td class="sp-num">' + ratingText + '</td>'
+            + '<td style="text-align:right;"><button type="button" class="sp-lnk danger" data-sp-del-sup="' + esc(String(s.id)) + '">删除</button></td>'
             + '</tr>';
     }).join('');
 }
@@ -703,7 +704,7 @@ function _spRenderDirectory(body) {
         + '<button type="button" class="btn" id="sp-search-btn">筛选</button>'
         + '</div>'
         + '<div class="sp-table-wrap"><table class="sp-table">'
-        + '<thead><tr><th style="width:36px;">星标</th><th>供应商</th><th style="width:90px;">类型</th><th>主营品类</th><th style="width:90px;">状态</th><th style="width:120px;">开票</th><th style="width:70px;text-align:right;">评分</th></tr></thead>'
+        + '<thead><tr><th style="width:36px;">星标</th><th>供应商</th><th style="width:90px;">类型</th><th>主营品类</th><th style="width:90px;">状态</th><th style="width:120px;">开票</th><th style="width:70px;text-align:right;">评分</th><th style="width:64px;text-align:right;">操作</th></tr></thead>'
         + '<tbody>' + _spBuildDirectoryRowsHtml(_spState.suppliers) + '</tbody></table></div>';
 
     const applyFilter = function () {
@@ -728,6 +729,18 @@ function _spRenderDirectory(body) {
             const cur = btn.getAttribute('data-sp-starred') === '1';
             const updated = await api('PUT', '/api/trade/suppliers/' + sid, { is_starred: cur ? 0 : 1 });
             if (updated) _spLoadSuppliers();
+        });
+    });
+
+    body.querySelectorAll('[data-sp-del-sup]').forEach(function (btn) {
+        btn.addEventListener('click', async function (ev) {
+            ev.stopPropagation();
+            const sid = Number(btn.getAttribute('data-sp-del-sup'));
+            if (!sid) return;
+            // 拉一次详情以展示准确的联系人/产品能力/报价级联删除数量；失败时退回列表行信息
+            const detail = await api('GET', '/api/trade/suppliers/' + sid);
+            const fallback = (_spState.suppliers || []).find(function (x) { return Number(x.id) === sid; });
+            if (detail || fallback) _spOpenDeleteSupplierModal(detail || fallback);
         });
     });
 

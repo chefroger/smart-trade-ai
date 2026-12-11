@@ -56,7 +56,7 @@ async function renderCustomersViewInto(container) {
                         <col style="width:38px"><col style="width:230px"><col style="width:52px">
                         <col style="width:84px"><col style="width:92px"><col style="width:120px">
                         <col style="width:170px"><col style="width:66px"><col style="width:112px">
-                        <col style="width:96px"><col>
+                        <col style="width:96px"><col><col style="width:62px">
                     </colgroup>
                     <thead><tr>
                         <th class="c-star"></th>
@@ -70,6 +70,7 @@ async function renderCustomersViewInto(container) {
                         <th class="c-amt">订单总额</th>
                         <th class="c-date">最近联系</th>
                         <th class="c-follow">下次跟进</th>
+                        <th class="c-act">${currentLang === 'en' ? 'Action' : '操作'}</th>
                     </tr></thead>
                     <tbody id="customers-tbody"></tbody>
                 </table>
@@ -396,6 +397,8 @@ function renderCustomersTable(data) {
             '<td class="c-amt">' + amt + '</td>' +
             '<td class="c-date">' + esc(_custShortDate(c.last_contact_at)) + '</td>' +
             '<td class="c-follow">' + followHtml + processBtn + '</td>' +
+            '<td class="c-act" data-stop="1"><button type="button" class="sp-lnk danger" data-act="openDeleteCustomerModal" data-stop="1" data-arg="' + c.id + '">' +
+            (currentLang === 'en' ? 'Delete' : '删除') + '</button></td>' +
             '</tr>';
     }).join('');
 
@@ -965,6 +968,7 @@ async function openCustomerWall(cid) {
         })() + '</select></label>' +
         '<label class="da-lbl">' + (currentLang === 'en' ? 'Follow-up' : '下次跟进') + ' <input type="date" id="wall-follow" value="' + esc(follow) + '"></label>' +
         '<button type="button" id="wall-stage-save">' + (currentLang === 'en' ? 'Save' : '保存') + '</button>' +
+        '<button type="button" class="danger" id="wall-delete-customer">' + (currentLang === 'en' ? 'Delete customer' : '删除客户') + '</button>' +
         '</div>' +
         statsHtml +
         '<div class="wall3">' +
@@ -997,6 +1001,7 @@ async function openCustomerWall(cid) {
     $('wall-open-profile')?.addEventListener('click', function () { openCustomerProfile(cid); });
     $('wall-visit')?.addEventListener('click', function () { openVisitForCustomer(cid); });
     $('wall-add-order')?.addEventListener('click', function () { showOrderModal(cid); });
+    $('wall-delete-customer')?.addEventListener('click', function () { openDeleteCustomerModal(cid); });
     _bindProfileCardActions(cid, wall, mailboxBound, function () {
         return _refreshProfileSections(cid, wall, people, mailboxBound);
     }, people);
@@ -1720,6 +1725,57 @@ async function deleteOrder(oid) {
 }
 
 // ── Customer CRUD Modal ──────────────────────────────────────
+/** 弹出删除客户二次确认弹窗；确认后调用 DELETE /api/trade/customers/{id} 并刷新列表。 */
+function openDeleteCustomerModal(cid) {
+    const id = Number(cid);
+    if (!id) return;
+    const c = allCustomers.find(function (x) { return Number(x.id) === id; });
+    const name = (c && c.name) ? c.name : ('#' + id);
+    const isEn = currentLang === 'en';
+    document.querySelectorAll('#cust-del-modal').forEach(function (el) { el.remove(); });
+    const bd = document.createElement('div');
+    bd.id = 'cust-del-modal';
+    bd.className = 'modal-backdrop';
+    bd.innerHTML =
+        '<div class="modal">' +
+        '<h3>' + (isEn ? 'Delete Customer' : '确认删除客户') + '</h3>' +
+        '<div class="sp-warn-box">' +
+        (isEn
+            ? ('Permanently delete customer <b>' + esc(name) + '</b> along with linked contacts and inquiries. This cannot be undone.')
+            : ('将永久删除客户 <b>' + esc(name) + '</b>，并同步清理其关联的联系人、询盘等数据，删除后不可恢复。')) +
+        '</div>' +
+        '<div class="form-actions">' +
+        '<button type="button" class="btn" id="cd-cancel">' + (isEn ? 'Cancel' : '取消') + '</button>' +
+        '<button type="button" class="btn btn-danger" id="cd-confirm">' + (isEn ? 'Confirm Delete' : '确认删除') + '</button>' +
+        '</div></div>';
+    document.body.appendChild(bd);
+    function close() {
+        bd.remove();
+        document.removeEventListener('keydown', onEsc);
+    }
+    function onEsc(e) { if (e.key === 'Escape') close(); }
+    document.addEventListener('keydown', onEsc);
+    bd.addEventListener('click', function (e) { if (e.target === bd) close(); });
+    bd.querySelector('#cd-cancel').addEventListener('click', close);
+    bd.querySelector('#cd-confirm').addEventListener('click', async function () {
+        const btn = bd.querySelector('#cd-confirm');
+        if (btn) btn.disabled = true;
+        const res = await api('DELETE', '/api/trade/customers/' + id);
+        if (!res) {
+            if (btn) btn.disabled = false;
+            return;
+        }
+        close();
+        // 从详情页或画像页触发删除时，顺带退出已失效的详情视图
+        if ($('customer-wall')?.classList.contains('open')) closeCustomerWall();
+        if (typeof closeCustomerProfile === 'function' && $('customer-profile')?.classList.contains('open')) {
+            closeCustomerProfile();
+        }
+        toast(isEn ? 'Customer deleted' : '已删除客户');
+        loadCustomersData();
+    });
+}
+
 function showCustomerEditModal(cid) {
     if (cid) {
         const c = allCustomers.find(x => x.id === cid);
