@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## v0.9.75 — 2026-12-11
+
+- `5aa71af` fix(setup): 新增页面内 API Key 配置弹窗并修正缺 Key 提示不再引导 hermes setup
+- `0a781bb` feat(crm): 补全客户与供应商列表及详情页删除入口与二次确认弹窗
+- `4b3d3c6` feat(ui): 新增 LIGHT/DARK 主题切换（The Machine 深色风）及细实线四角角标
+
 ## v0.9.74 — 2026-12-09
 
 - **隐私脱敏与对外合规口径收口**（`3917fbf`、`16444f4`、`46e0f48`、`6c14e24`、`886d1f6`）
