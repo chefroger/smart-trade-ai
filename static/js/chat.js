@@ -1846,11 +1846,19 @@ async function describeStreamFailure(err, startedAtBefore, fetchStatus, opts) {
                     case 'done': sawDone = true; break;  // 服务端正常收尾的标记（用于区分「服务端没内容」与「连接断了」）
                     case 'error':
                         if (wait) { wait.finish({phase:'failed'}); wait = null; }
-                        const apiKeyCta = /API Key/i.test(data.message || '')
-                            ? ('<div style="margin-top:8px;"><button type="button" class="btn btn-primary" data-act="showApiKeysModal">' +
+                        const needApiKeyCta = /API Key/i.test(data.message || '');
+                        const apiKeyCta = needApiKeyCta
+                            ? ('<div style="margin-top:8px;"><button type="button" class="btn btn-primary api-key-cta-btn">' +
                                 (currentLang === 'en' ? 'Configure API Key' : '立即配置 API Key') + '</button></div>')
                             : '';
                         progDiv.innerHTML = '<div class="msg-avatar" style="background:var(--accent-red);color:#fff;">⚠</div><div class="msg-body" style="color:var(--accent-red);">' + esc(data.message) + apiKeyCta + '</div>';
+                        // .msg-body 内部受 init.js S1 防注入守卫拦截 data-act，直接绑定点击事件（不放宽 S1）
+                        if (needApiKeyCta) {
+                            const ctaBtn = progDiv.querySelector('.api-key-cta-btn');
+                            if (ctaBtn) ctaBtn.addEventListener('click', function () {
+                                if (typeof showApiKeysModal === 'function') showApiKeysModal();
+                            });
+                        }
                         sendBtn.disabled = false; return;
                     }
                     armSilence();

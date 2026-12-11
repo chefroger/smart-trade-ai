@@ -93,3 +93,39 @@ def test_check_provider_no_longer_tells_user_to_run_hermes_setup(monkeypatch):
     assert msg_no_key is not None
     assert "hermes setup" not in msg_no_key.lower()
     assert "API Key" in msg_no_key
+
+
+def test_save_deepseek_key_immediately_satisfies_check_provider(monkeypatch, tmp_path):
+    """P1-2 集成：跳过安装后在页面保存 DeepSeek Key，同一进程内 check_provider() 立即返回 None。"""
+    import os
+
+    import yaml
+
+    from trade import helpers, hermes_compat
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+
+    # 无 Hermes 的 CI 环境里用真实读盘函数代替 hermes_cli.config.load_config
+    def _read_cfg_from_disk():
+        cfg_file = tmp_path / "config.yaml"
+        if not cfg_file.is_file():
+            return "", ""
+        data = yaml.safe_load(cfg_file.read_text(encoding="utf-8")) or {}
+        m = data.get("model") or {}
+        return str(m.get("provider") or ""), str(m.get("default") or "")
+
+    monkeypatch.setattr(hermes_compat, "current_model_config", _read_cfg_from_disk)
+    monkeypatch.setattr(
+        hermes_compat,
+        "provider_is_configured",
+        lambda p: bool(os.getenv("DEEPSEEK_API_KEY")) if p == "deepseek" else False,
+    )
+
+    assert helpers.check_provider() is not None
+
+    client = _build_client()
+    resp = client.post("/api/trade/api-keys", json={"deepseek_api_key": "sk-live-hotreload-9999"})
+    assert resp.status_code == 200
+    assert helpers.check_provider() is None
