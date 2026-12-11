@@ -10,7 +10,16 @@
 (function (global) {
   'use strict';
 
-  var INK = '12,13,14', RED = '210,40,30';
+  // 画布配色：由 theme.js 的调色板提供，每次绘制前 syncPal() 刷新；缺省为原 Samaritan 配色
+  // INK=线条 INK2=标签文字 ACC=目标倒三角 RED=错误态 PAPER=面板底
+  var INK = '12,13,14', RED = '210,40,30', ACC = '210,40,30', INK2 = '58,62,66', PAPER = '#FBFCFC';
+  /** 从当前主题读取画布配色（theme.js 缺失时保持默认值）。 */
+  function syncPal() {
+    var p = global.TradeTheme && global.TradeTheme.palette ? global.TradeTheme.palette() : null;
+    // 主题脚本未加载：沿用默认配色
+    if (!p) return;
+    INK = p.ink; RED = p.bad; ACC = p.acc; INK2 = p.ink2; PAPER = p.paper;
+  }
   var PHASES = {
     searching:   { en: 'SEARCHING',       zh: '检索中' },
     analyzing:   { en: 'ANALYZING',       zh: '分析中' },
@@ -99,6 +108,16 @@
     }
   };
   document.addEventListener('visibilitychange', function () { Engine.kick(); });
+  // 切换主题：静态帧实例不会自动重画，这里主动按新配色重画一次（3D 实例自己每帧换色）
+  if (global.addEventListener) {
+    global.addEventListener('themechange', function () {
+      Engine.list.forEach(function (w) {
+        // 3D 推镜接管中的实例由 wait3d.js 自行换色
+        if (w.three) return;
+        try { w._draw(performance.now(), !w.animating); } catch (e) {}
+      });
+    });
+  }
   if (mq && mq.addEventListener) mq.addEventListener('change', function () { Engine.list.forEach(function (w) { w._applyMotion(); }); });
 
   // ── 实例 ──────────────────────────────────────────────────────
@@ -259,8 +278,9 @@
   Wait.prototype._draw = function (ts, still) {
     var c = this.ctx, w = this.W, h = this.H; if (!c || !w) return;
     var t = still ? 0 : ts / 1000;
+    syncPal();
     c.clearRect(0, 0, w, h);
-    c.fillStyle = '#FBFCFC'; c.fillRect(0, 0, w, h);
+    c.fillStyle = PAPER; c.fillRect(0, 0, w, h);
     // 网格 + 十字点（撒马利亚人画面里的 “+” 阵列）
     var g = 32; c.lineWidth = 1;
     var gx = this._gx || g, gy = this._gy || g;
@@ -300,7 +320,7 @@
     c.stroke(); c.lineWidth = 1;
   }
   function tri(c, x, y, s, a) {  // 红色倒三角 = 目标
-    c.fillStyle = 'rgba(' + RED + ',' + a + ')';
+    c.fillStyle = 'rgba(' + ACC + ',' + a + ')';
     c.beginPath(); c.moveTo(x - s, y - s * 0.6); c.lineTo(x + s, y - s * 0.6); c.lineTo(x, y + s * 0.95); c.closePath(); c.fill();
   }
 
@@ -377,7 +397,7 @@
       }
       // 标签：来源名（真实）
       c.font = '10px "Share Tech Mono", "Noto Sans SC", monospace';
-      c.fillStyle = s.status === 'error' || s.status === 'timeout' ? 'rgba(' + RED + ',1)' : 'rgba(58,62,66,.95)';
+      c.fillStyle = s.status === 'error' || s.status === 'timeout' ? 'rgba(' + RED + ',1)' : 'rgba(' + INK2 + ',.95)';
       var right = Math.cos(s.ax) >= -0.05;
       c.textAlign = right ? 'left' : 'right'; c.textBaseline = 'middle';
       c.fillText(s.label, x + (right ? 13 : -13), y);

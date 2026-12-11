@@ -34,17 +34,41 @@ function _fxResize() {
     _fxCamera.updateProjectionMatrix();
 }
 
+/** 当前主题的画布调色板；theme.js 未加载时回退到原 Samaritan 配色。 */
+function _fxPal() {
+    if (window.TradeTheme && TradeTheme.palette) return TradeTheme.palette();
+    // 主题脚本缺失：保持原样（与改动前完全一致）
+    return {
+        ink: '12,13,14', acc: '210,40,30',
+        fxGridHex: 0x9a9a97, fxLineHex: 0xc8102e, fxDotHex: 0x55554f,
+    };
+}
+
+// three.js 背景的三种材质，换主题时直接改颜色，不重建场景
+let _fxMats = null;
+
+/** 按当前主题给 three.js 背景材质换色。 */
+function _fxRecolor() {
+    // 背景还没建（无 three.js / 初始化失败）就不用换
+    if (!_fxMats) return;
+    const p = _fxPal();
+    _fxMats.grid.color.setHex(p.fxGridHex);
+    _fxMats.line.color.setHex(p.fxLineHex);
+    _fxMats.dot.color.setHex(p.fxDotHex);
+}
+
 function _fxBuildGrid() {
     if (!window.THREE) return null;
+    const pal = _fxPal();
     const group = new THREE.Group();
-    const mat = new THREE.LineBasicMaterial({ color: 0x9a9a97, transparent: true, opacity: 0.16 });
+    const mat = new THREE.LineBasicMaterial({ color: pal.fxGridHex, transparent: true, opacity: 0.16 });
     const pts = [];
     for (let x = -16; x <= 16; x += 2) { pts.push(x, -9, 0, x, 9, 0); }
     for (let y = -9; y <= 9; y += 2) { pts.push(-16, y, 0, 16, y, 0); }
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pts), 3));
     group.add(new THREE.LineSegments(g, mat));
-    const redMat = new THREE.LineBasicMaterial({ color: 0xc8102e, transparent: true, opacity: 0.35 });
+    const redMat = new THREE.LineBasicMaterial({ color: pal.fxLineHex, transparent: true, opacity: 0.35 });
     const rg = new THREE.BufferGeometry();
     rg.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-16, 3.2, 0, 16, 3.2, 0]), 3));
     group.add(new THREE.LineSegments(rg, redMat));
@@ -57,9 +81,11 @@ function _fxBuildGrid() {
     }
     const pg = new THREE.BufferGeometry();
     pg.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    group.add(new THREE.Points(pg, new THREE.PointsMaterial({
-        color: 0x55554f, size: 0.05, transparent: true, opacity: 0.4,
-    })));
+    const dotMat = new THREE.PointsMaterial({
+        color: pal.fxDotHex, size: 0.05, transparent: true, opacity: 0.4,
+    });
+    group.add(new THREE.Points(pg, dotMat));
+    _fxMats = { grid: mat, line: redMat, dot: dotMat };
     return group;
 }
 
@@ -152,17 +178,19 @@ function _initDust() {
 
     function draw() {
         ctx.clearRect(0, 0, w, h);
+        // 每帧读一次调色板：切换主题后下一帧即换色
+        const pal = _fxPal();
         ps.forEach(function (p) {
             ctx.beginPath();
             ctx.arc(p.x, p.y, p.s, 0, 6.283);
             ctx.fillStyle = p.red
-                ? 'rgba(210,40,30,' + (p.a + .15) + ')'
-                : 'rgba(12,13,14,' + p.a + ')';
+                ? 'rgba(' + pal.acc + ',' + (p.a + .15) + ')'
+                : 'rgba(' + pal.ink + ',' + p.a + ')';
             ctx.fill();
             if (p.s > 1.5) {
                 ctx.beginPath();
                 ctx.arc(p.x, p.y, p.s * 3.2, 0, 6.283);
-                ctx.fillStyle = 'rgba(12,13,14,' + (p.a * .12) + ')';
+                ctx.fillStyle = 'rgba(' + pal.ink + ',' + (p.a * .12) + ')';
                 ctx.fill();
             }
         });
@@ -171,6 +199,8 @@ function _initDust() {
     resize();
     draw();
     window.addEventListener('resize', resize);
+    // 切主题时立即重画一帧（特效关闭、循环停止时也能换色）
+    window.addEventListener('themechange', draw);
     let running = false;
     function loop() {
         // 关闭总开关后停止重绘；重新打开由 _fxApplyUi 调 _dustStart 续跑
@@ -267,6 +297,7 @@ function initFxBackground() {
         if (_fxGrid) _fxScene.add(_fxGrid);
         _fxResize();
         window.addEventListener('resize', _fxResize);
+        window.addEventListener('themechange', _fxRecolor);
     } catch (e) {
         console.warn('three.js 背景初始化失败，已关闭 3D 特效', e);
         _fxRenderer = null;

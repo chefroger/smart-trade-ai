@@ -2360,3 +2360,478 @@ tr.sp-rfq-sel td:first-child { border-left: 3px solid var(--accent); }
 .sp-draft .ex q { quotes: none; display: block; font-family: var(--font-mono); font-size: 11px; line-height: 1.5; border-left: 2px solid var(--ink); padding: 2px 0 2px 8px; margin-bottom: 6px; background: #fff; }
 .sp-draft .df { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--line); }
 .sp-warn-box { border: 1px solid var(--accent); background: rgba(200,16,46,.04); padding: 8px 10px; font-size: 12px; margin-bottom: 10px; line-height: 1.6; }
+
+/* ═══════════════════════════════════════════════════════════
+   主题切换按钮（LIGHT / DARK）· 两套主题共用
+   逻辑见 static/js/theme.js；放在侧栏底部，等宽小字与 FX 开关同一语汇
+   ═══════════════════════════════════════════════════════════ */
+.theme-toggle {
+    display: flex; margin: 0 16px 8px; border: 1px dashed var(--ink);
+}
+.theme-opt {
+    flex: 1; appearance: none; border: none; border-radius: 0; background: transparent;
+    color: var(--muted); font-family: var(--mono); font-size: 9.5px; letter-spacing: .16em;
+    padding: 4px 0; cursor: pointer; transition: background .15s ease, color .15s ease;
+}
+.theme-opt + .theme-opt { border-left: 1px dashed var(--ink); }
+.theme-opt:hover { color: var(--ink); }
+.theme-opt.on { background: var(--ink); color: var(--paper); }
+.theme-opt:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* ═══════════════════════════════════════════════════════════
+   DARK · The Machine 主题（html[data-theme="dark"]）
+   深色监控画面：近黑底 + 浅灰细线 + 黄色强调（Admin 黄框），红色只留给错误 / 危险操作。
+   只做覆盖，不改上面任何 LIGHT（Samaritan）规则；选择器带 html[data-theme] 前缀，
+   特异性高于 :root 与 wait.css，无需依赖加载顺序。
+   ═══════════════════════════════════════════════════════════ */
+html[data-theme="dark"] {
+    color-scheme: dark;
+    /* The Machine 专用 */
+    --machine-y: #F5C518; --danger: #E5483D; --on-ink: #0A0B0C;
+    /* shell v2 token */
+    --bg: #0A0B0C; --paper: #111315;
+    --ink: #E2E6E9; --ink-2: #AAB2B9;
+    --muted: #7C858D; --faint: #353B41;
+    --grid: rgba(226, 230, 233, .035);
+    --red: #F5C518; --red-soft: rgba(245, 197, 24, .06);
+    --dd: repeating-linear-gradient(90deg, #E2E6E9 0 14px, transparent 14px 18px, #E2E6E9 18px 20px, transparent 20px 24px);
+    /* 旧变量 */
+    --panel: #111315; --panel2: #0E1012; --chip: #1A1D20;
+    --bg-field: #0A0B0C; --grid-line: rgba(226, 230, 233, .035); --todo-bar-bg: #15181B;
+    --bg-card: #111315; --bg-input: #111315; --bg-main: #0A0B0C; --bg-chat: #0A0B0C; --bg-muted: #1A1D20;
+    --text-primary: #E2E6E9; --text-secondary: #AAB2B9; --text-muted: #7C858D;
+    --line: #353B41; --border: #353B41; --border-light: #2A2F34; --line-strong: #E2E6E9;
+    --accent: #F5C518; --accent-ink: #0A0B0C;
+    --accent-red: #E5483D; --accent-red-bg: rgba(229, 72, 61, .12);
+    --accent-green: #3FB97A; --accent-green-bg: rgba(63, 185, 122, .12); --green: #3FB97A;
+    --primary: #E2E6E9; --primary-dark: #FFFFFF; --primary-light: #C9CED3;
+    --primary-subtle: #1A1D20; --primary-glow: rgba(226, 230, 233, .08);
+    --sidebar-bg: #0E1012; --sidebar-hover: rgba(226, 230, 233, .05); --sidebar-active: rgba(226, 230, 233, .08);
+    --sidebar-text: #7C858D; --sidebar-text-active: #E2E6E9; --sidebar-section: #7C858D;
+    --shadow-md: 0 8px 24px rgba(0, 0, 0, .45);
+    --shadow-lg: 0 16px 40px rgba(0, 0, 0, .55);
+    --shadow-xl: 0 24px 60px rgba(0, 0, 0, .65);
+}
+html[data-theme="dark"] body { background: var(--bg); color: var(--ink); }
+html[data-theme="dark"] ::selection { background: rgba(245, 197, 24, .35); color: #FFFFFF; }
+
+/* ── 监控画面质感：扫描线 + 暗角（不拦鼠标；reduced-motion 下整层关闭）── */
+html[data-theme="dark"] body::after {
+    content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 2147483000;
+    background:
+        repeating-linear-gradient(0deg, rgba(255, 255, 255, .022) 0 1px, transparent 1px 3px),
+        radial-gradient(ellipse at center, transparent 62%, rgba(0, 0, 0, .38) 100%);
+    animation: machineFlicker 6s steps(1) infinite;
+}
+@keyframes machineFlicker { 0%, 100% { opacity: 1; } 47% { opacity: .82; } 48% { opacity: 1; } 83% { opacity: .9; } 84% { opacity: 1; } }
+@keyframes machinePulse {
+    0% { box-shadow: 0 0 0 0 rgba(245, 197, 24, .45); }
+    70% { box-shadow: 0 0 0 7px rgba(245, 197, 24, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(245, 197, 24, 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+    html[data-theme="dark"] body::after { display: none; }
+}
+html[data-theme="dark"] .sys-strip .dot,
+html[data-theme="dark"] .app-top .status .dot,
+html[data-theme="dark"] .thinking-msg::after { animation-name: machinePulse; }
+
+/* ── 主题按钮：DARK 选中态用 Machine 黄 ── */
+html[data-theme="dark"] .theme-opt.on { background: var(--machine-y); color: var(--on-ink); }
+
+/* ── 侧栏 ── */
+html[data-theme="dark"] .sidebar { background: rgba(14, 16, 18, .86) !important; }
+html[data-theme="dark"] .sidebar-bottom {
+    background: #0E1012 !important; border-top-color: rgba(226, 230, 233, .14);
+}
+html[data-theme="dark"] .nav-item:hover { background: rgba(226, 230, 233, .05) !important; }
+html[data-theme="dark"] .nav-item.active {
+    background: rgba(245, 197, 24, .07) !important; color: #FFFFFF !important;
+    outline: 1px solid var(--machine-y);
+}
+html[data-theme="dark"] .usage-today.warn { color: #F59E0B !important; }
+html[data-theme="dark"] .usage-today.over { color: var(--danger) !important; }
+html[data-theme="dark"] .sidebar-nav { scrollbar-color: rgba(226, 230, 233, .25) transparent; }
+html[data-theme="dark"] .sidebar-nav::-webkit-scrollbar-thumb { background: rgba(226, 230, 233, .22); }
+html[data-theme="dark"] .fx-switch { background: rgba(226, 230, 233, .2) !important; }
+html[data-theme="dark"] .fx-switch[aria-checked="true"] { background: var(--machine-y) !important; }
+html[data-theme="dark"] .fx-switch::after { background: var(--on-ink); }
+html[data-theme="dark"] .toggle-slider { background: rgba(226, 230, 233, .2); }
+
+/* ── 顶栏 / 半透明白底 → 半透明黑底 ── */
+html[data-theme="dark"] .chat-topbar,
+html[data-theme="dark"] .panel-topbar { background: rgba(10, 11, 12, .88) !important; }
+html[data-theme="dark"] .chat-input-area { background: linear-gradient(180deg, transparent 0%, rgba(10, 11, 12, .92) 40%); }
+html[data-theme="dark"] .chat-rail { background: rgba(17, 19, 21, .55); }
+html[data-theme="dark"] .app-rail { background: rgba(17, 19, 21, .9); }
+html[data-theme="dark"] #guidance-bar { border-bottom-color: rgba(226, 230, 233, .4) !important; }
+html[data-theme="dark"] .chat-topbar-actions button:hover { background: var(--chip); border-color: var(--faint); }
+
+/* ── 虚线分隔（原写死 #141414）── */
+html[data-theme="dark"] .sidebar-header::after,
+html[data-theme="dark"] .chat-topbar::after,
+html[data-theme="dark"] .panel-topbar::after,
+html[data-theme="dark"] .message.assistant::before {
+    background-image: linear-gradient(90deg, #E2E6E9 0 10px, transparent 10px 14px, #E2E6E9 14px 16px, transparent 16px 20px);
+}
+
+/* ── 原 rgba(12,13,14,…) 深色描边 → 浅色描边 ── */
+html[data-theme="dark"] .remote-img-hold { border-color: rgba(226, 230, 233, .35); background: rgba(226, 230, 233, .04); }
+html[data-theme="dark"] .remote-img-hold:hover { background: rgba(226, 230, 233, .08); }
+html[data-theme="dark"] .chat-input-inner { border-color: rgba(226, 230, 233, .45) !important; }
+html[data-theme="dark"] .chat-input-inner:focus-within { border-color: var(--machine-y) !important; }
+html[data-theme="dark"] .panel-search,
+html[data-theme="dark"] .panel-topbar-actions select,
+html[data-theme="dark"] .cust-tools .f { border-color: rgba(226, 230, 233, .45) !important; }
+html[data-theme="dark"] .data-table { border-color: rgba(226, 230, 233, .4); }
+html[data-theme="dark"] .data-table tr:hover td { background: rgba(226, 230, 233, .04) !important; }
+html[data-theme="dark"] .wstat,
+html[data-theme="dark"] .wcard { border-color: rgba(226, 230, 233, .45); }
+html[data-theme="dark"] .wcard:hover { border-color: var(--machine-y); }
+html[data-theme="dark"] .brief-kpi-card,
+html[data-theme="dark"] .chat-draft,
+html[data-theme="dark"] .chat-next .chip,
+html[data-theme="dark"] .profile-dossier .ps-card { border-color: rgba(226, 230, 233, .35); }
+html[data-theme="dark"] .mention-group { background: rgba(226, 230, 233, .04); }
+html[data-theme="dark"] .msg-body code,
+html[data-theme="dark"] .onboarding-response code { background: rgba(226, 230, 233, .08); }
+html[data-theme="dark"] .msg-body pre { background: #050607; border: 1px solid var(--faint); }
+html[data-theme="dark"] .message.assistant .msg-avatar,
+html[data-theme="dark"] .level-c { background: rgba(226, 230, 233, .08); }
+html[data-theme="dark"] .cust-row:hover,
+html[data-theme="dark"] .sp-table tr.sp-row:hover { background: rgba(226, 230, 233, .04); }
+html[data-theme="dark"] tr.is-expired { background: repeating-linear-gradient(135deg, transparent 0 6px, rgba(226, 230, 233, .05) 6px 7px); }
+html[data-theme="dark"] tr.is-expired td .sp-num { text-decoration-color: rgba(226, 230, 233, .45); }
+html[data-theme="dark"] .chat-messages::-webkit-scrollbar-thumb,
+html[data-theme="dark"] .panel-body::-webkit-scrollbar-thumb { background: rgba(226, 230, 233, .18); }
+
+/* ── 用户气泡：白框（The Machine 的白色识别框）+ 黄色左标 ── */
+html[data-theme="dark"] .chat-main .message.user .msg-body {
+    background: #16191C; border: 1px solid rgba(226, 230, 233, .55); border-left: 2px solid var(--machine-y);
+}
+html[data-theme="dark"] .chat-main .message.user .msg-body,
+html[data-theme="dark"] .chat-main .message.user .msg-body * { color: var(--ink); }
+
+/* ── 反色块：原「墨色底 + #fff 字」，深色下墨色变浅 → 字改深色 ── */
+html[data-theme="dark"] .usage-tab-btn.active,
+html[data-theme="dark"] .message.user .msg-avatar,
+html[data-theme="dark"] .chat-input-inner button,
+html[data-theme="dark"] .btn-xs.primary,
+html[data-theme="dark"] .cust-tools .f.on,
+html[data-theme="dark"] .wall-actions button.primary,
+html[data-theme="dark"] .chat-draft .draft-acts .btn.solid,
+html[data-theme="dark"] .profile-dossier .ps-card .avatar,
+html[data-theme="dark"] .det-actions button.primary,
+html[data-theme="dark"] #customer-wall .person .p-tag,
+html[data-theme="dark"] #customer-wall .person .zhu,
+html[data-theme="dark"] .cust-head-actions .btn.primary,
+html[data-theme="dark"] .cust-seg button.on,
+html[data-theme="dark"] .cust-seg button.on b,
+html[data-theme="dark"] .cust-star-toggle.on,
+html[data-theme="dark"] .tchip.tier-a,
+html[data-theme="dark"] .cust-foot .pg.on,
+html[data-theme="dark"] #customer-profile .pf-card .p-tag,
+html[data-theme="dark"] #customer-profile .pf-card .zhu,
+html[data-theme="dark"] .mention-item.on,
+html[data-theme="dark"] .profile-ai-lab input[type="checkbox"]:checked ~ .ai-state,
+html[data-theme="dark"] .visit-chip.on,
+html[data-theme="dark"] .visit-actions .btn.primary,
+html[data-theme="dark"] .vp-toolbar .btn.primary,
+html[data-theme="dark"] .sp-st.s-coop,
+html[data-theme="dark"] .sp-self.yes,
+html[data-theme="dark"] .sp-cmp-grp > .gh,
+html[data-theme="dark"] .sp-seg2 button.on,
+html[data-theme="dark"] .sp-draft .dh .no,
+html[data-theme="dark"] .sp-tab .sp-n,
+html[data-theme="dark"] .sp-person .pri,
+html[data-theme="dark"] .sw-verdict .tag { color: var(--on-ink); }
+html[data-theme="dark"] .mention-item.on .sub { color: rgba(10, 11, 12, .7); }
+html[data-theme="dark"] .sp-cmp-grp > .gh .r { color: #3A3F44; }
+html[data-theme="dark"] .sp-self.yes::before,
+html[data-theme="dark"] .profile-ai-lab input[type="checkbox"]:checked::after { background: var(--on-ink); }
+html[data-theme="dark"] .wall-back:hover { background: var(--ink); color: var(--on-ink); }
+/* 原来带 !important 的反色块 */
+html[data-theme="dark"] .sidebar-footer button::after,
+html[data-theme="dark"] .btn-primary,
+html[data-theme="dark"] .empty-state button,
+html[data-theme="dark"] .composer button { color: var(--on-ink) !important; }
+/* 发送：Machine 黄底 */
+html[data-theme="dark"] .chat-send-btn {
+    background: var(--machine-y) !important; border-color: var(--machine-y) !important; color: var(--on-ink) !important;
+}
+html[data-theme="dark"] .chat-send-btn .i { color: var(--on-ink); }
+/* 停止 / 黑名单：危险操作保留红色 */
+html[data-theme="dark"] .chat-stop-btn { background: var(--danger) !important; border-color: var(--danger) !important; }
+html[data-theme="dark"] .sp-st.s-black { background: var(--danger); border-color: var(--danger); }
+
+/* ── 原写死白底 → 面板底 ── */
+html[data-theme="dark"] .memo-box,
+html[data-theme="dark"] .sp-tab.on,
+html[data-theme="dark"] .sp-bar input[type="text"],
+html[data-theme="dark"] .sp-bar select,
+html[data-theme="dark"] .sp-chip,
+html[data-theme="dark"] .sp-cons-card,
+html[data-theme="dark"] .sp-table-wrap,
+html[data-theme="dark"] .sp-sec,
+html[data-theme="dark"] .sp-cmp-bar input,
+html[data-theme="dark"] .sp-cmp-grp,
+html[data-theme="dark"] .sp-seg2 button,
+html[data-theme="dark"] .sp-rsum,
+html[data-theme="dark"] .sp-draft,
+html[data-theme="dark"] .vcard input,
+html[data-theme="dark"] .vcard select,
+html[data-theme="dark"] .vcard textarea { background: var(--paper); color: var(--ink); }
+html[data-theme="dark"] .sp-seg2 button.on { background: var(--ink); color: var(--on-ink); }
+/* 评分按钮是内联样式写死白底（chat.js），只能用 !important 盖 */
+html[data-theme="dark"] .rating-btn { background: var(--paper) !important; border-color: var(--faint) !important; color: var(--ink); }
+
+/* ── 浅色药丸 → 半透明深色药丸 ── */
+html[data-theme="dark"] .level-a { background: rgba(63, 185, 122, .15); color: #6EE7B7; }
+html[data-theme="dark"] .level-b { background: rgba(245, 197, 24, .15); color: var(--machine-y); }
+html[data-theme="dark"] .sp-cut.over { background: rgba(229, 72, 61, .16); color: #FCA5A5; }
+html[data-theme="dark"] .sp-cut.warn { background: rgba(245, 158, 11, .16); color: #FCD34D; }
+html[data-theme="dark"] .sp-cut.ok { background: var(--chip); }
+html[data-theme="dark"] tr.sp-rfq-sel { background: rgba(63, 185, 122, .12); }
+html[data-theme="dark"] .osint-status.st-done { color: #3FB97A; }
+html[data-theme="dark"] .osint-status.st-failed,
+html[data-theme="dark"] .osint-status.st-cancelled { color: var(--danger); }
+
+/* ── 错误 / 逾期：强调色已换成黄，这里显式改回红 ── */
+html[data-theme="dark"] .data-table tr.cust-overdue td,
+html[data-theme="dark"] .data-table tr.cust-overdue .cust-follow,
+html[data-theme="dark"] .chat-draft .warn { color: var(--danger); }
+html[data-theme="dark"] .cust-row.overdue { background: rgba(229, 72, 61, .08); }
+html[data-theme="dark"] .sp-warn-box { border-color: var(--danger); background: rgba(229, 72, 61, .08); }
+
+/* ── 等待组件（wait.css）：错误态用红，深色标题条避免黄三角落在浅灰底上对比不足 ── */
+html[data-theme="dark"] .sw-bar,
+html[data-theme="dark"] .wd-head,
+html[data-theme="dark"] .onb-osint-inline-head {
+    background: #181C20; color: var(--ink); border-bottom: 1px solid var(--faint);
+}
+html[data-theme="dark"] .wd-toggle,
+html[data-theme="dark"] .onb-osint-inline-close { color: var(--ink); border-color: var(--ink); }
+html[data-theme="dark"] .wd-toggle:hover { background: var(--ink); color: var(--on-ink); }
+html[data-theme="dark"] .sw-chat .sw-tools .t.err::before,
+html[data-theme="dark"] .sw-log .row.bad .tx,
+html[data-theme="dark"] .wd-tab.is-bad .st { color: var(--danger); }
+html[data-theme="dark"] .sw-log .row.bad .dot::before { border-color: var(--danger); background: var(--danger); }
+html[data-theme="dark"] .sw-phrase .ul { background: var(--machine-y); }
+
+/* ═══════════════════════════════════════════════════════════
+   线框与四角 L 型角标（LIGHT + DARK 统一视觉语言）
+   - 取消虚线边框，统一为干净的 1px 细实线
+   - 主面板 / 卡片 / 输入框 / 等待面板 / 弹窗加四角 2px×10px L 型加粗角标
+     （LIGHT 黑色角标 / DARK 黄色角标）
+   - 侧栏导航项用细实线框，当前选中项右侧加实心小方块（LIGHT 红 / DARK 黄）
+   ═══════════════════════════════════════════════════════════ */
+:root {
+    --frame-line: rgba(12, 13, 14, .28);
+    --frame-soft: rgba(12, 13, 14, .14);
+    --corner-c: #0C0D0E;
+    --nav-dot: var(--red);
+}
+html[data-theme="dark"] {
+    --frame-line: rgba(226, 230, 233, .22);
+    --frame-soft: rgba(226, 230, 233, .12);
+    --corner-c: var(--machine-y);
+    --nav-dot: var(--machine-y);
+}
+
+/* ── 1. 虚线统一改为 1px 细实线 ── */
+.sidebar { border-right: 1px solid var(--frame-line) !important; }
+.main > .dd { background: var(--frame-line) !important; }
+.chat-topbar::after,
+.panel-topbar::after,
+.message.assistant::before {
+    background-image: none !important;
+    background-color: var(--frame-soft);
+    height: 1px;
+}
+.nav-section { border-top: 1px solid var(--frame-line) !important; }
+.sidebar-footer { border-top: 1px solid var(--frame-line) !important; }
+.sidebar-bottom { border-top: 1px solid var(--frame-line) !important; }
+.company-select .csel-row,
+.csel-row,
+.lang-select,
+.theme-toggle { border: 1px solid var(--frame-line) !important; }
+.theme-opt + .theme-opt { border-left: 1px solid var(--frame-line); }
+.chat-rail,
+.app-rail { border-left: 1px solid var(--frame-line); }
+#guidance-bar { border-bottom: 1px solid var(--frame-line) !important; }
+.rail-kpis { border-top: 1px solid var(--frame-line); border-bottom: 1px solid var(--frame-line); }
+.rail-kpis > div + div { border-left: 1px solid var(--frame-soft); }
+.rail-todo-item,
+.rail-cron-item,
+.cust-table td { border-bottom: 1px solid var(--frame-soft); }
+.rail-todo-sep,
+.profile-pending .pi,
+#customer-wall .ord,
+#customer-wall .sec-mail .it,
+#customer-wall .sec-talks .it { border-top: 1px solid var(--frame-soft); }
+.panel-search,
+.panel-topbar-actions select,
+.cust-tools .f,
+.cust-filters,
+.chat-next .chip,
+.rail-cron-setup-btn,
+.det-actions button,
+.wall-back,
+.wall-actions button,
+.remote-img-hold,
+.tag-chips .chip,
+.tag-chips span,
+.tag-in,
+.wstat,
+.profile-dossier .ps-card {
+    border-style: solid !important;
+    border-width: 1px !important;
+    border-color: var(--frame-line) !important;
+    border-radius: 0 !important;
+}
+.scene-pill {
+    border: 1px solid var(--frame-line);
+    border-radius: 0;
+}
+.scene-pill:hover { border-color: var(--corner-c); }
+.chat-draft .draft-acts .btn.ghost,
+.tchip.tier-c,
+.sp-st.s-cand { border-style: solid; }
+.chat-facts > div,
+#customer-wall .stats > div,
+.sp-draft .ex { border-left: 1px solid var(--frame-soft); }
+.sw-task .sw-stage { border-right: 1px solid var(--frame-line) !important; }
+.sw-log::before { border-left: 1px solid var(--frame-soft) !important; }
+.wd-tabs { border-bottom: 1px solid var(--frame-soft) !important; }
+/* 供应商 / 画像 / 对话 / 待办内剩余虚线统一改为细实线 */
+.sp-tabs,
+.sp-detail-head { border-bottom: 1px solid var(--frame-line) !important; }
+.sp-tab.on { border-color: var(--corner-c) !important; border-bottom-color: transparent !important; }
+.sp-brief-alerts,
+.chat-main .msg-head .mh-rule,
+#customer-wall .profile-gift,
+#customer-profile .profile-gift { border-top: 1px solid var(--frame-soft) !important; }
+.sp-rsum > div { border-left: 1px solid var(--frame-soft) !important; }
+.sp-vat.tbc,
+.sp-self.tbc,
+.sp-src.ai,
+.chat-main .message .att-chip,
+#customer-wall .profile-quote,
+#customer-profile .profile-quote,
+.todo-add-btn,
+.todo-add-form > input[type="text"] { border-style: solid !important; border-radius: 0 !important; }
+.sp-lnk,
+#customer-profile .lnk,
+#customer-wall .lnk,
+.cust-table .cust-process,
+.mention-item,
+.imp-conflict { border-bottom-style: solid !important; }
+
+/* ── 2. 侧栏导航项：细实线框 + 选中态右侧小实心方块 ── */
+.nav-item {
+    position: relative;
+    border: 1px solid var(--frame-soft);
+    margin: 3px 0 !important;
+    padding: 6px 10px !important;
+}
+.nav-item:hover { border-color: var(--frame-line); }
+.nav-item.active {
+    border: 1px solid var(--corner-c) !important;
+    outline: none !important;
+    padding-right: 24px !important;
+}
+.nav-item.active::after {
+    content: ""; position: absolute; right: 9px; top: 50%; transform: translateY(-50%);
+    width: 7px; height: 7px; background: var(--nav-dot);
+}
+
+/* ── 3. 主面板 / 卡片 / 输入框 / 弹窗：细实线 + 四角 2px×10px L 型角标 ── */
+.rail-box,
+.chat-input-inner,
+.wcard,
+.brief-kpi-card,
+.chat-draft,
+.data-table,
+.memo-box,
+.modal,
+.sp-card,
+.sp-cons-card,
+.sp-table-wrap,
+.sp-sec,
+.sp-cmp-bar,
+.sp-cmp-grp,
+.sp-rsum,
+.sp-draft,
+.sp-state,
+#customer-wall .wall3 .wsec,
+#customer-wall .wall-timeline .wsec {
+    border: 1px solid var(--frame-line) !important;
+    border-radius: 0 !important;
+    background-origin: border-box !important;
+    background-clip: border-box !important;
+    background-repeat: no-repeat !important;
+    background-image:
+        linear-gradient(var(--corner-c), var(--corner-c)),
+        linear-gradient(var(--corner-c), var(--corner-c)),
+        linear-gradient(var(--corner-c), var(--corner-c)),
+        linear-gradient(var(--corner-c), var(--corner-c)),
+        linear-gradient(var(--corner-c), var(--corner-c)),
+        linear-gradient(var(--corner-c), var(--corner-c)),
+        linear-gradient(var(--corner-c), var(--corner-c)),
+        linear-gradient(var(--corner-c), var(--corner-c)) !important;
+    background-size:
+        10px 2px, 2px 10px,
+        10px 2px, 2px 10px,
+        10px 2px, 2px 10px,
+        10px 2px, 2px 10px !important;
+    background-position:
+        0 0, 0 0,
+        100% 0, 100% 0,
+        0 100%, 0 100%,
+        100% 100%, 100% 100% !important;
+}
+.chat-input-inner:focus-within { border-color: var(--corner-c) !important; }
+.wcard:hover { border-color: var(--corner-c) !important; }
+
+/* ── 4. 带画布的等待面板（canvas 盖住底色，用 ::after 叠在最上层画四角角标）── */
+.sw-chat,
+.sw-task,
+.wait-dock { border: 1px solid var(--frame-line) !important; }
+.sw-chat::after,
+.sw-task::after,
+.wait-dock::after {
+    content: ""; position: absolute; inset: 0; pointer-events: none; z-index: 5;
+    background-repeat: no-repeat;
+    background-image:
+        linear-gradient(var(--corner-c), var(--corner-c)),
+        linear-gradient(var(--corner-c), var(--corner-c)),
+        linear-gradient(var(--corner-c), var(--corner-c)),
+        linear-gradient(var(--corner-c), var(--corner-c)),
+        linear-gradient(var(--corner-c), var(--corner-c)),
+        linear-gradient(var(--corner-c), var(--corner-c)),
+        linear-gradient(var(--corner-c), var(--corner-c)),
+        linear-gradient(var(--corner-c), var(--corner-c));
+    background-size:
+        10px 2px, 2px 10px,
+        10px 2px, 2px 10px,
+        10px 2px, 2px 10px,
+        10px 2px, 2px 10px;
+    background-position:
+        0 0, 0 0,
+        100% 0, 100% 0,
+        0 100%, 0 100%,
+        100% 100%, 100% 100%;
+}
+
+/* ── 5. 客户详情操作栏删除按钮 + 客户列表操作列 ── */
+.det-actions button.danger {
+    margin-left: auto;
+    color: var(--accent-red, #D2281E) !important;
+    border-color: var(--accent-red, #D2281E) !important;
+}
+.det-actions button.danger:hover {
+    background: var(--accent-red, #D2281E) !important;
+    color: #FFFFFF !important;
+}
+.cust-table th.c-act,
+.cust-table td.c-act { text-align: right; white-space: nowrap; }
