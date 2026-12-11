@@ -5,8 +5,9 @@
 
 from __future__ import annotations
 
+import json
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from trade.database import begin_immediate, get_connection
 
@@ -18,7 +19,7 @@ _REASON_MAX = 300
 _SELECT_SQL = (
     "SELECT t.id, t.title, t.due_date, t.customer_id, "
     "COALESCE(c.name, '') AS customer_name, t.done, t.done_at, "
-    "t.source, t.reason, t.created_at "
+    "t.source, t.reason, t.created_at, t.extra1 "
     "FROM todos t "
     "LEFT JOIN customers c ON c.id = t.customer_id AND c.company_id = t.company_id "
 )
@@ -111,14 +112,46 @@ def _coerce_customer_id(conn, value, company_id: int) -> int | None:
     return cid
 
 
+def _hydrate_todo(row, *, today: str | None = None, tomorrow: str | None = None) -> dict:
+    """将数据库行转为待办字典：解析 extra1 中的 AI 元数据并计算到期紧急度。"""
+    item = dict(row)
+    raw_extra = item.pop("extra1", "{}")
+    try:
+        meta = json.loads(str(raw_extra or "{}"))
+        if not isinstance(meta, dict):
+            meta = {}
+    except Exception:
+        meta = {}
+    item["ai_meta"] = meta
+
+    # 计算到期紧迫标识：逾期 / 今天到期 / 明天到期 / 将来（已完成为空）
+    if int(item.get("done") or 0):
+        item["urgency"] = ""
+    else:
+        ref_today = today or date.today().isoformat()
+        ref_tomorrow = tomorrow or (
+            date.fromisoformat(ref_today) + timedelta(days=1)
+        ).isoformat()
+        due = str(item.get("due_date") or "").strip()
+        if not due or due == ref_today:
+            item["urgency"] = "today"
+        elif due < ref_today:
+            item["urgency"] = "overdue"
+        elif due == ref_tomorrow:
+            item["urgency"] = "tomorrow"
+        else:
+            item["urgency"] = "upcoming"
+    return item
+
+
 def _fetch_todo(conn, todo_id: int, company_id: int) -> dict | None:
-    """按 id + 公司读取单条待办（含客户名称）。"""
+    """按 id + 公司读取单条待办（含客户名称与 AI 元数据）。"""
     row = conn.execute(
         _SELECT_SQL + "WHERE t.id = ? AND t.company_id = ?",
         (todo_id, company_id),
     ).fetchone()
     # 不存在或属于别家公司时返回 None，由上层决定 404
-    return dict(row) if row else None
+    return _hydrate_todo(row) if row else None
 
 
 def list_todos(company_id: int, *, today: str | None = None) -> dict:
@@ -166,10 +199,11 @@ def list_todos(company_id: int, *, today: str | None = None) -> dict:
     finally:
         conn.close()
 
-    overdue_list = [dict(r) for r in overdue]
-    today_list = [dict(r) for r in today_rows]
-    upcoming_list = [dict(r) for r in upcoming]
-    done_list = [dict(r) for r in done_rows]
+    tomorrow = (date.fromisoformat(today) + timedelta(days=1)).isoformat()
+    overdue_list = [_hydrate_todo(r, today=today, tomorrow=tomorrow) for r in overdue]
+    today_list = [_hydrate_todo(r, today=today, tomorrow=tomorrow) for r in today_rows]
+    upcoming_list = [_hydrate_todo(r, today=today, tomorrow=tomorrow) for r in upcoming]
+    done_list = [_hydrate_todo(r, today=today, tomorrow=tomorrow) for r in done_rows]
     return {
         "today": today,
         "overdue": overdue_list,
@@ -280,19 +314,84 @@ def update_todo(todo_id: int, *, company_id: int, **fields) -> dict | None:
         conn.close()
 
 
-def delete_todo(todo_id: int, *, company_id: int) -> bool:
-    """按 id + 公司删除待办，返回是否真的删到了行。"""
+def undo_ai_complete(todo_id: int, *, company_id: int) -> dict | None:
+    """撤销 AI 自动标记的完成状态，恢复为未完成并清除 ai_done 标记。"""
     conn = get_connection()
     try:
         begin_immediate(conn)
-        cur = conn.execute(
-            "DELETE FROM todos WHERE id = ? AND company_id = ?",
+        row = conn.execute(
+            "SELECT id, source, done, extra1 FROM todos WHERE id = ? AND company_id = ?",
             (todo_id, company_id),
+        ).fetchone()
+        # 待办不存在或属于别家公司时返回 None
+        if not row:
+            conn.commit()
+            return None
+        try:
+            meta = json.loads(str(row["extra1"] or "{}"))
+            if not isinstance(meta, dict):
+                meta = {}
+        except Exception:
+            meta = {}
+        # 仅当确实是 AI 标记完成时清除标记并恢复未完成
+        if row["source"] != "ai" or not meta.get("ai_done"):
+            conn.commit()
+            return _fetch_todo(conn, todo_id, company_id)
+        meta["ai_done"] = False
+        meta.pop("ai_done_quote", None)
+        meta.pop("ai_done_conv_id", None)
+        meta.pop("ai_done_at", None)
+        conn.execute(
+            "UPDATE todos SET done = 0, done_at = NULL, extra1 = ?, "
+            "updated_at = datetime('now', 'localtime') "
+            "WHERE id = ? AND company_id = ?",
+            (json.dumps(meta, ensure_ascii=False), todo_id, company_id),
         )
         conn.commit()
-        return cur.rowcount > 0
+        return _fetch_todo(conn, todo_id, company_id)
     except Exception:
         conn.rollback()
         raise
     finally:
         conn.close()
+
+
+def delete_todo(todo_id: int, *, company_id: int) -> bool:
+    """按 id + 公司删除待办，返回是否真的删到了行；删除 AI 待办时记入屏蔽指纹。"""
+    suppression_fp = ""
+    conn = get_connection()
+    try:
+        begin_immediate(conn)
+        row = conn.execute(
+            "SELECT source, extra1 FROM todos WHERE id = ? AND company_id = ?",
+            (todo_id, company_id),
+        ).fetchone()
+        # 删除 AI 识别待办前提取屏蔽指纹，防同对话再次识别（决策 #3）
+        if row and row["source"] == "ai":
+            try:
+                meta = json.loads(str(row["extra1"] or "{}"))
+                if isinstance(meta, dict):
+                    suppression_fp = str(meta.get("fingerprint") or "")
+            except Exception:
+                suppression_fp = ""
+        cur = conn.execute(
+            "DELETE FROM todos WHERE id = ? AND company_id = ?",
+            (todo_id, company_id),
+        )
+        conn.commit()
+        deleted = cur.rowcount > 0
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    # 确实删掉了带指纹的 AI 待办时写入屏蔽表（失败静默降级）
+    if deleted and suppression_fp:
+        try:
+            from trade.memory_curation import add_suppression
+
+            add_suppression(company_id, "todo", suppression_fp)
+        except Exception:
+            pass
+    return deleted

@@ -56,6 +56,29 @@ def get_today_brief(company_id: int) -> dict:
         delivery_alerts = []
         delivery_alert_count = 0
 
+    # 待办到期提醒联动（逾期 / 今天到期 / 明天到期，最多返回前 10 条，决策 #4）
+    todo_alerts: list[dict] = []
+    todo_alert_count = 0
+    try:
+        from trade.todo import list_todos
+
+        todos_data = list_todos(company_id, today=today)
+        tomorrow_items = [
+            item for item in (todos_data.get("upcoming") or [])
+            if item.get("urgency") == "tomorrow"
+        ]
+        due_soon = (
+            list(todos_data.get("overdue") or [])
+            + list(todos_data.get("today_items") or [])
+            + tomorrow_items
+        )
+        todo_alert_count = len(due_soon)
+        todo_alerts = due_soon[:10]
+    except Exception:
+        # 异常时降级为空列表，不影响既有简报
+        todo_alerts = []
+        todo_alert_count = 0
+
     return {
         "date": today,
         "new_inquiries": new_inquiries,
@@ -64,6 +87,8 @@ def get_today_brief(company_id: int) -> dict:
         "summary": _morning_brief_summary(company_id, today),
         "delivery_alerts": delivery_alerts,
         "delivery_alert_count": delivery_alert_count,
+        "todo_alerts": todo_alerts,
+        "todo_alert_count": todo_alert_count,
     }
 
 

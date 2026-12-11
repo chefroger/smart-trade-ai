@@ -1063,6 +1063,60 @@ def check_pricing_freshness() -> list[CheckResult]:
     ]
 
 
+def check_memory_curation(*, metrics: dict | None = None) -> list[CheckResult]:
+    """检查记忆整理近 7 天调用与失败率；连续 3 天失败率 > 20% 时标红（非致命）。"""
+    try:
+        if metrics is None:
+            from trade.memory_curation import get_recent_metrics
+
+            metrics = get_recent_metrics(days=7)
+    except Exception as exc:
+        return [
+            CheckResult(
+                "记忆整理健康度",
+                STATUS_WARN,
+                f"无法读取指标：{exc}",
+                fatal=False,
+            )
+        ]
+
+    # 极旧库尚未建表时静默通过，不打扰用户
+    if not metrics.get("table_available", True):
+        return [
+            CheckResult(
+                "记忆整理健康度",
+                STATUS_OK,
+                "指标表尚未初始化",
+                fatal=False,
+            )
+        ]
+
+    calls = int(metrics.get("calls") or 0)
+    failures = int(metrics.get("failures") or 0)
+    rate = float(metrics.get("failure_rate") or 0.0)
+    consec = int(metrics.get("consecutive_high_fail_days") or 0)
+    detail = f"近 7 天识别调用 {calls} 次，失败 {failures} 次（失败率 {rate:.1%}）"
+
+    # 连续 3 天失败率超过 20% 标红告警（但不阻断安装/启动）
+    if metrics.get("alert"):
+        return [
+            CheckResult(
+                "记忆整理健康度",
+                STATUS_FAIL,
+                f"{detail}；连续 {consec} 天失败率超过 20%",
+                fatal=False,
+            )
+        ]
+    return [
+        CheckResult(
+            "记忆整理健康度",
+            STATUS_OK,
+            detail,
+            fatal=False,
+        )
+    ]
+
+
 def run_doctor(*, deep: bool = True) -> list[CheckResult]:
     """跑全部检查。deep=False 时跳过所有真实请求（快检，零 token）。"""
     results: list[CheckResult] = []
@@ -1071,6 +1125,7 @@ def run_doctor(*, deep: bool = True) -> list[CheckResult]:
     results += check_skills()
     results += check_post_install()
     results += check_pricing_freshness()
+    results += check_memory_curation()
     results += check_llm_layered(deep=deep)
     if deep:
         results += check_vision()

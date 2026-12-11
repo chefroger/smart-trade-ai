@@ -1320,6 +1320,14 @@ async def trade_chat(
             partial=partial,
             retain_to_memory=not partial,
         )
+        # 正常回复落库后在后台非阻塞触发记忆识别，任何异常不影响聊天返回
+        if conv and conv.get("id") and not partial:
+            try:
+                from trade.memory_curation import schedule_curation
+
+                schedule_curation(cid, int(conv["id"]))
+            except Exception:
+                _log.warning("memory_curation 调度失败", exc_info=True)
     payload_out = {"response": response, "conversation": conv}
     if response_blocks:
         payload_out["blocks"] = response_blocks
@@ -1704,6 +1712,14 @@ async def trade_chat_stream(
             )
             if conv:
                 conv_id = conv.get("id")
+                # 正常回复落库后在后台非阻塞触发记忆识别，任何异常不影响流式响应
+                if conv_id and not partial:
+                    try:
+                        from trade.memory_curation import schedule_curation
+
+                        schedule_curation(cid, int(conv_id))
+                    except Exception:
+                        _log.warning("memory_curation 调度失败", exc_info=True)
         except Exception as exc:
             _log.exception("save_with_context failed in stream")
             # 不能静默：回答能显示但 conversation_id 为空，评分/引用链路
