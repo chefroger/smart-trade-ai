@@ -482,7 +482,19 @@ async function showApiKeysModal() {
             return;
         }
         close();
-        toast(isEn ? 'API Key saved and active immediately' : 'API Key 已保存，立即生效');
+        const warns = Array.isArray(res.warnings) ? res.warnings : [];
+        // 只有在复核通过且无格式/Provider 警告时才提示「立即生效」；不自动重发避免重复扣费
+        if (warns.length) {
+            toast((isEn ? 'Saved with notice: ' : '已保存，但请注意：') + warns.join(' '));
+        } else if (res.effective === false) {
+            toast(isEn
+                ? 'API Key saved, but model provider is still not ready.'
+                : 'API Key 已保存，但当前模型配置仍未就绪，请检查配置。');
+        } else {
+            toast(isEn
+                ? 'API Key saved and active. Please resend your last message.'
+                : 'API Key 已保存并生效，请重新发送上一条消息');
+        }
     });
     bd.querySelector('#ak-deepseek')?.focus();
 }

@@ -129,3 +129,71 @@ def test_save_deepseek_key_immediately_satisfies_check_provider(monkeypatch, tmp
     resp = client.post("/api/trade/api-keys", json={"deepseek_api_key": "sk-live-hotreload-9999"})
     assert resp.status_code == 200
     assert helpers.check_provider() is None
+
+
+def test_check_provider_names_non_deepseek_provider(monkeypatch):
+    """P2-1: 当前 Provider 非 DeepSeek 时，报错提示应指明实际 Provider 而非写死 DeepSeek。"""
+    from trade import helpers, hermes_compat
+
+    monkeypatch.setattr(hermes_compat, "current_model_config", lambda: ("openai", "gpt-4o"))
+    monkeypatch.setattr(hermes_compat, "provider_is_configured", lambda _p: False)
+    msg = helpers.check_provider()
+    assert msg is not None
+    assert "openai" in msg
+
+
+def test_save_api_keys_idempotent_no_duplicate_lines(monkeypatch, tmp_path):
+    """P2-4(b): 重复保存同一 Key 应就地替换，不产生重复行。"""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    client = _build_client()
+    r1 = client.post("/api/trade/api-keys", json={"deepseek_api_key": "sk-first-key-1111"})
+    r2 = client.post("/api/trade/api-keys", json={"deepseek_api_key": "sk-second-key-2222"})
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    assert r2.json()["deepseek_masked"] == "sk-****2222"
+
+    lines = (tmp_path / ".env").read_text(encoding="utf-8").splitlines()
+    ds_lines = [ln for ln in lines if ln.startswith("DEEPSEEK_API_KEY=")]
+    assert ds_lines == ["DEEPSEEK_API_KEY=sk-second-key-2222"]
+
+
+def test_save_api_keys_warns_on_unusual_prefix(monkeypatch, tmp_path):
+    """P2-2: 格式异常的 Key 应给出弱校验警告而非静默声称无误。"""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    client = _build_client()
+    resp = client.post("/api/trade/api-keys", json={"deepseek_api_key": "badprefix-123456"})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert any("sk-" in w for w in data.get("warnings", []))
+
+
+def test_api_keys_route_requires_session_token(monkeypatch, tmp_path):
+    """P2-4(d): 挂载真实 trade.api.router 时，无 session token 返回 401，带合法 token 返回 200。"""
+    from trade.api import deps
+    from trade.api import router as trade_router
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(deps, "_SESSION_TOKEN", "test-session-token")
+
+    app = FastAPI()
+    app.include_router(trade_router, prefix="/api/trade")
+    client = TestClient(app)
+    assert client.get("/api/trade/api-keys").status_code == 401
+    assert client.post("/api/trade/api-keys", json={"deepseek_api_key": "sk-123456789"}).status_code == 401
+    assert client.get(
+        "/api/trade/api-keys",
+        headers={"X-Hermes-Session-Token": "test-session-token"},
+    ).status_code == 200
+
+
+def test_provider_config_error_is_subclass_and_not_retried():
+    """P2-3: ProviderConfigError 是 RuntimeError 子类，且 chat.py 两处 RuntimeError 捕获均提前短路不重试。"""
+    from pathlib import Path
+
+    from trade.helpers import ProviderConfigError
+
+    assert issubclass(ProviderConfigError, RuntimeError)
+    chat_src = (Path(__file__).resolve().parent.parent / "trade" / "api" / "chat.py").read_text(
+        encoding="utf-8"
+    )
+    assert chat_src.count("isinstance(e, ProviderConfigError)") >= 2

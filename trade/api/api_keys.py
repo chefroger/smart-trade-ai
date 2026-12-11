@@ -166,9 +166,26 @@ def get_api_keys() -> dict:
     return _read_current_status()
 
 
+def _collect_save_warnings(ds_raw: str, tv_raw: str, current_provider: str) -> list[str]:
+    """对输入密钥做弱格式提示，并在当前模型非 DeepSeek 时告知不会自动切换。"""
+    warnings: list[str] = []
+    # DeepSeek Key 常见前缀为 sk-，不符或含空白时提示用户核对（不硬拦截以兼容中转代理 Key）
+    if ds_raw and (any(ch.isspace() for ch in ds_raw) or not ds_raw.startswith("sk-")):
+        warnings.append("DeepSeek API Key 格式看起来不太常见（通常以 sk- 开头且不含空格），请确认未粘贴出错。")
+    # Tavily Key 常见前缀为 tvly-
+    if tv_raw and (any(ch.isspace() for ch in tv_raw) or not tv_raw.startswith("tvly-")):
+        warnings.append("Tavily API Key 格式看起来不太常见（通常以 tvly- 开头且不含空格），请确认未粘贴出错。")
+    # 已配置其他 Provider 时，本接口不会覆盖用户现有模型设置，须明确告知
+    if ds_raw and current_provider and current_provider.lower() != "deepseek":
+        warnings.append(
+            f"当前配置的模型 Provider 为 {current_provider}，保存 DeepSeek Key 不会自动切换已有 Provider。"
+        )
+    return warnings
+
+
 @router.post("/api-keys")
 def save_api_keys(payload: ApiKeysUpdate) -> dict:
-    """保存 DeepSeek / Tavily API Key 到 .env 并写入当前进程环境变量立即生效。"""
+    """保存 DeepSeek / Tavily API Key 到 .env 并写入当前进程环境变量，返回核验结果。"""
     ds_raw = (payload.deepseek_api_key or "").strip()
     tv_raw = (payload.tavily_api_key or "").strip()
 
@@ -196,4 +213,22 @@ def save_api_keys(payload: ApiKeysUpdate) -> dict:
     if tv_raw:
         os.environ["TAVILY_API_KEY"] = tv_raw
 
-    return _read_current_status()
+    status = _read_current_status()
+    warnings = _collect_save_warnings(ds_raw, tv_raw, status.get("provider", ""))
+
+    # 保存后做一次轻量配置复核，只有复核通过才向前端标明 effective=True
+    effective = True
+    if ds_raw:
+        try:
+            from trade.helpers import check_provider
+
+            post_err = check_provider()
+            if post_err:
+                effective = False
+                warnings.append(post_err)
+        except Exception:
+            effective = False
+
+    status["warnings"] = warnings
+    status["effective"] = effective
+    return status

@@ -1195,6 +1195,11 @@ async def trade_chat(
                 return "⚠️ AI Agent 模块未加载。", "failed"
             except RuntimeError as e:
                 last_error = str(e)
+                from trade.helpers import ProviderConfigError
+
+                # 确定性配置缺失（未配模型/缺 Key）不重试，直接返回错误提示
+                if isinstance(e, ProviderConfigError):
+                    return f"⚠️ {e}", "failed"
                 # 已经跑过工具：重跑整轮会重复执行工具，只做一次总结
                 if tools.has_completed():
                     return _summarize_after_tools(f"Agent 报错：{e}")
@@ -1858,6 +1863,12 @@ async def trade_chat_stream(
                 return None
             except RuntimeError as e:
                 last_error = str(e)
+                from trade.helpers import ProviderConfigError
+
+                # 确定性配置缺失（未配模型/缺 Key）不重试，立即向前端发 error 事件
+                if isinstance(e, ProviderConfigError):
+                    _emit_threadsafe("error", {"message": last_error})
+                    return None
                 # 已经跑过工具：重跑整轮会重复执行工具，只做一次总结
                 if tools.has_completed():
                     return _finish_after_tools(f"Agent 报错：{e}")

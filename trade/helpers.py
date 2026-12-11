@@ -143,6 +143,10 @@ def _parse_model_config_str(raw: str) -> tuple[str, str, str]:
         return "", raw, ""
 
 
+class ProviderConfigError(RuntimeError):
+    """确定性的模型/API Key 配置缺失错误（聊天重试循环不应对其重试）。"""
+
+
 def check_provider() -> str | None:
     """检查 LLM provider 和 API key 是否已配置。
 
@@ -158,10 +162,20 @@ def check_provider() -> str | None:
 
     configured = provider_is_configured(provider) if provider else None
     if configured is False:
-        # 当前 Provider 缺少密钥时引导走页面内配置弹窗
+        # 当前 Provider 非 DeepSeek 时明确指出实际 Provider，避免用户填 DeepSeek 陷入循环
+        if provider and provider.lower() != "deepseek":
+            return (
+                f"未检测到当前 AI 模型（{provider}）的 API Key。"
+                "请检查对应 Provider 的认证配置，或切换为 DeepSeek 后在左下角「配置 API Key」填写。"
+            )
         return "未检测到当前 AI 模型的 API Key。请点击左下角「配置 API Key」填入 DeepSeek API Key 后重试。"
     if configured is None and not os.getenv("LLM_API_KEY"):
         # 兜底检测不到通用 API Key 时同样引导在页面内配置
+        if provider and provider.lower() != "deepseek":
+            return (
+                f"未检测到当前 AI 模型（{provider}）的 API Key。"
+                "请检查对应 Provider 的认证配置，或切换为 DeepSeek 后在左下角「配置 API Key」填写。"
+            )
         return "未检测到 API Key。请点击左下角「配置 API Key」填入 DeepSeek API Key 后重试。"
 
     # 检查 openai SDK 是否可导入 — Hermes 用此 SDK 作为所有 provider 的通用 HTTP 客户端
@@ -367,7 +381,7 @@ def create_agent(
     kwargs = get_agent_kwargs()
     err = check_provider()
     if err:
-        raise RuntimeError(err)
+        raise ProviderConfigError(err)
 
     # 一致性温度：按 skill 类型 + provider 白名单决定是否注入（None = 不传，用 provider 默认）
     request_overrides = _consistency_request_overrides(skill_name, kwargs["provider"])
