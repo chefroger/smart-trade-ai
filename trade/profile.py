@@ -1338,21 +1338,127 @@ def delete_gift(gift_id: int, *, customer_id: int, company_id: int) -> None:
 # ── 简报注入 ────────────────────────────────────────────────────────────────
 
 
-def briefing_profile_section(customer_id: int, *, company_id: int) -> str:
-    """已确认且 ai_visible=1 的画像段；客户索要永不出现。"""
-    lines: list[str] = []
-    total = 0
+def _latest_order_terms_line(customer_id: int, *, company_id: int) -> str:
+    """读取该客户最近一笔带交易条款的订单，生成「成交条款」对照行（决策 #11）。"""
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT order_no, payment_terms, incoterm, lead_time_text, port_of_loading, "
+            "created_at, updated_at FROM orders "
+            "WHERE company_id = ? AND customer_id = ? "
+            "ORDER BY id DESC LIMIT 5",
+            (company_id, customer_id),
+        ).fetchall()
+    except sqlite3.Error:
+        return ""
+    finally:
+        conn.close()
+
+    for r in rows:
+        parts = []
+        if (r["payment_terms"] or "").strip():
+            parts.append(f"付款:{r['payment_terms'].strip()}")
+        if (r["incoterm"] or "").strip():
+            parts.append(f"术语:{r['incoterm'].strip()}")
+        if (r["lead_time_text"] or "").strip():
+            parts.append(f"交期:{r['lead_time_text'].strip()}")
+        if (r["port_of_loading"] or "").strip():
+            parts.append(f"装运港:{r['port_of_loading'].strip()}")
+        if not parts:
+            continue
+        order_label = (r["order_no"] or "").strip() or "最近订单"
+        dt = str(r["updated_at"] or r["created_at"] or "")[:10]
+        dt_part = f"，{dt}" if dt else ""
+        return f"- [成交条款（{order_label}{dt_part}）] {'；'.join(parts)}"
+    return ""
+
+
+def _due_window_todo_lines(
+    customer_id: int,
+    *,
+    company_id: int,
+    today: str,
+) -> list[str]:
+    """查询该客户在今天/明天/逾期窗口内的未完成待办（Muse 补丁 #5：绝不塞整张待办表）。"""
+    tomorrow = (date.fromisoformat(today) + timedelta(days=1)).isoformat()
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT title, due_date FROM todos "
+            "WHERE company_id = ? AND customer_id = ? AND done = 0 "
+            "AND (due_date = '' OR due_date <= ?) "
+            "ORDER BY due_date ASC, id ASC LIMIT 5",
+            (company_id, customer_id, tomorrow),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+    out: list[str] = []
+    for r in rows:
+        title = str(r["title"] or "").strip()
+        if not title:
+            continue
+        due = str(r["due_date"] or "").strip()
+        if not due or due == today:
+            tag = "今天到期"
+        elif due < today:
+            tag = f"已逾期({due})"
+        else:
+            tag = f"明天到期({due})"
+        out.append(f"- [待办·{tag}] {title}")
+    return out
+
+
+def _recent_pending_terms_count(
+    customer_id: int,
+    *,
+    company_id: int,
+    now: datetime | None = None,
+    remind_days: int = 14,
+) -> int:
+    """统计该客户最近 remind_days 天内未处理的待确认交易条款数（超 14 天不提醒，决策 #17）。"""
+    ref_now = now or datetime.now()
+    cutoff = (ref_now - timedelta(days=max(1, int(remind_days)))).strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_connection()
+    try:
+        if not _has_slot_columns(conn):
+            return 0
+        row = conn.execute(
+            "SELECT COUNT(*) AS c FROM customer_facts "
+            "WHERE company_id = ? AND customer_id = ? "
+            "AND category = '交易条款' AND status = '待确认' "
+            "AND created_at >= ?",
+            (company_id, customer_id, cutoff),
+        ).fetchone()
+        return int(row["c"]) if row else 0
+    except sqlite3.Error:
+        return 0
+    finally:
+        conn.close()
+
+
+def briefing_profile_section(
+    customer_id: int,
+    *,
+    company_id: int,
+    today: str | None = None,
+    now: datetime | None = None,
+) -> str:
+    """已确认且 ai_visible=1 的画像段；客户索要与家庭红线永不出现。
+
+    - 对仅含旧数据（无交易条款事实、无窗口内待办、无 14 天内待确认条款）的客户，
+      保持原有顺序与格式逐字不变（老用户升级安全约束 #6）。
+    - 存在新能力数据时，按决策 #11/#17/#20 顺序注入并控制在 800 字以内：
+      ① 交易条款（成交条款 + 客户要求分开、各标日期）→ ② 禁忌 →
+      ③ 喜好与重要日期（超限先砍）→ ④ 当天/明天/逾期待办 → ⑤ 待确认条数提醒。
+    """
+    ref_today = today or date.today().isoformat()
     limit = 800
 
-    def _add(line: str) -> bool:
-        nonlocal total
-        need = len(line) + 1
-        if total + need > limit:
-            return False
-        lines.append(line)
-        total += need
-        return True
-
+    # 收集可见且未过期的已确认事实
+    visible_facts: list[dict] = []
     try:
         if facts_available():
             per_cat: dict[str, int] = {}
@@ -1360,30 +1466,110 @@ def briefing_profile_section(customer_id: int, *, company_id: int) -> str:
                 if not int(f.get("ai_visible") or 0):
                     continue
                 # 临时约束已到期：读时过滤不注入 AI，但不改数据库状态（决策 #12）
-                if is_fact_expired(f):
+                if is_fact_expired(f, today=ref_today):
                     continue
                 cat = f.get("category") or ""
-                if cat == "礼物往来":
-                    continue  # 礼物走 gifts 表
-                if per_cat.get(cat, 0) >= 5:
+                if cat in SENSITIVE_CATEGORIES:
+                    continue  # 家庭与礼物永不进 AI
+                if per_cat.get(cat, 0) >= 5 and cat != "交易条款":
                     continue
                 subj = (f.get("subject") or "").strip()
                 cont = (f.get("content") or "").strip()
                 # 分类不可靠：写了家庭称谓的内容（哪怕分类是「重要日期」）也不进 AI
                 if contains_family_terms(subj + " " + cont):
                     continue
-                bit = f"- [{cat}] {subj + '：' if subj else ''}{cont}"
-                if not _add(bit):
-                    break
+                visible_facts.append(f)
                 per_cat[cat] = per_cat.get(cat, 0) + 1
     except Exception:
         pass
 
-    # 审计 P2-19：所有礼物往来均属高敏感商业信息，恒不注入 AI 简报（与「家庭」敏感类拉齐）
+    term_facts = [f for f in visible_facts if (f.get("category") or "") == "交易条款"]
+    due_todo_lines = _due_window_todo_lines(customer_id, company_id=company_id, today=ref_today)
+    pending_14d = _recent_pending_terms_count(customer_id, company_id=company_id, now=now)
 
-    if not lines:
+    # 纯旧数据客户（无交易条款事实、无窗口内待办、无 14 天内待确认）：保持旧格式逐字不变
+    if not term_facts and not due_todo_lines and pending_14d == 0:
+        lines: list[str] = []
+        total = 0
+        for f in visible_facts:
+            cat = f.get("category") or ""
+            subj = (f.get("subject") or "").strip()
+            cont = (f.get("content") or "").strip()
+            bit = f"- [{cat}] {subj + '：' if subj else ''}{cont}"
+            need = len(bit) + 1
+            if total + need > limit:
+                break
+            lines.append(bit)
+            total += need
+        if not lines:
+            return ""
+        return "**客户画像（已确认）**：\n" + "\n".join(lines)
+
+    # ── M5 扩展装配：顺序 ① → ② → ③ → ④ → ⑤，超 800 字先砍 ③，① ② 不砍 ──
+    sec1_terms: list[str] = []
+    if term_facts:
+        order_terms_line = _latest_order_terms_line(customer_id, company_id=company_id)
+        if order_terms_line:
+            sec1_terms.append(order_terms_line)
+        for f in term_facts:
+            slot = str(f.get("slot") or "")
+            label = TRADE_TERM_SLOTS.get(slot) or (f.get("subject") or "交易条款").strip()
+            cont = (f.get("content") or "").strip()
+            dt = str(f.get("confirmed_at") or f.get("source_at") or f.get("updated_at") or "")[:10]
+            dt_part = f"（{dt}）" if dt else ""
+            sec1_terms.append(f"- [客户要求·{label}] {cont}{dt_part}")
+
+    sec2_taboos: list[str] = []
+    sec3_others: list[str] = []
+    for f in visible_facts:
+        cat = f.get("category") or ""
+        if cat == "交易条款":
+            continue
+        subj = (f.get("subject") or "").strip()
+        cont = (f.get("content") or "").strip()
+        bit = f"- [{cat}] {subj + '：' if subj else ''}{cont}"
+        if cat == "禁忌":
+            sec2_taboos.append(bit)
+        else:
+            sec3_others.append(bit)
+
+    sec4_todos = due_todo_lines
+    sec5_pending: list[str] = []
+    if pending_14d > 0:
+        sec5_pending.append(
+            f"- [待确认提醒] 本客户有 {pending_14d} 条条款变更待确认，"
+            f"请在回复末尾简短提一句「有 {pending_14d} 条条款变更待你确认」（不要展开内容）。"
+        )
+
+    # 预算分配：① 交易条款与 ② 禁忌绝不砍；再放 ④ 待办与 ⑤ 提醒；剩余预算给 ③ 喜好与重要日期
+    def _len_lines(items: list[str]) -> int:
+        return sum(len(x) + 1 for x in items)
+
+    priority_lines = sec1_terms + sec2_taboos
+    used = _len_lines(priority_lines)
+
+    kept_todos: list[str] = []
+    for line in sec4_todos:
+        if used + len(line) + 1 <= limit:
+            kept_todos.append(line)
+            used += len(line) + 1
+
+    kept_pending: list[str] = []
+    for line in sec5_pending:
+        if used + len(line) + 1 <= limit:
+            kept_pending.append(line)
+            used += len(line) + 1
+
+    kept_others: list[str] = []
+    for line in sec3_others:
+        if used + len(line) + 1 <= limit:
+            kept_others.append(line)
+            used += len(line) + 1
+
+    final_lines = sec1_terms + sec2_taboos + kept_others + kept_todos + kept_pending
+    if not final_lines:
         return ""
-    return "**客户画像（已确认）**：\n" + "\n".join(lines)
+    return "**客户画像（已确认）**：\n" + "\n".join(final_lines)
 
 
 # ── AI 提取 ─────────────────────────────────────────────────────────────────
