@@ -81,6 +81,22 @@ def load_keywords(*, custom_path: Path | None = None) -> dict[str, list[str]]:
     return merged
 
 
+# P3-12：数字日期正则（覆盖「12月20号」「12/20」「20号前」等，补齐粗筛召回洞）
+_NUMERIC_DATE_RE = re.compile(r"(?:\d{1,2}\s*[月/-]\s*\d{1,2}\s*[号日]?|\d{1,2}\s*[号日])")
+_ASCII_WORD_RE = re.compile(r"^[a-z0-9/_ -]+$")
+
+
+def _keyword_matches(word: str, text: str) -> bool:
+    """关键词匹配：纯 ASCII 英文词走词边界匹配（防 price/service 误命中 ce），中文走子串匹配。"""
+    w = word.strip().lower()
+    if not w:
+        return False
+    # 纯 ASCII 词用前后非字母数字边界，避免 ce 命中 price/service、ul 命中 result
+    if _ASCII_WORD_RE.match(w):
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(w)}(?![a-z0-9])", text))
+    return w in text
+
+
 def prefilter(query: str, *, keywords: dict[str, list[str]] | None = None) -> tuple[bool, list[str]]:
     """本地关键词粗筛：检查业务员原话是否命中时间 / 完成 / 条款偏好三类关键词。
 
@@ -96,7 +112,11 @@ def prefilter(query: str, *, keywords: dict[str, list[str]] | None = None) -> tu
     hits: list[str] = []
     for cat in ("time", "completion", "terms_and_prefs"):
         words = table.get(cat) or ()
-        if any(w in text for w in words):
+        matched = any(_keyword_matches(w, text) for w in words)
+        # time 类补充数字日期正则（如 12月20号 / 12-20 / 20号）
+        if not matched and cat == "time" and _NUMERIC_DATE_RE.search(text):
+            matched = True
+        if matched:
             hits.append(cat)
 
     if hits:
@@ -517,6 +537,8 @@ async def curate_turn(
             (conversation_id, company_id),
         ).fetchone()
         if not conv:
+            # 对话已被删/不存在：推进水位避免卡死（P2-7）
+            advance_watermark(company_id, conversation_id)
             return {"status": "not_found", "created_todos": 0, "completed_ai": 0, "hinted_manual": 0}
         conv_dict = dict(conv)
         customer_name = ""
@@ -531,7 +553,8 @@ async def curate_turn(
             conn, company_id, conv_dict.get("customer_id")
         )
     except sqlite3.Error:
-        _log.warning("memory_curation 读取对话失败 conv=%s", conversation_id, exc_info=True)
+        _log.warning("memory_curation 读取对话失败 conv=%s，跳过并推进水位", conversation_id, exc_info=True)
+        advance_watermark(company_id, conversation_id)
         return {"status": "db_error", "created_todos": 0, "completed_ai": 0, "hinted_manual": 0}
     finally:
         conn.close()
@@ -605,6 +628,11 @@ async def curate_turn(
     created_facts = 0
     conv_customer_id = conv_dict.get("customer_id")
 
+    # P2-6：统一对 commitments / completions / facts 执行业务员原话子串硬守卫
+    from trade.profile import norm as _profile_norm
+
+    norm_query = _profile_norm(query_text)
+
     # 1) 落库新承诺 → todos (source='ai')
     commitments = parsed.get("commitments")
     if isinstance(commitments, list):
@@ -617,15 +645,15 @@ async def curate_turn(
                 title = str(item.get("title") or "").strip()[:200]
                 due_date = _valid_iso_date(item.get("due_date"))
                 quote = str(item.get("quote") or "").strip()[:300]
-                # 必须同时具备明确标题与合法具体日期（泛泛愿望或无日期一律丢弃）
-                if not title or not due_date:
+                # 必须同时具备明确标题、合法具体日期，且 quote 必须是业务员原话子串（P2-6）
+                if not title or not due_date or not quote or _profile_norm(quote) not in norm_query:
                     continue
-                fp = make_suppression_fingerprint(company_id, conversation_id, quote or title)
+                fp = make_suppression_fingerprint(company_id, conversation_id, quote)
                 # 已屏蔽（用户删过同对话此条）或同指纹已存在则跳过
                 if is_suppressed(company_id, "todo", fp) or _todo_fingerprint_exists(conn, company_id, fp):
                     continue
                 extra = {
-                    "quote": quote or title,
+                    "quote": quote,
                     "conversation_id": conversation_id,
                     "fingerprint": fp,
                     "ai_done": False,
@@ -639,7 +667,7 @@ async def curate_turn(
                         title,
                         due_date,
                         conv_customer_id,
-                        (quote or title)[:300],
+                        quote[:300],
                         json.dumps(extra, ensure_ascii=False),
                     ),
                 )
@@ -671,6 +699,9 @@ async def curate_turn(
                 if not target:
                     continue
                 quote = str(item.get("quote") or "").strip()[:300]
+                # 硬守卫：完成信号的原话也必须是业务员 query 的子串（P2-6）
+                if not quote or _profile_norm(quote) not in norm_query:
+                    continue
                 extra = _load_extra_dict(target.get("extra1"))
                 if target.get("source") == "ai":
                     extra["ai_done"] = True
@@ -708,9 +739,7 @@ async def curate_turn(
     facts_list = parsed.get("facts")
     if conv_customer_id is not None and isinstance(facts_list, list) and facts_list:
         from trade.profile import ingest_ai_fact
-        from trade.profile import norm as _profile_norm
 
-        norm_query = _profile_norm(query_text)
         for item in facts_list[:8]:
             if not isinstance(item, dict):
                 continue
@@ -748,37 +777,63 @@ async def catch_up_company(
     company_id: int,
     *,
     limit: int = 20,
+    max_batches: int = 5,
     llm_caller: LlmCaller | None = None,
     today: date | None = None,
 ) -> dict[str, int]:
-    """按公司水位补跑漏掉的对话轮次；单轮失败跳过且水位照常推进。"""
+    """按公司水位分批循环补跑漏掉的对话轮次；单轮任何异常都跳过并推进水位，绝不中断整批（P2-7）。"""
     watermark = get_watermark(company_id)
     # 首次启动无水位：初始化为当前最大 ID，不回扫老用户的历史旧对话
     if watermark is None:
         init_watermark_if_missing(company_id)
         return {"processed": 0, "errors": 0}
 
-    conn = get_connection()
-    try:
-        rows = conn.execute(
-            "SELECT id FROM conversations "
-            "WHERE company_id = ? AND id > ? "
-            "ORDER BY id ASC LIMIT ?",
-            (company_id, watermark, max(1, int(limit))),
-        ).fetchall()
-        conv_ids = [int(r["id"]) for r in rows]
-    except sqlite3.Error:
-        return {"processed": 0, "errors": 0}
-    finally:
-        conn.close()
-
+    batch_size = max(1, int(limit))
     processed = 0
     errors = 0
-    for cid in conv_ids:
-        res = await curate_turn(company_id, cid, llm_caller=llm_caller, today=today)
-        processed += 1
-        if res.get("status") in ("error", "parse_error"):
-            errors += 1
+    ref_day = (today or date.today()).isoformat()
+
+    for _ in range(max(1, int(max_batches))):
+        cur_mark = get_watermark(company_id)
+        if cur_mark is None:
+            break
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT id FROM conversations "
+                "WHERE company_id = ? AND id > ? "
+                "ORDER BY id ASC LIMIT ?",
+                (company_id, cur_mark, batch_size),
+            ).fetchall()
+            conv_ids = [int(r["id"]) for r in rows]
+        except sqlite3.Error:
+            break
+        finally:
+            conn.close()
+
+        if not conv_ids:
+            break
+
+        for cid in conv_ids:
+            try:
+                res = await curate_turn(company_id, cid, llm_caller=llm_caller, today=today)
+                if res.get("status") in ("error", "parse_error", "db_error"):
+                    errors += 1
+            except Exception:
+                # 意外异常不中断整批补跑：记日志、累加失败指标并强制推进水位
+                _log.warning(
+                    "memory_curation 补跑单轮意外异常 company=%s conv=%s，跳过并推进水位",
+                    company_id, cid, exc_info=True,
+                )
+                record_metric(failed=True, day=ref_day)
+                advance_watermark(company_id, cid)
+                errors += 1
+            processed += 1
+
+        # 本批不足 batch_size 说明已追平，退出循环
+        if len(conv_ids) < batch_size:
+            break
+
     return {"processed": processed, "errors": errors}
 
 

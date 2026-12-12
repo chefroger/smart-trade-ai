@@ -174,12 +174,36 @@ class TestSupersessionChainAndSuppression:
             content="45 天", source_type="chat", source_ref=20, source_quote="交期 45 天",
         ) == "suppressed"
 
-        # 换新对话（source_ref=21）且内容微调避免唯一指纹撞车，不被旧对话屏蔽
+        # 换新对话（source_ref=21）说完全相同的「45 天」→ P1-2 原地复活成功，不被旧对话屏蔽
         assert profile.ingest_ai_fact(
             company_id=cid, customer_id=cust_id,
             category="交易条款", slot="lead_time", subject="交期",
-            content="45 天（含船期）", source_type="chat", source_ref=21, source_quote="交期 45 天",
+            content="45 天", source_type="chat", source_ref=21, source_quote="交期 45 天",
         ) == "inserted"
+        revived = [f for f in profile.list_facts(cust_id, company_id=cid, status="待确认") if f["slot"] == "lead_time"]
+        assert len(revived) == 1
+        assert revived[0]["content"] == "45 天"
+        assert revived[0]["source_ref"] == 21
+
+        # P1-2：同槽换回历史已作废旧值（30% T/T → 已确认 100% L/C → 先来待确认 50% T/T → 又换回 30% T/T）
+        assert profile.ingest_ai_fact(
+            company_id=cid, customer_id=cust_id,
+            category="交易条款", slot="payment_terms", subject="付款方式",
+            content="60% T/T", source_type="chat", source_ref=30, source_quote="60% T/T",
+        ) == "inserted"
+        assert profile.ingest_ai_fact(
+            company_id=cid, customer_id=cust_id,
+            category="交易条款", slot="payment_terms", subject="付款方式",
+            content="30% T/T", source_type="chat", source_ref=31, source_quote="还是改回 30% T/T",
+        ) == "inserted"
+        pay_pending = [
+            f for f in profile.list_facts(cust_id, company_id=cid, status="待确认")
+            if f["slot"] == "payment_terms"
+        ]
+        # 队列绝不被清空：30% T/T 原地复活为唯一待确认，60% T/T 被作废
+        assert len(pay_pending) == 1
+        assert pay_pending[0]["content"] == "30% T/T"
+        assert pay_pending[0]["supersedes"] == f3["id"]
 
 
 class TestExpirationAndSharedDedup:
@@ -199,21 +223,40 @@ class TestExpirationAndSharedDedup:
             content="5000 pcs", source_type="chat", source_ref=2, source_quote="MOQ 5000",
         ) == "inserted"
 
-        # 把目标价的 created_at 回拨到 35 天前
+        # 同时插入一条 35 天前的旧式「重要日期」待确认事实（slot=''），验证 P1-1 绝不越界改写
+        assert profile.ingest_ai_fact(
+            company_id=cid, customer_id=cust_id,
+            category="重要日期", slot="", subject="展会",
+            content="每年 4 月汉诺威展", source_type="chat", source_ref=3, source_quote="4 月汉诺威展",
+        ) == "inserted"
+
+        # 把目标价和重要日期的 created_at 都回拨到 35 天前
         old_ts = (datetime.now() - timedelta(days=35)).strftime("%Y-%m-%d %H:%M:%S")
         conn = database.get_connection()
         try:
             conn.execute(
-                "UPDATE customer_facts SET created_at = ? WHERE slot = 'target_price'",
+                "UPDATE customer_facts SET created_at = ? WHERE slot = 'target_price' OR category = '重要日期'",
                 (old_ts,),
             )
             conn.commit()
         finally:
             conn.close()
 
-        # list_facts 自动触发 30 天过期清理
+        # 聊天读路径 briefing_profile_section 绝不触发过期清理写事务（P1-1）
+        profile.briefing_profile_section(cust_id, company_id=cid)
+        conn = database.get_connection()
+        try:
+            st_before = conn.execute(
+                "SELECT status FROM customer_facts WHERE slot = 'target_price'"
+            ).fetchone()["status"]
+        finally:
+            conn.close()
+        assert st_before == "待确认"
+
+        # list_facts 触发 30 天过期清理：仅清理交易条款 target_price，旧式「重要日期」保持待确认
         active_list = profile.list_facts(cust_id, company_id=cid)
-        assert [f["slot"] for f in active_list] == ["moq"]
+        assert {f["subject"] for f in active_list} == {"起订量", "展会"}
+        assert any(f["category"] == "重要日期" and f["status"] == "待确认" for f in active_list)
 
         expired_rows = profile.list_facts(cust_id, company_id=cid, status="已作废·过期")
         assert len(expired_rows) == 1

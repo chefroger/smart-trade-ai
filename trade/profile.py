@@ -78,6 +78,8 @@ _OCCASION_MAX = 100
 _NOTE_MAX = 500
 
 _TABLE_CACHE: dict[str, bool] = {}
+# P1-1：按公司每天至多执行一次 30 天待确认条款过期清理，避免列表/轮询反复开写事务
+_EXPIRE_LAST_DAY: dict[int, str] = {}
 _EXTRACT_LOCKS: set[int] = set()
 _EXTRACT_LOCK = threading.Lock()
 
@@ -217,8 +219,9 @@ def _is_semantically_duplicate(existing: str, candidate: str) -> bool:
 
 
 def invalidate_table_cache() -> None:
-    """建表后使探表缓存失效。"""
+    """建表后使探表缓存与每日过期清理节流失效。"""
     _TABLE_CACHE.clear()
+    _EXPIRE_LAST_DAY.clear()
 
 
 def table_available(name: str) -> bool:
@@ -436,8 +439,9 @@ def expire_stale_pending_facts(
     max_age_days: int = 30,
     now: datetime | None = None,
 ) -> int:
-    """将超过 max_age_days 天未处理的待确认事实自动标为「已作废·过期」（Muse 补丁 #1）。
+    """将超过 max_age_days 天未处理的待确认【交易条款】自动标为「已作废·过期」（P1-1 / Muse 补丁 #1）。
 
+    严格限定 category='交易条款' AND slot<>''，绝不触碰升级前旧式待确认事实（喜好/重要日期/竞品等）。
     保留历史记录不删除，superseded_by 保持为空，不再计入待确认数量。
     """
     if not facts_available():
@@ -447,17 +451,22 @@ def expire_stale_pending_facts(
     now_str = ref_now.strftime("%Y-%m-%d %H:%M:%S")
     conn = get_connection()
     try:
+        # 缺列的老库直接跳过，不触发越界更新
+        if not _has_slot_columns(conn):
+            return 0
         begin_immediate(conn)
         if company_id is not None:
             cur = conn.execute(
                 "UPDATE customer_facts SET status = '已作废·过期', updated_at = ? "
-                "WHERE company_id = ? AND status = '待确认' AND created_at < ?",
+                "WHERE company_id = ? AND category = '交易条款' AND slot <> '' "
+                "AND status = '待确认' AND created_at < ?",
                 (now_str, company_id, cutoff),
             )
         else:
             cur = conn.execute(
                 "UPDATE customer_facts SET status = '已作废·过期', updated_at = ? "
-                "WHERE status = '待确认' AND created_at < ?",
+                "WHERE category = '交易条款' AND slot <> '' "
+                "AND status = '待确认' AND created_at < ?",
                 (now_str, cutoff),
             )
         conn.commit()
@@ -470,6 +479,15 @@ def expire_stale_pending_facts(
         return 0
     finally:
         conn.close()
+
+
+def _maybe_expire_stale_pending_facts(company_id: int) -> int:
+    """每日每公司至多触发一次 30 天待确认条款过期清理，防止轮询反复开写事务。"""
+    today_str = date.today().isoformat()
+    if _EXPIRE_LAST_DAY.get(company_id) == today_str:
+        return 0
+    _EXPIRE_LAST_DAY[company_id] = today_str
+    return expire_stale_pending_facts(company_id)
 
 
 def _fact_row(row) -> dict:
@@ -546,13 +564,15 @@ def list_facts(
     *,
     company_id: int,
     status: str | None = None,
+    expire_stale: bool = True,
 ) -> list[dict]:
-    """列出事实；默认待确认+已确认（读取前惰性清理超过 30 天的陈旧待确认项）。"""
+    """列出事实；默认待确认+已确认（聊天读路径传 expire_stale=False 保持纯只读）。"""
     _require_customer(customer_id, company_id)
     if not facts_available():
         return []
-    # 超过 30 天未处理的待确认项自动标为「已作废·过期」，不再混入待确认队列
-    expire_stale_pending_facts(company_id)
+    # 仅在允许清理且当日尚未清理过时，清理超过 30 天的陈旧待确认交易条款
+    if expire_stale:
+        _maybe_expire_stale_pending_facts(company_id)
     conn = get_connection()
     try:
         if status:
@@ -886,7 +906,7 @@ def list_pending_trade_terms(company_id: int) -> dict:
     """按客户分组列出本公司全部待确认交易条款（带旧值对比与原话出处，决策 #17/#18）。"""
     if not facts_available():
         return {"total": 0, "groups": []}
-    expire_stale_pending_facts(company_id)
+    _maybe_expire_stale_pending_facts(company_id)
     conn = get_connection()
     try:
         if not _has_slot_columns(conn):
@@ -1339,13 +1359,14 @@ def delete_gift(gift_id: int, *, customer_id: int, company_id: int) -> None:
 
 
 def _latest_order_terms_line(customer_id: int, *, company_id: int) -> str:
-    """读取该客户最近一笔带交易条款的订单，生成「成交条款」对照行（决策 #11）。"""
+    """读取该客户最近一笔已成交/已下单订单的交易条款，排除「报价中/已取消」（P2-12）。"""
     conn = get_connection()
     try:
         rows = conn.execute(
             "SELECT order_no, payment_terms, incoterm, lead_time_text, port_of_loading, "
             "created_at, updated_at FROM orders "
             "WHERE company_id = ? AND customer_id = ? "
+            "AND status NOT IN ('报价中', '已取消') "
             "ORDER BY id DESC LIMIT 5",
             (company_id, customer_id),
         ).fetchall()
@@ -1367,7 +1388,7 @@ def _latest_order_terms_line(customer_id: int, *, company_id: int) -> str:
         if not parts:
             continue
         order_label = (r["order_no"] or "").strip() or "最近订单"
-        dt = str(r["updated_at"] or r["created_at"] or "")[:10]
+        dt = str(r["created_at"] or r["updated_at"] or "")[:10]
         dt_part = f"，{dt}" if dt else ""
         return f"- [成交条款（{order_label}{dt_part}）] {'；'.join(parts)}"
     return ""
@@ -1379,14 +1400,14 @@ def _due_window_todo_lines(
     company_id: int,
     today: str,
 ) -> list[str]:
-    """查询该客户在今天/明天/逾期窗口内的未完成待办（Muse 补丁 #5：绝不塞整张待办表）。"""
+    """查询该客户在今天/明天/逾期窗口内的未完成待办（P2-9：排除无截止日的待办）。"""
     tomorrow = (date.fromisoformat(today) + timedelta(days=1)).isoformat()
     conn = get_connection()
     try:
         rows = conn.execute(
             "SELECT title, due_date FROM todos "
             "WHERE company_id = ? AND customer_id = ? AND done = 0 "
-            "AND (due_date = '' OR due_date <= ?) "
+            "AND due_date <> '' AND due_date <= ? "
             "ORDER BY due_date ASC, id ASC LIMIT 5",
             (company_id, customer_id, tomorrow),
         ).fetchall()
@@ -1401,7 +1422,7 @@ def _due_window_todo_lines(
         if not title:
             continue
         due = str(r["due_date"] or "").strip()
-        if not due or due == today:
+        if due == today:
             tag = "今天到期"
         elif due < today:
             tag = f"已逾期({due})"
@@ -1455,14 +1476,17 @@ def briefing_profile_section(
       ③ 喜好与重要日期（超限先砍）→ ④ 当天/明天/逾期待办 → ⑤ 待确认条数提醒。
     """
     ref_today = today or date.today().isoformat()
+    header = "**客户画像（已确认）**：\n"
     limit = 800
 
-    # 收集可见且未过期的已确认事实
+    # 收集可见且未过期的已确认事实（expire_stale=False：聊天热路径纯只读，绝不开写事务）
     visible_facts: list[dict] = []
     try:
         if facts_available():
             per_cat: dict[str, int] = {}
-            for f in list_facts(customer_id, company_id=company_id, status="已确认"):
+            for f in list_facts(
+                customer_id, company_id=company_id, status="已确认", expire_stale=False
+            ):
                 if not int(f.get("ai_visible") or 0):
                     continue
                 # 临时约束已到期：读时过滤不注入 AI，但不改数据库状态（决策 #12）
@@ -1505,7 +1529,12 @@ def briefing_profile_section(
             return ""
         return "**客户画像（已确认）**：\n" + "\n".join(lines)
 
-    # ── M5 扩展装配：顺序 ① → ② → ③ → ④ → ⑤，超 800 字先砍 ③，① ② 不砍 ──
+    # ── M5 扩展装配：整块含标题严守 800 字硬顶（P2-10），单条条款/禁忌超 80 字截断 ──
+    def _clip80(text: str) -> str:
+        """单条事实内容超 80 字截断加省略号，防止单条撑爆预算。"""
+        s = text.strip()
+        return s if len(s) <= 80 else (s[:79] + "…")
+
     sec1_terms: list[str] = []
     if term_facts:
         order_terms_line = _latest_order_terms_line(customer_id, company_id=company_id)
@@ -1514,7 +1543,7 @@ def briefing_profile_section(
         for f in term_facts:
             slot = str(f.get("slot") or "")
             label = TRADE_TERM_SLOTS.get(slot) or (f.get("subject") or "交易条款").strip()
-            cont = (f.get("content") or "").strip()
+            cont = _clip80(f.get("content") or "")
             dt = str(f.get("confirmed_at") or f.get("source_at") or f.get("updated_at") or "")[:10]
             dt_part = f"（{dt}）" if dt else ""
             sec1_terms.append(f"- [客户要求·{label}] {cont}{dt_part}")
@@ -1527,11 +1556,10 @@ def briefing_profile_section(
             continue
         subj = (f.get("subject") or "").strip()
         cont = (f.get("content") or "").strip()
-        bit = f"- [{cat}] {subj + '：' if subj else ''}{cont}"
         if cat == "禁忌":
-            sec2_taboos.append(bit)
+            sec2_taboos.append(f"- [{cat}] {subj + '：' if subj else ''}{_clip80(cont)}")
         else:
-            sec3_others.append(bit)
+            sec3_others.append(f"- [{cat}] {subj + '：' if subj else ''}{cont}")
 
     sec4_todos = due_todo_lines
     sec5_pending: list[str] = []
@@ -1541,35 +1569,29 @@ def briefing_profile_section(
             f"请在回复末尾简短提一句「有 {pending_14d} 条条款变更待你确认」（不要展开内容）。"
         )
 
-    # 预算分配：① 交易条款与 ② 禁忌绝不砍；再放 ④ 待办与 ⑤ 提醒；剩余预算给 ③ 喜好与重要日期
-    def _len_lines(items: list[str]) -> int:
-        return sum(len(x) + 1 for x in items)
+    # 严格 800 字硬顶（含标题行）：按 ① → ② → ④ → ⑤ → ③ 顺序装入预算，最终展示顺序 ① → ② → ③ → ④ → ⑤
+    used = len(header)
 
-    priority_lines = sec1_terms + sec2_taboos
-    used = _len_lines(priority_lines)
+    def _fit(items: list[str]) -> list[str]:
+        nonlocal used
+        kept: list[str] = []
+        for line in items:
+            sep = 1 if (used > len(header)) else 0
+            if used + sep + len(line) <= limit:
+                kept.append(line)
+                used += sep + len(line)
+        return kept
 
-    kept_todos: list[str] = []
-    for line in sec4_todos:
-        if used + len(line) + 1 <= limit:
-            kept_todos.append(line)
-            used += len(line) + 1
+    kept_terms = _fit(sec1_terms)
+    kept_taboos = _fit(sec2_taboos)
+    kept_todos = _fit(sec4_todos)
+    kept_pending = _fit(sec5_pending)
+    kept_others = _fit(sec3_others)
 
-    kept_pending: list[str] = []
-    for line in sec5_pending:
-        if used + len(line) + 1 <= limit:
-            kept_pending.append(line)
-            used += len(line) + 1
-
-    kept_others: list[str] = []
-    for line in sec3_others:
-        if used + len(line) + 1 <= limit:
-            kept_others.append(line)
-            used += len(line) + 1
-
-    final_lines = sec1_terms + sec2_taboos + kept_others + kept_todos + kept_pending
+    final_lines = kept_terms + kept_taboos + kept_others + kept_todos + kept_pending
     if not final_lines:
         return ""
-    return "**客户画像（已确认）**：\n" + "\n".join(final_lines)
+    return header + "\n".join(final_lines)
 
 
 # ── AI 提取 ─────────────────────────────────────────────────────────────────
@@ -2005,7 +2027,7 @@ def ingest_ai_fact(
                     return "duplicate"
                 supersedes_id = int(active_row["id"])
 
-            # 2) 查同槽已有未处理的待确认项：语义重复跳过；否则自动作废旧待确认项（同槽最多留一条）
+            # 2) 查同槽已有未处理的待确认项：语义重复直接返回；不在这里提前作废（P1-2）
             pending_rows = conn.execute(
                 "SELECT id, content FROM customer_facts "
                 "WHERE company_id = ? AND customer_id = ? AND slot = ? AND status = '待确认'",
@@ -2015,12 +2037,6 @@ def ingest_ai_fact(
                 if _is_semantically_duplicate(prow["content"], clean_cont):
                     conn.commit()
                     return "duplicate"
-            if pending_rows:
-                conn.execute(
-                    "UPDATE customer_facts SET status = '已作废', updated_at = ? "
-                    "WHERE company_id = ? AND customer_id = ? AND slot = ? AND status = '待确认'",
-                    (now, company_id, customer_id, clean_slot),
-                )
         else:
             # 原有 6 类（或缺列降级）：保持 P6 同义去重逻辑
             existing_rows = conn.execute(
@@ -2036,34 +2052,94 @@ def ingest_ai_fact(
                     conn.commit()
                     return "duplicate"
 
-        if has_slots:
-            cur = conn.execute(
-                "INSERT OR IGNORE INTO customer_facts ("
-                "company_id, customer_id, attach_to, contact_id, category, subject, "
-                "content, source_type, source_ref, source_quote, status, ai_visible, "
-                "fingerprint, confirmed_at, slot, expires_at, supersedes) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    company_id, customer_id, "none", None, cat, clean_subj, clean_cont,
-                    source_type, source_ref, clean_quote, init_status, init_ai_vis,
-                    fp, init_confirmed_at, clean_slot, clean_exp, supersedes_id,
-                ),
-            )
+        # P1-2 方案 A：检查是否撞上历史已作废行的唯一指纹；撞上则原地复活，绝不静默丢弃
+        written_id: int | None = None
+        clash_row = conn.execute(
+            "SELECT id, status FROM customer_facts "
+            "WHERE customer_id = ? AND fingerprint = ?",
+            (customer_id, fp),
+        ).fetchone()
+        if clash_row is not None:
+            # 撞上的是未作废行：真重复，直接返回
+            if clash_row["status"] not in ("已作废", "已作废·过期"):
+                conn.commit()
+                return "duplicate"
+            # 撞上的是已作废/已作废·过期行（如换回旧条款或换新对话重提）：原地复活
+            revive_id = int(clash_row["id"])
+            if has_slots:
+                conn.execute(
+                    "UPDATE customer_facts SET "
+                    "company_id=?, category=?, subject=?, content=?, "
+                    "source_type=?, source_ref=?, source_quote=?, "
+                    "status=?, ai_visible=?, confirmed_at=?, "
+                    "slot=?, expires_at=?, supersedes=?, superseded_by=NULL, "
+                    "created_at=?, updated_at=? "
+                    "WHERE id=?",
+                    (
+                        company_id, cat, clean_subj, clean_cont,
+                        source_type, source_ref, clean_quote,
+                        init_status, init_ai_vis, init_confirmed_at,
+                        clean_slot, clean_exp, supersedes_id,
+                        now, now, revive_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    "UPDATE customer_facts SET "
+                    "company_id=?, category=?, subject=?, content=?, "
+                    "source_type=?, source_ref=?, source_quote=?, "
+                    "status=?, ai_visible=?, confirmed_at=?, "
+                    "created_at=?, updated_at=? "
+                    "WHERE id=?",
+                    (
+                        company_id, cat, clean_subj, clean_cont,
+                        source_type, source_ref, clean_quote,
+                        init_status, init_ai_vis, init_confirmed_at,
+                        now, now, revive_id,
+                    ),
+                )
+            written_id = revive_id
         else:
-            cur = conn.execute(
-                "INSERT OR IGNORE INTO customer_facts ("
-                "company_id, customer_id, attach_to, contact_id, category, subject, "
-                "content, source_type, source_ref, source_quote, status, ai_visible, "
-                "fingerprint, confirmed_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    company_id, customer_id, "none", None, cat, clean_subj, clean_cont,
-                    source_type, source_ref, clean_quote, init_status, init_ai_vis,
-                    fp, init_confirmed_at,
-                ),
+            if has_slots:
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO customer_facts ("
+                    "company_id, customer_id, attach_to, contact_id, category, subject, "
+                    "content, source_type, source_ref, source_quote, status, ai_visible, "
+                    "fingerprint, confirmed_at, slot, expires_at, supersedes) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        company_id, customer_id, "none", None, cat, clean_subj, clean_cont,
+                        source_type, source_ref, clean_quote, init_status, init_ai_vis,
+                        fp, init_confirmed_at, clean_slot, clean_exp, supersedes_id,
+                    ),
+                )
+            else:
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO customer_facts ("
+                    "company_id, customer_id, attach_to, contact_id, category, subject, "
+                    "content, source_type, source_ref, source_quote, status, ai_visible, "
+                    "fingerprint, confirmed_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        company_id, customer_id, "none", None, cat, clean_subj, clean_cont,
+                        source_type, source_ref, clean_quote, init_status, init_ai_vis,
+                        fp, init_confirmed_at,
+                    ),
+                )
+            if cur.rowcount > 0:
+                written_id = int(cur.lastrowid)
+
+        # 确认新条插入或复活成功后，再作废同槽其余旧待确认项（杜绝队列被清空）
+        if written_id is not None and cat == "交易条款" and has_slots:
+            conn.execute(
+                "UPDATE customer_facts SET status = '已作废', updated_at = ? "
+                "WHERE company_id = ? AND customer_id = ? AND slot = ? "
+                "AND status = '待确认' AND id <> ?",
+                (now, company_id, customer_id, clean_slot, written_id),
             )
+
         conn.commit()
-        return "inserted" if cur.rowcount > 0 else "duplicate"
+        return "inserted" if written_id is not None else "duplicate"
     except Exception:
         conn.rollback()
         return "duplicate"

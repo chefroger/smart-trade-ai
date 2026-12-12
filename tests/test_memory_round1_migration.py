@@ -248,6 +248,9 @@ class TestM1LegacyUpgradeSafety:
         legacy_cols = {
             r[1] for r in conn_legacy.execute("PRAGMA table_info(customer_facts)").fetchall()
         }
+        legacy_gift_cols = {
+            r[1] for r in conn_legacy.execute("PRAGMA table_info(customer_gifts)").fetchall()
+        }
         conn_legacy.close()
 
         # 全新空库执行 init_db
@@ -260,9 +263,15 @@ class TestM1LegacyUpgradeSafety:
         fresh_cols = {
             r[1] for r in conn_fresh.execute("PRAGMA table_info(customer_facts)").fetchall()
         }
+        fresh_gift_cols = {
+            r[1] for r in conn_fresh.execute("PRAGMA table_info(customer_gifts)").fetchall()
+        }
         conn_fresh.close()
 
         assert legacy_cols == fresh_cols
+        # P3-8 / P2-13：新老库 customer_gifts 列集同样必须完全一致，禁止无出处夹带列
+        assert legacy_gift_cols == fresh_gift_cols
+        assert not ({"slot", "expires_at", "supersedes", "superseded_by"} & fresh_gift_cols)
 
     def test_recovery_after_partial_v11_migration(self, tmp_path, monkeypatch):
         """模拟 v11 迁移中途中断（只加了部分列且未写 schema_migrations），重启后可恢复。"""

@@ -440,12 +440,7 @@ CREATE TABLE IF NOT EXISTS customer_gifts (
     fingerprint   TEXT    NOT NULL,
     created_at    TEXT DEFAULT (datetime('now', 'localtime')),
     updated_at    TEXT DEFAULT (datetime('now', 'localtime')),
-    confirmed_at  TEXT,
-    -- 记忆进化第一轮（v11）：交易条款槽位、临时约束到期日与覆盖历史链
-    slot          TEXT    NOT NULL DEFAULT '',
-    expires_at    TEXT,
-    supersedes    INTEGER,
-    superseded_by INTEGER
+    confirmed_at  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_gifts_customer ON customer_gifts(company_id, customer_id, status);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_gifts_fingerprint ON customer_gifts(customer_id, fingerprint);

@@ -90,6 +90,17 @@ class TestPrefilter:
         assert hit_skip is False
         assert cats_skip == []
 
+        # P3-12：英文词边界校验，price / service 不得误命中 ce，独立 CE 才命中
+        hit_en_skip, _ = memory_curation.prefilter("Please check the service and price list")
+        assert hit_en_skip is False
+        hit_en_ce, cats_en_ce = memory_curation.prefilter("Client needs CE certification")
+        assert hit_en_ce is True
+        assert "terms_and_prefs" in cats_en_ce
+        # P3-12：数字日期正则覆盖「12月20号发PI」
+        hit_num_date, cats_num_date = memory_curation.prefilter("12月20号发PI给客户")
+        assert hit_num_date is True
+        assert "time" in cats_num_date
+
         # 命中与跳过均写入日志
         logs = "\n".join(r.message for r in caplog.records)
         assert "memory_prefilter: hit" in logs
@@ -125,6 +136,12 @@ class TestCommitmentAndSuppression:
                         "title": "改天研究南美市场",
                         "due_date": "",
                         "quote": "改天研究南美市场",
+                    },
+                    {
+                        # P2-6：编造或来自 AI 回复的 quote（不在业务员 query 中）必须被拦截
+                        "title": "给 Hans 寄目录册",
+                        "due_date": "2026-12-18",
+                        "quote": "建议下周五寄目录册",
                     },
                 ],
                 "completions": [],
@@ -323,10 +340,33 @@ class TestWatermarkResilienceAndDoctor:
         r2 = await memory_curation.catch_up_company(cid, llm_caller=flaky_llm, today=date(2026, 12, 11))
         assert r2 == {"processed": 0, "errors": 0}
 
-        # 指标记录验证：总计 3 次调用、2 次失败
+        # P2-7：单轮意外异常不中断整批，且 limit=2 分批循环追平 4 条对话
+        c4 = _insert_conv(cid, "明天前发报价4", customer_id=cust_a)
+        _insert_conv(cid, "明天前发报价5", customer_id=cust_a)
+        _insert_conv(cid, "明天前发报价6", customer_id=cust_a)
+        c7 = _insert_conv(cid, "明天前发报价7", customer_id=cust_a)
+        orig_curate = memory_curation.curate_turn
+
+        async def crashing_on_c4(comp_id, conv_id, **kwargs):
+            if conv_id == c4:
+                raise RuntimeError("unexpected crash in curate_turn")
+            return await orig_curate(comp_id, conv_id, **kwargs)
+
+        monkeypatch.setattr(memory_curation, "curate_turn", crashing_on_c4)
+
+        async def ok_llm(messages, company_id):
+            return '{"commitments":[],"completions":[]}'
+
+        r_batch = await memory_curation.catch_up_company(
+            cid, limit=2, max_batches=5, llm_caller=ok_llm, today=date(2026, 12, 11)
+        )
+        assert r_batch == {"processed": 4, "errors": 1}
+        assert memory_curation.get_watermark(cid) == c7
+
+        # 指标记录验证：前 3 轮（2 失败）+ 后 4 轮（1 意外崩溃失败）= 7 次调用、3 次失败
         m = memory_curation.get_recent_metrics(days=7, today=date(2026, 12, 11))
-        assert m["calls"] == 3
-        assert m["failures"] == 2
+        assert m["calls"] == 7
+        assert m["failures"] == 3
         assert m["alert"] is False  # 只有 1 天高失败，不标红
 
     def test_doctor_alerts_red_when_three_consecutive_days_exceed_20_percent(self, tmp_path, monkeypatch):
