@@ -94,6 +94,16 @@ def get_pending_trade_terms(cid: int = Depends(require_company)):
     return profile_mod.list_pending_trade_terms(cid)
 
 
+@router.get("/customers/{customer_id}/order-prefill")
+def get_customer_order_prefill(
+    customer_id: int,
+    cid: int = Depends(require_company),
+):
+    """M6：获取该客户已确认未过期的交易条款预填字段与最近成交订单只读参考。"""
+    _ensure_customer(customer_id, cid)
+    return profile_mod.get_order_prefill(customer_id, company_id=cid)
+
+
 @router.post("/customers/{customer_id}/facts/confirm-pending-terms")
 def confirm_customer_pending_terms(
     customer_id: int, cid: int = Depends(require_company),

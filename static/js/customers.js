@@ -1485,6 +1485,7 @@ function showOrderEditModal(oid, presetCid) {
         '<div id="order-cust-row" style="display:'+((isEdit||presetCid)?'none':'block')+';">' +
             '<div class="form-group"><label for="order-cust-sel">'+t('order.cust_label')+'</label><select id="order-cust-sel"></select></div>' +
         '</div>' +
+        (!isEdit ? '<div id="order-prefill-bar" style="display:none;margin:0 0 10px;padding:8px 10px;border:1px dashed var(--line-strong);font-size:12px;line-height:1.5;color:var(--muted);"></div>' : '') +
         '<div class="form-row">' +
             '<div class="form-group"><label for="order-no">'+t('order.no')+'</label><input type="text" id="order-no" placeholder="PO-2026-001"></div>' +
             '<div class="form-group"><label for="order-currency">'+t('order.currency')+'</label><select id="order-currency"><option>USD</option><option>EUR</option><option>CNY</option></select></div>' +
@@ -1568,12 +1569,110 @@ function showOrderEditModal(oid, presetCid) {
             _hideLinkedPos();
         });
     }
+    // M6：新建模式下监听预填目标字段，用户一旦手改即标记 manual，绝不再被自动预填覆盖
+    if (!isEdit) {
+        ['order-payment', 'order-incoterm', 'order-port', 'order-lead-time'].forEach(function (fid) {
+            const el = $(fid);
+            if (!el) return;
+            el.addEventListener('input', function () {
+                el.dataset.manual = '1';
+                delete el.dataset.prefilled;
+            });
+        });
+        if (presetCid) {
+            _loadOrderPrefill(presetCid);
+        }
+    }
     // 加载客户下拉
     if (!presetCid && !isEdit) {
         api('GET', '/api/trade/customers').then(list => {
             const sel = $('order-cust-sel');
             sel.innerHTML = '<option value="">'+t('order.cust_select')+'</option>' + (list||[]).map(c=>'<option value="'+c.id+'">'+esc(c.name)+'</option>').join('');
+            sel.addEventListener('change', function () {
+                _loadOrderPrefill(sel.value);
+            });
         });
+    }
+}
+
+// #region order-prefill
+/**
+ * M6：把客户档案预填字段写入新建订单表单（仅填空字段或此前自动预填过的字段，绝不覆盖手填）。
+ * 返回本次实际预填的字段数量。
+ */
+function _applyOrderPrefillToFields(fields, fieldEls) {
+    const src = fields || {};
+    let filled = 0;
+    Object.keys(fieldEls || {}).forEach(function (key) {
+        const el = fieldEls[key];
+        if (!el) return;
+        const isManual = el.dataset && el.dataset.manual === '1';
+        const isPrefilled = el.dataset && el.dataset.prefilled === '1';
+        const curVal = String(el.value || '').trim();
+        // 用户手填过的字段绝对不碰
+        if (isManual) return;
+        // 非空且非自动预填的字段也不碰
+        if (curVal && !isPrefilled) return;
+        const nextVal = String(src[key] || '').trim();
+        if (nextVal) {
+            el.value = nextVal;
+            if (el.dataset) el.dataset.prefilled = '1';
+            filled += 1;
+        } else if (isPrefilled) {
+            // 切换客户后新客户无该槽位，清掉上一个客户的预填值
+            el.value = '';
+            if (el.dataset) delete el.dataset.prefilled;
+        }
+    });
+    return filled;
+}
+// #endregion order-prefill
+
+/** M6：拉取 /customers/{cid}/order-prefill 并预填新建订单空字段与只读参考条。 */
+async function _loadOrderPrefill(custId) {
+    const bar = $('order-prefill-bar');
+    const cidNum = Number(custId);
+    const fieldEls = {
+        payment_terms: $('order-payment'),
+        incoterm: $('order-incoterm'),
+        port_of_loading: $('order-port'),
+        lead_time_text: $('order-lead-time'),
+    };
+    if (!cidNum) {
+        _applyOrderPrefillToFields({}, fieldEls);
+        if (bar) { bar.style.display = 'none'; bar.innerHTML = ''; }
+        return;
+    }
+    const data = await api('GET', '/api/trade/customers/' + cidNum + '/order-prefill', null, undefined, { silent: true });
+    if (!data) return;
+    // 若用户在此期间已关掉弹窗或切换到其他客户，放弃过期响应
+    if (!$('order-prefill-bar')) return;
+    const filled = _applyOrderPrefillToFields(data.fields || {}, fieldEls);
+    const extraTerms = Array.isArray(data.extra_terms) ? data.extra_terms : [];
+    const latestRef = String(data.latest_order_ref || '').trim();
+    if (!bar) return;
+    const lines = [];
+    const isEn = typeof currentLang !== 'undefined' && currentLang === 'en';
+    if (filled > 0) {
+        lines.push('<strong>' + (isEn
+            ? ('Prefilled ' + filled + ' field(s) from confirmed customer terms (editable).')
+            : ('已按客户档案预填 ' + filled + ' 项交易条款（可直接修改）。')) + '</strong>');
+    }
+    if (extraTerms.length) {
+        const extraStr = extraTerms.map(function (it) {
+            return esc(it.label || it.slot || '') + '：' + esc(it.content || '');
+        }).join(' · ');
+        lines.push((isEn ? 'Other confirmed terms: ' : '其他已确认要求：') + extraStr);
+    }
+    if (latestRef) {
+        lines.push((isEn ? 'Latest order ref: ' : '最近成交参考：') + esc(latestRef));
+    }
+    if (lines.length) {
+        bar.innerHTML = lines.join('<br>');
+        bar.style.display = 'block';
+    } else {
+        bar.innerHTML = '';
+        bar.style.display = 'none';
     }
 }
 

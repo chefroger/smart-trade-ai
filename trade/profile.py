@@ -1470,6 +1470,67 @@ def _latest_order_terms_line(customer_id: int, *, company_id: int) -> str:
     return ""
 
 
+# M6：交易条款槽位 → 订单表单字段的直接映射（其余 5 槽作为只读参考，不硬塞 notes）
+_ORDER_PREFILL_SLOT_MAP: dict[str, str] = {
+    "payment_terms": "payment_terms",
+    "incoterm": "incoterm",
+    "lead_time": "lead_time_text",
+    "port_of_loading": "port_of_loading",
+}
+
+
+def get_order_prefill(
+    customer_id: int,
+    *,
+    company_id: int,
+    today: str | None = None,
+) -> dict[str, Any]:
+    """M6：读取客户已确认且未过期的交易条款事实，供「新建订单」表单预填与只读参考。
+
+    只读不触发写事务（expire_stale=False）；表不存在或无数据时返回空结构，绝不阻塞建单。
+    """
+    ref_today = today or date.today().isoformat()
+    fields: dict[str, str] = {}
+    extra_terms: list[dict[str, str]] = []
+    if facts_available():
+        try:
+            facts = list_facts(
+                customer_id, company_id=company_id, status="已确认", expire_stale=False,
+            )
+        except Exception:
+            facts = []
+        seen_slots: set[str] = set()
+        for f in facts:
+            if (f.get("category") or "") != "交易条款":
+                continue
+            slot = str(f.get("slot") or "").strip()
+            if not slot or slot in seen_slots:
+                continue
+            if is_fact_expired(f, today=ref_today):
+                continue
+            cont = str(f.get("content") or "").strip()
+            if not cont:
+                continue
+            seen_slots.add(slot)
+            order_field = _ORDER_PREFILL_SLOT_MAP.get(slot)
+            if order_field:
+                fields[order_field] = cont
+            else:
+                extra_terms.append({
+                    "slot": slot,
+                    "label": TRADE_TERM_SLOTS.get(slot, slot),
+                    "content": cont,
+                })
+
+    latest_line = _latest_order_terms_line(customer_id, company_id=company_id)
+    latest_ref = latest_line[2:].strip() if latest_line.startswith("- ") else latest_line
+    return {
+        "fields": fields,
+        "extra_terms": extra_terms,
+        "latest_order_ref": latest_ref,
+    }
+
+
 def _due_window_todo_lines(
     customer_id: int,
     *,
