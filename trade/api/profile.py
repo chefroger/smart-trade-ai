@@ -76,10 +76,41 @@ def get_facts(
         items = profile_mod.list_facts(
             customer_id, company_id=cid, status=status,
         )
+        term_history = profile_mod.list_trade_term_history(
+            customer_id, company_id=cid,
+        )
     except Exception as exc:
         _map_err(exc)
         raise
-    return {"available": True, "items": items}
+    return {"available": True, "items": items, "term_history": term_history}
+
+
+@router.get("/profile/pending-terms")
+def get_pending_trade_terms(cid: int = Depends(require_company)):
+    """跨客户待确认交易条款列表（按客户分组，供右栏入口与居中确认卡片）。"""
+    if not profile_mod.facts_available():
+        return {"total": 0, "groups": []}
+    return profile_mod.list_pending_trade_terms(cid)
+
+
+@router.post("/customers/{customer_id}/facts/confirm-pending-terms")
+def confirm_customer_pending_terms(
+    customer_id: int, cid: int = Depends(require_company),
+):
+    """按客户批量确认该客户名下全部待确认交易条款。"""
+    _ensure_customer(customer_id, cid)
+    if not profile_mod.facts_available():
+        raise HTTPException(
+            status_code=503,
+            detail="客户画像功能需要重启 Trade 后才能使用",
+        )
+    try:
+        return profile_mod.confirm_customer_pending_terms(
+            customer_id, company_id=cid,
+        )
+    except Exception as exc:
+        _map_err(exc)
+        raise
 
 
 @router.post("/customers/{customer_id}/facts")

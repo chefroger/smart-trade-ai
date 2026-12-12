@@ -2082,10 +2082,11 @@ function _showContactModal(cid, person) {
 // ═════════════════════ 客户画像卡片（墙内 + W12 复用）═════════════════════
 
 const _PROFILE_CIRCLE_CATS = ['家庭', '其他供应商或竞品'];
-const _PROFILE_PREFS_CATS = ['喜好', '禁忌', '重要日期'];
+const _PROFILE_PREFS_CATS = ['交易条款', '喜好', '禁忌', '重要日期'];
 
 // 分类 → 分组标题 i18n key（mockup：家庭 // FAMILY 这类双语小标题）
 const _PROFILE_SEC_KEYS = {
+    '交易条款': 'profile.sec.terms',
     '家庭': 'profile.sec.family',
     '其他供应商或竞品': 'profile.sec.suppliers',
     '喜好': 'profile.sec.prefs',
@@ -2186,22 +2187,45 @@ function _profileAttachSelectHtml(id, people, selected) {
 }
 // #endregion profile-attach
 
-function _profileFactCardsHtml(items, people, delayFn) {
-    /** 已确认事实卡片 HTML。 */
+function _profileFactCardsHtml(items, people, delayFn, termHistory) {
+    /** 已确认事实卡片 HTML（交易条款卡片附历史变更折叠链；过期临时约束标提示）。 */
+    const histBySlot = {};
+    (termHistory || []).forEach(function (h) {
+        const s = h && h.slot;
+        if (!s) return;
+        if (!histBySlot[s]) histBySlot[s] = [];
+        histBySlot[s].push(h);
+    });
     let html = '';
     (items || []).forEach(function (f) {
         _profileCacheItem('fact', f);
         const src = _profileSourceLabel(f);
         const srcDate = _profileSourceDate(f);
+        const expTag = f.is_expired
+            ? (' <span class="term-exp-badge">' + esc(t('profile.expired_tag')) + '</span>')
+            : '';
+        const slotHist = (f.category === '交易条款' && f.slot) ? (histBySlot[f.slot] || []) : [];
+        let histHtml = '';
+        if (slotHist.length) {
+            histHtml = '<details class="term-hist-details"><summary>' +
+                esc(t('profile.term_history', { n: slotHist.length })) + '</summary><ul>' +
+                slotHist.map(function (h) {
+                    const dt = (h.updated_at || h.created_at || '').slice(0, 10);
+                    return '<li><span class="th-val">' + esc(h.content || '') + '</span>' +
+                        (dt ? (' <span class="muted">(' + esc(dt) + ')</span>') : '') + '</li>';
+                }).join('') + '</ul></details>';
+        }
         html += '<article class="wcard profile-fact' + (f.category === '禁忌' ? ' taboo' : '') +
+            (f.is_expired ? ' expired' : '') +
             '"' + delayFn() + ' data-fact-id="' + esc(String(f.id)) + '">' +
-            '<div class="wc-name">' + esc(f.subject || f.category) + '</div>' +
+            '<div class="wc-name">' + esc(f.subject || f.category) + expTag + '</div>' +
             '<p>' + esc(f.content || '') + '</p>' +
             '<p class="muted profile-src">' + esc(src) + (srcDate ? ' · ' + esc(srcDate) : '') +
             '<span class="attach">' + esc(_profilePersonLabel(f, people)) + '</span>' +
             (f.source_quote ? (' · <a href="#" class="profile-toggle-quote">' + t('profile.show_quote') + '</a>') : '') +
             '</p>' +
             (f.source_quote ? ('<p class="profile-quote muted" hidden>' + esc(f.source_quote) + '</p>') : '') +
+            histHtml +
             '<p class="muted"><a href="#" class="profile-edit-fact">' + t('profile.edit') + '</a> · ' +
             '<a href="#" class="profile-void-fact">' + t('profile.void') + '</a>' +
             (f.source_type === 'manual' ? (' · <a href="#" class="profile-del-fact">' + t('profile.delete') + '</a>') : '') +
@@ -2288,6 +2312,7 @@ function renderProfilePrefsSection(cid, factsPayload, giftsPayload, people, dela
     const fAvail = !!(factsPayload && factsPayload.available);
     const gAvail = !!(giftsPayload && giftsPayload.available);
     const facts = fAvail ? (factsPayload.items || []) : [];
+    const termHistory = fAvail ? (factsPayload.term_history || []) : [];
     const gifts = gAvail ? (giftsPayload.items || []) : [];
     const confirmedFacts = facts.filter(function (f) {
         return f.status === '已确认' && _PROFILE_PREFS_CATS.indexOf(f.category) >= 0;
@@ -2303,17 +2328,24 @@ function renderProfilePrefsSection(cid, factsPayload, giftsPayload, people, dela
         (mailboxBound ? ('<button type="button" class="btn-xs profile-extract-email">' + t('profile.extract_email') + '</button>') : '') +
         '</span>' +
         '<span class="cnt">PREFS · ' + n + '</span></div>';
+    // 决策 #17：客户详情页事实区待确认条目置顶并高亮（含原话出处）
+    const pendingPrefsHtml = fAvail ? _profilePendingHtml(facts.filter(function (f) {
+        return _PROFILE_PREFS_CATS.indexOf(f.category) >= 0;
+    }), 'fact') : '';
+    if (pendingPrefsHtml) {
+        html += pendingPrefsHtml.replace('class="profile-pending"', 'class="profile-pending top-highlight"');
+    }
     html += '<div class="wgrid">';
     if (!fAvail && !gAvail) {
         html += '<div class="wall-empty"' + delayFn() + '>' + t('profile.restart') + '</div>';
-    } else if (!n) {
+    } else if (!n && !pendingPrefsHtml) {
         html += '<div class="wall-empty"' + delayFn() + '>' + t('profile.empty_prefs') + '</div>';
-    } else {
-        // 事实按 喜好 / 禁忌 / 重要日期 分组；礼物单独成组
+    } else if (n) {
+        // 事实按 交易条款 / 喜好 / 禁忌 / 重要日期 分组；礼物单独成组
         _PROFILE_PREFS_CATS.forEach(function (cat) {
             const list = confirmedFacts.filter(function (f) { return f.category === cat; });
             if (!list.length) return;
-            html += _profileSecLbl(cat) + _profileFactCardsHtml(list, people, delayFn);
+            html += _profileSecLbl(cat) + _profileFactCardsHtml(list, people, delayFn, termHistory);
         });
         if (confirmedGifts.length) html += _profileSecLbl('礼物往来');
         confirmedGifts.forEach(function (g) {
@@ -2353,9 +2385,6 @@ function renderProfilePrefsSection(cid, factsPayload, giftsPayload, people, dela
         });
     }
     html += '</div>';
-    if (fAvail) html += _profilePendingHtml(facts.filter(function (f) {
-        return _PROFILE_PREFS_CATS.indexOf(f.category) >= 0;
-    }), 'fact');
     if (gAvail) html += _profilePendingHtml(gifts, 'gift');
     html += '</div>';
     return html;

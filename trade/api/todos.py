@@ -78,6 +78,16 @@ def update_todo(todo_id: int, body: TodoBody, cid: int = Depends(require_company
     return row
 
 
+@router.post("/todos/{todo_id}/undo-ai-complete")
+def undo_ai_complete_todo(todo_id: int, cid: int = Depends(require_company)):
+    """撤销 AI 自动标记完成的待办，恢复为未完成。"""
+    row = todo_mod.undo_ai_complete(todo_id, company_id=cid)
+    # 目标不存在或属于别家公司：404
+    if not row:
+        raise HTTPException(status_code=404, detail="待办不存在")
+    return row
+
+
 @router.delete("/todos/{todo_id}")
 def delete_todo(todo_id: int, cid: int = Depends(require_company)):
     # 没删到行 = 不存在或属于别家公司

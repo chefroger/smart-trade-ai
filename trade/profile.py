@@ -882,6 +882,110 @@ def void_fact(fact_id: int, *, customer_id: int, company_id: int) -> dict:
     return get_fact(fact_id, customer_id=customer_id, company_id=company_id)  # type: ignore[return-value]
 
 
+def list_pending_trade_terms(company_id: int) -> dict:
+    """按客户分组列出本公司全部待确认交易条款（带旧值对比与原话出处，决策 #17/#18）。"""
+    if not facts_available():
+        return {"total": 0, "groups": []}
+    expire_stale_pending_facts(company_id)
+    conn = get_connection()
+    try:
+        if not _has_slot_columns(conn):
+            return {"total": 0, "groups": []}
+        rows = conn.execute(
+            "SELECT f.id, f.customer_id, COALESCE(c.name, '') AS customer_name, "
+            "f.slot, f.subject, f.content, f.source_type, f.source_ref, "
+            "f.source_quote, f.created_at, f.expires_at, f.supersedes, "
+            "oldf.content AS old_content, oldf.confirmed_at AS old_confirmed_at "
+            "FROM customer_facts f "
+            "JOIN customers c ON c.id = f.customer_id AND c.company_id = f.company_id "
+            "LEFT JOIN customer_facts oldf ON oldf.id = f.supersedes "
+            "  AND oldf.company_id = f.company_id "
+            "WHERE f.company_id = ? AND f.category = '交易条款' AND f.status = '待确认' "
+            "ORDER BY f.customer_id ASC, f.created_at DESC, f.id DESC",
+            (company_id,),
+        ).fetchall()
+    except sqlite3.Error:
+        return {"total": 0, "groups": []}
+    finally:
+        conn.close()
+
+    items = [dict(r) for r in rows]
+    _attach_source_at(items, company_id)
+
+    groups_map: dict[int, dict] = {}
+    for item in items:
+        cid = int(item["customer_id"])
+        slot = str(item.get("slot") or "")
+        item["slot_label"] = TRADE_TERM_SLOTS.get(slot, item.get("subject") or slot)
+        grp = groups_map.get(cid)
+        if grp is None:
+            grp = {
+                "customer_id": cid,
+                "customer_name": item.get("customer_name") or "",
+                "items": [],
+            }
+            groups_map[cid] = grp
+        grp["items"].append(item)
+
+    return {"total": len(items), "groups": list(groups_map.values())}
+
+
+def confirm_customer_pending_terms(customer_id: int, *, company_id: int) -> dict:
+    """一键确认单个客户名下全部待确认交易条款（不提供跨客户批量确认，决策 #18）。"""
+    _require_customer(customer_id, company_id)
+    if not facts_available():
+        return {"confirmed": 0}
+    expire_stale_pending_facts(company_id)
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT id FROM customer_facts "
+            "WHERE company_id = ? AND customer_id = ? "
+            "AND category = '交易条款' AND status = '待确认' "
+            "ORDER BY id ASC",
+            (company_id, customer_id),
+        ).fetchall()
+        ids = [int(r["id"]) for r in rows]
+    finally:
+        conn.close()
+
+    confirmed = 0
+    for fid in ids:
+        confirm_fact(fid, customer_id=customer_id, company_id=company_id)
+        confirmed += 1
+    return {"confirmed": confirmed}
+
+
+def list_trade_term_history(customer_id: int, *, company_id: int) -> list[dict]:
+    """列出客户交易条款的历史作废版本（含覆盖链 superseded_by，供详情页折叠查看）。"""
+    _require_customer(customer_id, company_id)
+    if not facts_available():
+        return []
+    conn = get_connection()
+    try:
+        if not _has_slot_columns(conn):
+            return []
+        rows = conn.execute(
+            "SELECT id, slot, subject, content, status, superseded_by, "
+            "source_type, source_ref, source_quote, created_at, updated_at, confirmed_at "
+            "FROM customer_facts "
+            "WHERE company_id = ? AND customer_id = ? "
+            "AND category = '交易条款' AND slot <> '' "
+            "AND status IN ('已作废', '已作废·过期') "
+            "ORDER BY updated_at DESC, id DESC LIMIT 50",
+            (company_id, customer_id),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+    items = [dict(r) for r in rows]
+    for item in items:
+        slot = str(item.get("slot") or "")
+        item["slot_label"] = TRADE_TERM_SLOTS.get(slot, item.get("subject") or slot)
+    return _attach_source_at(items, company_id)
+
+
 def delete_fact(fact_id: int, *, customer_id: int, company_id: int) -> None:
     """物理删除，仅 manual。"""
     existing = get_fact(fact_id, customer_id=customer_id, company_id=company_id)

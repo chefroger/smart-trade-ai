@@ -460,6 +460,17 @@ async function loadCronStatus(isPoll = false) {
 // ── 待办（独立存储，P2-12）────────────────────────────────────────
 
 let _todosData = null;
+let _pendingTermsData = null;
+
+async function loadPendingTerms(isPoll = false) {
+    /** 拉取跨客户待确认交易条款，供右栏入口与居中确认卡片使用（决策 #17/#18）。 */
+    if (!currentCompanyId) return;
+    const data = await api('GET', '/api/trade/profile/pending-terms', null, undefined, {silent: isPoll});
+    if (data && typeof data === 'object') {
+        _pendingTermsData = data;
+        _renderRailTodos();
+    }
+}
 
 async function loadTodos(isPoll = false) {
     /** 拉取并渲染右栏待办；与定时任务（cron）完全独立。 */
@@ -468,25 +479,56 @@ async function loadTodos(isPoll = false) {
     if (!data) return;
     _todosData = data;
     _renderRailTodos();
+    // 同期静默拉取待确认条款计数，无待确认时不显示多余元素
+    loadPendingTerms(true).catch(function () {});
     // 后台背调任务与待办同源刷新；轮询时跳过（避免反复重连 SSE）
     if (!isPoll) loadOsintJobs(false).catch(function () {});
 }
 
 function _todoItemHtml(item, done) {
-    /** 单条待办：勾选钮 + 标题（+ 日期/客户）+ 删除钮。 */
+    /** 单条待办：勾选钮 + 标题（+ AI 标签/明天到期/出处/完成提示）+ 删除钮。 */
+    const meta = (item && item.ai_meta && typeof item.ai_meta === 'object') ? item.ai_meta : {};
+    const isAi = item.source === 'ai';
     const parts = [];
     // 无截止日的未完成项明确显示「未定日期」（P2）
     if (item.due_date) parts.push(item.due_date);
     else if (!done) parts.push('未定日期');
     if (item.customer_name) parts.push(item.customer_name);
-    if (item.reason) parts.push('原因：' + item.reason);
+    if (item.reason) parts.push((isAi ? '' : '原因：') + item.reason);
     const sub = parts.join(' · ');
+
+    let badges = '';
+    if (isAi) {
+        badges += '<span class="todo-ai-badge">' + esc(t('todo.ai_tag')) + '</span>';
+    }
+    if (!done && item.urgency === 'tomorrow') {
+        badges += '<span class="todo-tomorrow-badge">' + esc(t('todo.tomorrow')) + '</span>';
+    }
+
+    let extraRow = '';
+    // 已完成且由 AI 自动标记：展示「AI 标记完成」+ 原话 + 一键撤销（决策 #6）
+    if (done && isAi && meta.ai_done) {
+        const doneQuote = meta.ai_done_quote ? (' · ' + esc(meta.ai_done_quote)) : '';
+        extraRow = '<span class="todo-ai-done-row">' +
+            '<span class="todo-ai-done-lbl">' + esc(t('todo.ai_done')) + '</span>' + doneQuote +
+            ' <button type="button" class="todo-inline-btn" data-role="undo-ai-done">' +
+            esc(t('todo.undo_ai_done')) + '</button></span>';
+    } else if (!done && !isAi && meta.ai_done_hint && meta.ai_done_hint.quote) {
+        // 手动待办聊天里似乎已完成：仅提示，由用户点「确认完成」（决策 #6）
+        extraRow = '<span class="todo-ai-hint">' +
+            esc(t('todo.ai_done_hint', {q: meta.ai_done_hint.quote})) +
+            ' <button type="button" class="todo-inline-btn" data-role="confirm-hint-done">' +
+            esc(t('todo.confirm_done')) + '</button></span>';
+    }
+
     return '<div class="rail-todo-item' + (done ? ' done' : '') +
+        (item.urgency === 'overdue' ? ' now' : '') +
         '" data-todo-id="' + esc(String(item.id)) + '">' +
         '<button type="button" class="todo-check" data-role="toggle" aria-label="' +
         (done ? '取消完成' : '标记完成') + '">' + (done ? '✓' : '○') + '</button>' +
-        '<span class="tx">' + esc(item.title) +
+        '<span class="tx">' + badges + esc(item.title) +
         (sub ? '<span class="sub">' + esc(sub) + '</span>' : '') +
+        extraRow +
         '</span>' +
         '<button type="button" class="todo-del" data-role="delete" aria-label="删除">×</button>' +
         '</div>';
@@ -510,6 +552,15 @@ function _renderRailTodos() {
         '</span><span class="lbl">TODO · ' + esc(String(openCount)) + '</span>' +
         '<button type="button" class="todo-add-btn" id="todo-add-btn" aria-label="' +
         esc(t('todo.add')) + '">+</button></div>';
+
+    // 决策 #17：有待确认交易条款时在右栏显示一行入口，点击弹居中确认卡片；无待确认时不显示
+    const ptTotal = (_pendingTermsData && Number(_pendingTermsData.total)) || 0;
+    if (ptTotal > 0) {
+        html += '<button type="button" class="rail-pending-terms-bar" id="rail-pending-terms-btn">' +
+            '<span class="pt-dot" aria-hidden="true"></span>' +
+            '<span class="pt-txt">' + esc(t('terms.rail_entry', {n: ptTotal})) + '</span>' +
+            '<span class="pt-arrow" aria-hidden="true">›</span></button>';
+    }
 
     // 添加表单默认收起，点 + 展开
     html += '<div id="todo-add-form" class="todo-add-form hidden">' +
@@ -568,12 +619,24 @@ function _bindRailTodos(el) {
         if (e.key === 'Enter') { e.preventDefault(); _saveTodo(); }
     });
 
+    document.getElementById('rail-pending-terms-btn')?.addEventListener('click', function () {
+        openPendingTermsModal();
+    });
+
     el.querySelectorAll('.rail-todo-item').forEach(function (row) {
         const id = Number(row.getAttribute('data-todo-id'));
         row.querySelector('[data-role="toggle"]')?.addEventListener('click', function (e) {
             e.stopPropagation();
             // 当前是「已完成」就取消，否则标记完成
             _todoPatch(id, {done: !row.classList.contains('done')});
+        });
+        row.querySelector('[data-role="undo-ai-done"]')?.addEventListener('click', function (e) {
+            e.stopPropagation();
+            _todoUndoAiDone(id);
+        });
+        row.querySelector('[data-role="confirm-hint-done"]')?.addEventListener('click', function (e) {
+            e.stopPropagation();
+            _todoPatch(id, {done: true});
         });
         row.querySelector('[data-role="delete"]')?.addEventListener('click', function (e) {
             e.stopPropagation();
@@ -636,6 +699,156 @@ async function _todoPatch(id, body) {
 async function _todoDelete(id) {
     const r = await api('DELETE', '/api/trade/todos/' + id);
     if (r) await loadTodos(false);
+}
+
+async function _todoUndoAiDone(id) {
+    /** 撤销 AI 自动标记完成的待办（决策 #6）。 */
+    const r = await api('POST', '/api/trade/todos/' + id + '/undo-ai-complete');
+    if (r) await loadTodos(false);
+}
+
+// ── 待确认交易条款居中卡片（决策 #17/#18）────────────────────────────
+
+function _closePendingTermsModal() {
+    const mask = document.getElementById('pending-terms-modal');
+    if (mask) mask.remove();
+}
+
+async function openPendingTermsModal() {
+    /** 拉取最新待确认交易条款并弹出居中卡片（按客户分组，不提供跨客户全部确认）。 */
+    if (!currentCompanyId) return;
+    const data = await api('GET', '/api/trade/profile/pending-terms');
+    if (!data) return;
+    _pendingTermsData = data;
+    _renderRailTodos();
+    if (!data.total) {
+        _closePendingTermsModal();
+        if (typeof showToast === 'function') showToast(t('terms.all_done'));
+        return;
+    }
+    _renderPendingTermsModal(data);
+}
+
+function _renderPendingTermsModal(data) {
+    _closePendingTermsModal();
+    const mask = document.createElement('div');
+    mask.id = 'pending-terms-modal';
+    mask.className = 'modal-backdrop pt-modal-mask';
+    mask.setAttribute('role', 'dialog');
+    mask.setAttribute('aria-modal', 'true');
+
+    const groups = data.groups || [];
+    let bodyHtml = '';
+    groups.forEach(function (grp) {
+        const cid = Number(grp.customer_id);
+        bodyHtml += '<section class="pt-group" data-cid="' + esc(String(cid)) + '">' +
+            '<div class="pt-group-head">' +
+            '<span class="pt-cust-name">' + esc(grp.customer_name || ('#' + cid)) + '</span>' +
+            '<button type="button" class="btn btn-xs primary pt-confirm-cust-all" data-cid="' +
+            esc(String(cid)) + '">' + esc(t('terms.confirm_customer_all')) + '</button>' +
+            '</div>';
+        (grp.items || []).forEach(function (it) {
+            const dt = (it.source_at || it.created_at || '').slice(0, 10);
+            const diffHtml = it.old_content
+                ? ('<span class="pt-old">' + esc(it.old_content) + '</span>' +
+                    '<span class="pt-arrow-mid">→</span>' +
+                    '<span class="pt-new">' + esc(it.content || '') + '</span>')
+                : ('<span class="pt-new">' + esc(it.content || '') + '</span>');
+            const jumpHtml = it.source_ref
+                ? (' · <a href="#" class="pt-jump-conv" data-conv-id="' +
+                    esc(String(it.source_ref)) + '">' + esc(t('terms.source_jump')) + '</a>')
+                : '';
+            bodyHtml += '<div class="pt-item" data-cid="' + esc(String(cid)) +
+                '" data-fid="' + esc(String(it.id)) + '">' +
+                '<div class="pt-item-top">' +
+                '<span class="pt-slot-chip">' + esc(it.slot_label || it.slot || '') + '</span>' +
+                '<div class="pt-diff">' + diffHtml + '</div>' +
+                '</div>' +
+                (it.source_quote
+                    ? ('<div class="pt-quote">“' + esc(it.source_quote) + '”' +
+                        (dt ? (' <span class="muted">(' + esc(dt) + ')</span>') : '') +
+                        jumpHtml + '</div>')
+                    : (dt ? ('<div class="pt-quote muted">' + esc(dt) + jumpHtml + '</div>') : '')) +
+                '<div class="pt-edit-row hidden">' +
+                '<input type="text" class="pt-edit-input" maxlength="500" value="' + esc(it.content || '') + '">' +
+                '<button type="button" class="btn btn-xs primary pt-save-confirm">' +
+                esc(t('terms.save_confirm')) + '</button>' +
+                '</div>' +
+                '<div class="pt-actions">' +
+                '<button type="button" class="btn btn-xs primary pt-confirm-one">' + esc(t('profile.confirm')) + '</button>' +
+                '<button type="button" class="btn btn-xs pt-edit-toggle">' + esc(t('terms.edit_confirm')) + '</button>' +
+                '<button type="button" class="btn btn-xs pt-void-one">' + esc(t('profile.void')) + '</button>' +
+                '</div></div>';
+        });
+        bodyHtml += '</section>';
+    });
+
+    mask.innerHTML = '<div class="modal wide pt-modal-card">' +
+        '<div class="pt-modal-head">' +
+        '<h3>' + esc(t('terms.modal_title')) + '</h3>' +
+        '<button type="button" class="pt-close" aria-label="' + esc(t('btn.close')) + '">×</button>' +
+        '</div>' +
+        '<div class="pt-modal-body">' + bodyHtml + '</div>' +
+        '<div class="pt-modal-foot">' +
+        '<span class="pt-remaining">' + esc(t('terms.remaining', {n: data.total || 0})) + '</span>' +
+        '<button type="button" class="btn btn-xs pt-close-btn">' + esc(t('btn.close')) + '</button>' +
+        '</div></div>';
+
+    document.body.appendChild(mask);
+
+    mask.addEventListener('click', function (e) {
+        if (e.target === mask) _closePendingTermsModal();
+    });
+    mask.querySelector('.pt-close')?.addEventListener('click', _closePendingTermsModal);
+    mask.querySelector('.pt-close-btn')?.addEventListener('click', _closePendingTermsModal);
+
+    // 确认该客户全部（不提供跨客户全部确认）
+    mask.querySelectorAll('.pt-confirm-cust-all').forEach(function (btn) {
+        btn.addEventListener('click', async function () {
+            const cid = Number(btn.getAttribute('data-cid'));
+            btn.disabled = true;
+            const r = await api('POST', '/api/trade/customers/' + cid + '/facts/confirm-pending-terms');
+            if (r) await openPendingTermsModal();
+            else btn.disabled = false;
+        });
+    });
+
+    // 单条操作：确认 / 作废 / 改一下再确认 / 跳原对话
+    mask.querySelectorAll('.pt-item').forEach(function (row) {
+        const cid = Number(row.getAttribute('data-cid'));
+        const fid = Number(row.getAttribute('data-fid'));
+
+        row.querySelector('.pt-confirm-one')?.addEventListener('click', async function () {
+            const r = await api('POST', '/api/trade/customers/' + cid + '/facts/' + fid + '/confirm');
+            if (r) await openPendingTermsModal();
+        });
+        row.querySelector('.pt-void-one')?.addEventListener('click', async function () {
+            const r = await api('POST', '/api/trade/customers/' + cid + '/facts/' + fid + '/void');
+            if (r) await openPendingTermsModal();
+        });
+        row.querySelector('.pt-edit-toggle')?.addEventListener('click', function () {
+            const editRow = row.querySelector('.pt-edit-row');
+            if (!editRow) return;
+            editRow.classList.toggle('hidden');
+            if (!editRow.classList.contains('hidden')) {
+                editRow.querySelector('.pt-edit-input')?.focus();
+            }
+        });
+        row.querySelector('.pt-save-confirm')?.addEventListener('click', async function () {
+            const inp = row.querySelector('.pt-edit-input');
+            const val = (inp && inp.value || '').trim();
+            if (!val) { if (inp) inp.focus(); return; }
+            const updated = await api('PUT', '/api/trade/customers/' + cid + '/facts/' + fid, {content: val});
+            if (!updated) return;
+            const confirmed = await api('POST', '/api/trade/customers/' + cid + '/facts/' + fid + '/confirm');
+            if (confirmed) await openPendingTermsModal();
+        });
+        row.querySelector('.pt-jump-conv')?.addEventListener('click', function (e) {
+            e.preventDefault();
+            _closePendingTermsModal();
+            if (typeof navToView === 'function') navToView('history');
+        });
+    });
 }
 
 // ── 滚动到底部浮标（用户不在底部时始终显示）─────────
