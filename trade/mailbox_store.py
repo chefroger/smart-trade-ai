@@ -571,9 +571,47 @@ def pull_one(mailbox_id: int) -> dict[str, Any]:
             ),
         )
         conn.commit()
+        _post_pull_email_curation(
+            conn,
+            mailbox_id,
+            is_first_pull=is_first_pull,
+            has_new=bool(pulled > 0 or matched_total > 0),
+        )
         return {"pulled": pulled, "matched": matched_total}
     finally:
         conn.close()
+
+
+def _post_pull_email_curation(
+    conn: sqlite3.Connection,
+    mailbox_id: int,
+    *,
+    is_first_pull: bool,
+    has_new: bool,
+) -> None:
+    """M7：邮箱同步提交后初始化邮件水位或非阻塞调度新邮件识别；任何异常静默降级不挡同步。"""
+    if not is_first_pull and not has_new:
+        return
+    try:
+        from trade.memory_curation import (
+            init_email_watermark_if_missing,
+            schedule_email_curation,
+        )
+
+        rows = conn.execute(
+            "SELECT DISTINCT company_id FROM emails "
+            "WHERE mailbox_id = ? AND company_id IS NOT NULL",
+            (int(mailbox_id),),
+        ).fetchall()
+        for r in rows:
+            cid = int(r["company_id"])
+            if is_first_pull:
+                # 首次拉取历史邮件仅推进水位，绝不回扫老邮件烧 Token
+                init_email_watermark_if_missing(cid)
+            else:
+                schedule_email_curation(cid)
+    except Exception:
+        pass
 
 
 def pull_all() -> dict[str, Any]:

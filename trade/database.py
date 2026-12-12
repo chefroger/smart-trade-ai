@@ -776,12 +776,31 @@ CREATE TABLE IF NOT EXISTS consolidation_items (
 CREATE INDEX IF NOT EXISTS idx_cons_items_cons ON consolidation_items(consolidation_id);
 CREATE INDEX IF NOT EXISTS idx_cons_items_po   ON consolidation_items(purchase_order_id);
 
--- 记忆进化第一轮（v11）：按公司记录后台识别水位（已处理到的最新对话 ID）
+-- 记忆进化第一轮（v11）+ 第二轮（v13 邮件水位）：按公司记录后台识别水位
 CREATE TABLE IF NOT EXISTS memory_curation_state (
     company_id           INTEGER PRIMARY KEY REFERENCES companies(id) ON DELETE CASCADE,
     last_conversation_id INTEGER NOT NULL DEFAULT 0,
+    last_email_id        INTEGER,
     updated_at           TEXT    DEFAULT (datetime('now', 'localtime'))
 );
+
+-- 记忆进化第二轮（v13）：L3 历史结论摘要（按客户沉淀明确业务结论，支持 LIKE 中文检索与导入导出）
+CREATE TABLE IF NOT EXISTS memory_decisions (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id   INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+    customer_id  INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+    source_type  TEXT    NOT NULL DEFAULT 'chat',   -- 'chat' | 'email' | 'manual'
+    source_ref   INTEGER,                           -- conversation_id 或 email_id
+    summary      TEXT    NOT NULL,                  -- ≤ 80 字明确业务结论
+    source_quote TEXT    NOT NULL DEFAULT '',       -- 原话依据（≤ 300 字）
+    happened_at  TEXT    NOT NULL DEFAULT (datetime('now', 'localtime')),
+    status       TEXT    NOT NULL DEFAULT '生效',   -- '生效' | '已作废'
+    fingerprint  TEXT    NOT NULL,                  -- hash(company_id + customer_id + norm(summary))
+    created_at   TEXT    DEFAULT (datetime('now', 'localtime')),
+    updated_at   TEXT    DEFAULT (datetime('now', 'localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_decisions_customer
+    ON memory_decisions(company_id, customer_id, status, happened_at DESC);
 
 -- 记忆进化第一轮（v11）：用户删除/作废的 AI 识别屏蔽指纹（防同对话重复生成）
 CREATE TABLE IF NOT EXISTS memory_ai_suppressions (
@@ -1061,10 +1080,11 @@ _EXPECTED_TABLES = frozenset({
     "app_settings", "todos",
     "osint_jobs", "osint_job_events", "osint_facts",
     "memory_curation_state", "memory_ai_suppressions", "memory_curation_metrics",
+    "memory_decisions",
 })
 
 # 已知迁移版本集合；_needs_schema_work 与 _apply_pending_migrations 共用
-_KNOWN_MIGRATION_VERSIONS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12})
+_KNOWN_MIGRATION_VERSIONS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13})
 
 
 def _needs_schema_work(conn: sqlite3.Connection) -> bool:
@@ -1253,6 +1273,8 @@ def _apply_pending_migrations(conn: sqlite3.Connection) -> int:
         (11, "memory_evolution_round1", ""),
         # v12：指纹唯一索引改 partial（排除已作废，保留完整覆盖链）+ 恢复 v0.9.76 误过期非 slot 事实
         (12, "memory_partial_unique_and_recover_expired", ""),
+        # v13：记忆进化第二轮（邮件识别水位 last_email_id + L3 历史结论摘要表 memory_decisions）
+        (13, "memory_evolution_round2", ""),
     ]
 
     # 获取已应用的版本
@@ -1286,6 +1308,8 @@ def _apply_pending_migrations(conn: sqlite3.Connection) -> int:
             _migrate_memory_round1_v11(conn)
         elif version == 12:
             _migrate_memory_partial_unique_v12(conn)
+        elif version == 13:
+            _migrate_memory_round2_v13(conn)
         else:
             conn.executescript(sql)
         conn.execute(
@@ -1637,6 +1661,81 @@ def _migrate_memory_partial_unique_v12(conn: sqlite3.Connection) -> None:
         )
 
 
+def _ensure_decisions_partial_unique_index(conn: sqlite3.Connection) -> None:
+    """幂等收敛 memory_decisions 极端脏库重复生效指纹行，再创建 partial 唯一索引（防砖启动）。"""
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(memory_decisions)")}
+    except sqlite3.Error:
+        return
+    if not cols:
+        return
+    idx_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='index' AND name='uq_decisions_fingerprint'"
+    ).fetchone()
+    idx_sql = str(idx_row[0] or "") if idx_row else ""
+    if "WHERE" in idx_sql.upper() and "已作废" in idx_sql:
+        return
+    conn.execute("DROP INDEX IF EXISTS uq_decisions_fingerprint")
+    conn.execute(
+        "UPDATE memory_decisions SET status = '已作废' "
+        "WHERE status <> '已作废' "
+        "AND id NOT IN ("
+        "  SELECT MAX(id) FROM memory_decisions "
+        "  WHERE status <> '已作废' "
+        "  GROUP BY customer_id, fingerprint"
+        ")"
+    )
+    try:
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_decisions_fingerprint "
+            "ON memory_decisions(customer_id, fingerprint) "
+            "WHERE status <> '已作废'"
+        )
+    except sqlite3.IntegrityError:
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "创建 uq_decisions_fingerprint partial 索引遇到脏数据冲突，降级放行不阻塞启动",
+            exc_info=True,
+        )
+
+
+def _migrate_memory_round2_v13(conn: sqlite3.Connection) -> None:
+    """迁移 13：记忆进化第二轮（只做加法、幂等安全）。
+
+    1) memory_curation_state 补 last_email_id 列（默认 NULL 表示未初始化，绝不回扫老邮件）。
+    2) 兜底创建 memory_decisions 表与 partial 唯一索引 uq_decisions_fingerprint。
+    """
+    try:
+        state_cols = {row[1] for row in conn.execute("PRAGMA table_info(memory_curation_state)")}
+    except sqlite3.Error:
+        state_cols = set()
+    if state_cols and "last_email_id" not in state_cols:
+        conn.execute("ALTER TABLE memory_curation_state ADD COLUMN last_email_id INTEGER")
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS memory_decisions (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            company_id   INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+            customer_id  INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+            source_type  TEXT    NOT NULL DEFAULT 'chat',
+            source_ref   INTEGER,
+            summary      TEXT    NOT NULL,
+            source_quote TEXT    NOT NULL DEFAULT '',
+            happened_at  TEXT    NOT NULL DEFAULT (datetime('now', 'localtime')),
+            status       TEXT    NOT NULL DEFAULT '生效',
+            fingerprint  TEXT    NOT NULL,
+            created_at   TEXT    DEFAULT (datetime('now', 'localtime')),
+            updated_at   TEXT    DEFAULT (datetime('now', 'localtime'))
+        )
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_decisions_customer "
+        "ON memory_decisions(company_id, customer_id, status, happened_at DESC)"
+    )
+    _ensure_decisions_partial_unique_index(conn)
+
+
 def init_db() -> Path:
     """如果表不存在则创建它们。处理 v0→v1 迁移。
 
@@ -1670,6 +1769,7 @@ def init_db() -> Path:
     try:
         conn.executescript(SCHEMA_SQL)
         _ensure_facts_partial_unique_index(conn)
+        _ensure_decisions_partial_unique_index(conn)
         migrated = _migrate_from_v0(conn)
         # 如果未发生迁移（已是 v1 或全新安装），仍然确保备用列存在
         if not migrated:

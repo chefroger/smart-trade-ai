@@ -32,7 +32,7 @@ def _fresh_db(tmp_path: Path) -> Path:
                   "app_settings", "todos",
                   "osint_jobs", "osint_job_events", "osint_facts",
                   "memory_curation_state", "memory_ai_suppressions",
-                  "memory_curation_metrics"):
+                  "memory_curation_metrics", "memory_decisions"):
         conn.execute(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, extra1 TEXT, extra2 TEXT, extra3 TEXT)")
     conn.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT, applied_at TEXT)")
     # 迁移 1~7 已应用 —— 否则 init_db 会写入，理应备份
@@ -50,6 +50,10 @@ def _fresh_db(tmp_path: Path) -> Path:
     conn.execute(
         "INSERT INTO schema_migrations (version, name) "
         "VALUES (12, 'memory_partial_unique_and_recover_expired')"
+    )
+    conn.execute(
+        "INSERT INTO schema_migrations (version, name) "
+        "VALUES (13, 'memory_evolution_round2')"
     )
     conn.execute("ALTER TABLE conversations ADD COLUMN context TEXT DEFAULT ''")
     conn.execute("ALTER TABLE conversations ADD COLUMN customer_id INTEGER")

@@ -220,9 +220,11 @@ def add_suppression(company_id: int, kind: str, fingerprint: str) -> None:
 # 3. 识别水位（按公司记录，单调推进）与每日指标（供 trade doctor 观测）
 # ============================================================================
 
-# 新 P2-2：进程级熔断表（company_id -> 水位写入失败时已处理到的批末 conv_id），
-# 防止 DB 可读不可写时跨多次 catch_up_company 调用重复对同一批对话烧 LLM token
+# 新 P2-2：进程级熔断表（company_id -> 水位写入失败时已处理到的批末 conv_id / email_id），
+# 防止 DB 可读不可写时跨多次 catch_up 调用重复对同一批烧 LLM token
 _WATERMARK_FAIL_SKIP: dict[int, int] = {}
+_EMAIL_WATERMARK_FAIL_SKIP: dict[int, int] = {}
+_INFLIGHT_EMAIL_COMPANIES: set[int] = set()
 
 
 def get_watermark(company_id: int) -> int | None:
@@ -999,6 +1001,10 @@ def start_background_catch_up(*, delay_seconds: float = 15.0) -> None:
                     await catch_up_company(co_id, limit=20)
                 except Exception:
                     _log.warning("memory_curation 补跑失败 company=%s", co_id, exc_info=True)
+                try:
+                    await catch_up_company_emails(co_id, limit=20)
+                except Exception:
+                    _log.warning("memory_curation 邮件补跑失败 company=%s", co_id, exc_info=True)
 
         try:
             asyncio.run(_run_all())
@@ -1006,3 +1012,501 @@ def start_background_catch_up(*, delay_seconds: float = 15.0) -> None:
             _log.warning("memory_curation 启动补跑异常", exc_info=True)
 
     threading.Thread(target=_worker, name="mem-curate-catchup", daemon=True).start()
+
+
+# ============================================================================
+# 7. M7：新邮件自动识别（引用剥离、方向判定、独立水位与跨调用熔断）
+# ============================================================================
+
+_EMAIL_QUOTE_SPLIT_RES = (
+    re.compile(r"^\s*On\s+.+wrote:\s*$", re.IGNORECASE),
+    re.compile(r"^\s*-{3,}\s*Original Message\s*-{3,}\s*$", re.IGNORECASE),
+    re.compile(r"^\s*-{3,}\s*原始邮件\s*-{3,}\s*$"),
+    re.compile(r"^\s*-{3,}\s*Forwarded message\s*-{3,}\s*$", re.IGNORECASE),
+    re.compile(r"^\s*发件人\s*[:：]\s*.+$"),
+)
+_EMAIL_HEADER_FROM_RE = re.compile(r"^\s*From\s*:\s*.+$", re.IGNORECASE)
+_EMAIL_HEADER_SENT_RE = re.compile(r"^\s*(?:Sent|Date)\s*:\s*.+$", re.IGNORECASE)
+_EMAIL_ADDR_ANGLE_RE = re.compile(r"<\s*([^<>\s]+@[^<>\s]+)\s*>")
+_EMAIL_ADDR_PLAIN_RE = re.compile(r"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})")
+
+
+def strip_email_quoted_reply(body_text: str, *, max_chars: int = 2000) -> str:
+    """M7：剥离邮件正文中的历史引用回复链与 `>` 引用行，只保留最新一封正文并截断长度。"""
+    raw = str(body_text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not raw.strip():
+        return ""
+    lines = raw.split("\n")
+    kept: list[str] = []
+    for idx, line in enumerate(lines):
+        # 命中中英文历史引用头，直接截断其后所有历史链
+        if any(pat.match(line) for pat in _EMAIL_QUOTE_SPLIT_RES):
+            break
+        # 命中 Outlook 风格 `From: ...` 且紧随 `Sent:` / `Date:`，视为历史引用头
+        if _EMAIL_HEADER_FROM_RE.match(line):
+            next_line = lines[idx + 1] if idx + 1 < len(lines) else ""
+            if _EMAIL_HEADER_SENT_RE.match(next_line):
+                break
+        # 跳过以 `>` 开头的逐行引用
+        if line.lstrip().startswith(">"):
+            continue
+        kept.append(line)
+    cleaned = "\n".join(kept).strip()
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned[:max_chars]
+
+
+def _extract_email_addr(raw: str) -> str:
+    """从 `Name <a@b.com>` 或裸地址中提取小写邮箱。"""
+    s = str(raw or "").strip()
+    m = _EMAIL_ADDR_ANGLE_RE.search(s)
+    if m:
+        return m.group(1).strip().lower()
+    m2 = _EMAIL_ADDR_PLAIN_RE.search(s)
+    return m2.group(1).strip().lower() if m2 else ""
+
+
+def _detect_email_direction(conn: sqlite3.Connection, mailbox_id: int, from_addr: str) -> str:
+    """比对 mailboxes.email 与 emails.from_addr，判定我方发件（outbound）或客户来信（inbound）。"""
+    sender = _extract_email_addr(from_addr)
+    if not sender:
+        return "inbound"
+    try:
+        row = conn.execute(
+            "SELECT email_address FROM mailboxes WHERE id = ?", (int(mailbox_id),),
+        ).fetchone()
+        own_addr = _extract_email_addr(row["email_address"] if row else "")
+        if own_addr and own_addr == sender:
+            return "outbound"
+    except sqlite3.Error:
+        pass
+    return "inbound"
+
+
+def make_email_suppression_fingerprint(company_id: int, email_id: int, quote: str) -> str:
+    """计算邮件来源的屏蔽指纹（带 email: 前缀避免与 conversation_id 冲突）。"""
+    payload = f"email:{int(company_id)}:{int(email_id)}:{normalize_quote(quote)}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+
+
+def get_email_watermark(company_id: int) -> int | None:
+    """读取公司当前邮件识别水位；尚未初始化（NULL）或 DB 异常返回 None。"""
+    conn = None
+    try:
+        conn = get_connection()
+        row = conn.execute(
+            "SELECT last_email_id FROM memory_curation_state WHERE company_id = ?",
+            (company_id,),
+        ).fetchone()
+        if not row or row["last_email_id"] is None:
+            return None
+        return int(row["last_email_id"])
+    except (sqlite3.Error, OSError):
+        return None
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def advance_email_watermark(company_id: int, email_id: int) -> None:
+    """单调推进公司邮件识别水位（不改动 last_conversation_id）；DB 异常静默降级。"""
+    conn = None
+    try:
+        conn = get_connection()
+        begin_immediate(conn)
+        conn.execute(
+            "INSERT INTO memory_curation_state "
+            "(company_id, last_conversation_id, last_email_id, updated_at) "
+            "VALUES (?, 0, ?, datetime('now', 'localtime')) "
+            "ON CONFLICT(company_id) DO UPDATE SET "
+            "last_email_id = MAX(COALESCE(last_email_id, 0), excluded.last_email_id), "
+            "updated_at = datetime('now', 'localtime')",
+            (company_id, int(email_id)),
+        )
+        conn.commit()
+    except (sqlite3.Error, OSError):
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def init_email_watermark_if_missing(company_id: int) -> int:
+    """若公司尚无邮件水位，初始化为该公司当前最大 email_id（升级/首拉绝不回扫老邮件）。"""
+    existing = get_email_watermark(company_id)
+    if existing is not None:
+        return existing
+    conn = None
+    try:
+        conn = get_connection()
+        row = conn.execute(
+            "SELECT COALESCE(MAX(id), 0) AS max_id FROM emails WHERE company_id = ?",
+            (company_id,),
+        ).fetchone()
+        max_id = int(row["max_id"]) if row else 0
+    except (sqlite3.Error, OSError):
+        max_id = 0
+    finally:
+        if conn is not None:
+            conn.close()
+    advance_email_watermark(company_id, max_id)
+    return max_id
+
+
+async def curate_email(
+    company_id: int,
+    email_id: int,
+    *,
+    llm_caller: LlmCaller | None = None,
+    today: date | None = None,
+    keywords: dict[str, list[str]] | None = None,
+) -> dict[str, Any]:
+    """M7：对单封已绑定客户的新邮件执行承诺/完成/交易条款识别，异常全兜底并推进水位。"""
+    conn = None
+    try:
+        conn = get_connection()
+        mail = conn.execute(
+            "SELECT id, mailbox_id, company_id, customer_id, from_addr, subject, body_text, received_at "
+            "FROM emails WHERE id = ? AND company_id = ?",
+            (email_id, company_id),
+        ).fetchone()
+        if not mail:
+            advance_email_watermark(company_id, email_id)
+            return {"status": "not_found", "created_todos": 0, "completed_ai": 0, "hinted_manual": 0, "created_facts": 0}
+        mail_dict = dict(mail)
+        if mail_dict.get("customer_id") is None:
+            # 未绑定客户的邮件（广告/系统通知/陌生邮件）直接跳过并推进水位
+            advance_email_watermark(company_id, email_id)
+            return {"status": "unbound_customer", "created_todos": 0, "completed_ai": 0, "hinted_manual": 0, "created_facts": 0}
+        direction = _detect_email_direction(conn, int(mail_dict["mailbox_id"]), str(mail_dict.get("from_addr") or ""))
+        cust = conn.execute(
+            "SELECT name FROM customers WHERE id = ? AND company_id = ?",
+            (mail_dict["customer_id"], company_id),
+        ).fetchone()
+        customer_name = str(cust["name"] or "") if cust else ""
+        open_todos = _list_open_todos_for_matching(conn, company_id, mail_dict.get("customer_id"))
+    except (sqlite3.Error, OSError):
+        _log.warning("memory_curation 读取邮件失败 email=%s，跳过并推进水位", email_id, exc_info=True)
+        advance_email_watermark(company_id, email_id)
+        return {"status": "db_error", "created_todos": 0, "completed_ai": 0, "hinted_manual": 0, "created_facts": 0}
+    finally:
+        if conn is not None:
+            conn.close()
+
+    subject = str(mail_dict.get("subject") or "").strip()
+    body_clean = strip_email_quoted_reply(str(mail_dict.get("body_text") or ""))
+    source_text = f"{subject}\n{body_clean}".strip()
+    hit, hit_cats = prefilter(source_text, keywords=keywords)
+    if not hit:
+        advance_email_watermark(company_id, email_id)
+        return {"status": "filtered", "created_todos": 0, "completed_ai": 0, "hinted_manual": 0, "created_facts": 0}
+
+    ref_date = today or date.today()
+    weekday_label = _WEEKDAY_CN[ref_date.weekday()]
+    dir_hint = (
+        "我方发出的邮件（重点提取我方明确承诺与已确认条款）"
+        if direction == "outbound"
+        else "客户发来的邮件（重点提取客户明确提出的交易条款、禁忌/喜好、催办日期与完成确认）"
+    )
+    todo_lines = [
+        f"- todo_id={t['id']} | 标题={t['title']} | 截止={t['due_date'] or '无'} | 来源={t['source']}"
+        for t in open_todos
+    ]
+    user_payload = (
+        f"【今天日期】{ref_date.isoformat()}（{weekday_label}）\n"
+        f"【当前客户】{customer_name or '已绑定客户'}\n"
+        f"【邮件方向】{dir_hint}\n"
+        f"【邮件主题与最新正文（已剥离历史引用）】\n{source_text[:2000]}\n\n"
+        f"【当前未完成待办】\n" + ("\n".join(todo_lines) if todo_lines else "（无）")
+    )
+    messages = [
+        {"role": "system", "content": _build_curation_system_prompt()},
+        {"role": "user", "content": user_payload},
+    ]
+
+    try:
+        if llm_caller is not None:
+            raw = await llm_caller(messages, company_id)
+        else:
+            raw = await _default_llm_caller(messages, company_id=company_id)
+    except Exception:
+        _log.warning("memory_curation 邮件 LLM 调用异常 company=%s email=%s", company_id, email_id, exc_info=True)
+        record_metric(failed=True, day=ref_date.isoformat())
+        advance_email_watermark(company_id, email_id)
+        return {"status": "error", "created_todos": 0, "completed_ai": 0, "hinted_manual": 0, "created_facts": 0}
+
+    if raw is None:
+        advance_email_watermark(company_id, email_id)
+        return {"status": "no_model", "created_todos": 0, "completed_ai": 0, "hinted_manual": 0, "created_facts": 0}
+
+    parsed = _parse_json_object(raw)
+    if parsed is None:
+        _log.warning("memory_curation 邮件 JSON 解析失败 company=%s email=%s", company_id, email_id)
+        record_metric(failed=True, day=ref_date.isoformat())
+        advance_email_watermark(company_id, email_id)
+        return {"status": "parse_error", "created_todos": 0, "completed_ai": 0, "hinted_manual": 0, "created_facts": 0}
+
+    record_metric(failed=False, day=ref_date.isoformat())
+    created_todos = completed_ai = hinted_manual = created_facts = 0
+    cust_id = int(mail_dict["customer_id"])
+
+    from trade.profile import ingest_ai_fact
+    from trade.profile import norm as _profile_norm
+
+    norm_source = _profile_norm(source_text)
+
+    # 1) 邮件承诺/催办 → todos (source='ai')
+    commitments = parsed.get("commitments")
+    if isinstance(commitments, list):
+        conn = None
+        try:
+            conn = get_connection()
+            begin_immediate(conn)
+            for item in commitments[:5]:
+                if not isinstance(item, dict):
+                    continue
+                title = str(item.get("title") or "").strip()[:200]
+                due_date = _valid_iso_date(item.get("due_date"))
+                quote = str(item.get("quote") or "").strip()[:300]
+                if not title or not due_date or not _is_valid_source_quote(quote, norm_source, _profile_norm):
+                    continue
+                fp = make_email_suppression_fingerprint(company_id, email_id, quote)
+                if is_suppressed(company_id, "todo", fp) or _todo_fingerprint_exists(conn, company_id, fp):
+                    continue
+                extra = {
+                    "quote": quote,
+                    "source_type": "email",
+                    "email_id": email_id,
+                    "email_subject": subject[:120],
+                    "direction": direction,
+                    "fingerprint": fp,
+                    "ai_done": False,
+                }
+                conn.execute(
+                    "INSERT INTO todos "
+                    "(company_id, title, due_date, customer_id, source, reason, extra1) "
+                    "VALUES (?, ?, ?, ?, 'ai', ?, ?)",
+                    (company_id, title, due_date, cust_id, quote[:300], json.dumps(extra, ensure_ascii=False)),
+                )
+                created_todos += 1
+            conn.commit()
+        except (sqlite3.Error, OSError):
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            _log.warning("memory_curation 邮件写入待办失败 email=%s", email_id, exc_info=True)
+        finally:
+            if conn is not None:
+                conn.close()
+
+    # 2) 邮件完成信号
+    completions = parsed.get("completions")
+    if isinstance(completions, list) and completions:
+        open_by_id = {int(t["id"]): t for t in open_todos}
+        conn = None
+        try:
+            conn = get_connection()
+            begin_immediate(conn)
+            now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            for item in completions[:5]:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    tid = int(item.get("todo_id"))
+                except (TypeError, ValueError):
+                    continue
+                target = open_by_id.get(tid)
+                if not target:
+                    continue
+                quote = str(item.get("quote") or "").strip()[:300]
+                if not _is_valid_source_quote(quote, norm_source, _profile_norm):
+                    continue
+                extra = _load_extra_dict(target.get("extra1"))
+                if target.get("source") == "ai":
+                    extra["ai_done"] = True
+                    extra["ai_done_quote"] = quote
+                    extra["ai_done_email_id"] = email_id
+                    extra["ai_done_at"] = now_iso
+                    conn.execute(
+                        "UPDATE todos SET done = 1, done_at = datetime('now', 'localtime'), "
+                        "extra1 = ?, updated_at = datetime('now', 'localtime') "
+                        "WHERE id = ? AND company_id = ? AND done = 0",
+                        (json.dumps(extra, ensure_ascii=False), tid, company_id),
+                    )
+                    completed_ai += 1
+                else:
+                    extra["ai_done_hint"] = {"quote": quote, "email_id": email_id, "at": now_iso}
+                    conn.execute(
+                        "UPDATE todos SET extra1 = ?, updated_at = datetime('now', 'localtime') "
+                        "WHERE id = ? AND company_id = ? AND done = 0",
+                        (json.dumps(extra, ensure_ascii=False), tid, company_id),
+                    )
+                    hinted_manual += 1
+            conn.commit()
+        except (sqlite3.Error, OSError):
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            _log.warning("memory_curation 邮件更新完成信号失败 email=%s", email_id, exc_info=True)
+        finally:
+            if conn is not None:
+                conn.close()
+
+    # 3) 邮件事实与交易条款（共用 ingest_ai_fact，source_type='email'）
+    facts_list = parsed.get("facts")
+    if isinstance(facts_list, list) and facts_list:
+        for item in facts_list[:8]:
+            if not isinstance(item, dict):
+                continue
+            quote = str(item.get("quote") or "").strip()
+            if not _is_valid_source_quote(quote, norm_source, _profile_norm):
+                continue
+            outcome = ingest_ai_fact(
+                company_id=company_id,
+                customer_id=cust_id,
+                category=str(item.get("category") or ""),
+                subject=str(item.get("subject") or ""),
+                content=str(item.get("content") or ""),
+                source_type="email",
+                source_ref=email_id,
+                source_quote=quote,
+                slot=str(item.get("slot") or ""),
+                expires_at=item.get("expires_at"),
+            )
+            if outcome == "inserted":
+                created_facts += 1
+
+    advance_email_watermark(company_id, email_id)
+    return {
+        "status": "ok",
+        "direction": direction,
+        "hit_categories": hit_cats,
+        "created_todos": created_todos,
+        "completed_ai": completed_ai,
+        "hinted_manual": hinted_manual,
+        "created_facts": created_facts,
+    }
+
+
+async def catch_up_company_emails(
+    company_id: int,
+    *,
+    limit: int = 20,
+    max_batches: int = 5,
+    llm_caller: LlmCaller | None = None,
+    today: date | None = None,
+) -> dict[str, int]:
+    """M7：按公司邮件水位分批补跑新同步且已绑定客户的邮件；首次无水位直接初始化绝不回扫老邮件。"""
+    watermark = get_email_watermark(company_id)
+    if watermark is None:
+        init_email_watermark_if_missing(company_id)
+        return {"processed": 0, "errors": 0}
+
+    batch_size = max(1, int(limit))
+    processed = 0
+    errors = 0
+    ref_day = (today or date.today()).isoformat()
+
+    for _ in range(max(1, int(max_batches))):
+        cur_mark = get_email_watermark(company_id)
+        if cur_mark is None:
+            break
+        skip_mark = _EMAIL_WATERMARK_FAIL_SKIP.get(company_id, 0)
+        if cur_mark >= skip_mark and skip_mark > 0:
+            _EMAIL_WATERMARK_FAIL_SKIP.pop(company_id, None)
+        effective_mark = max(cur_mark, skip_mark)
+
+        conn = None
+        try:
+            conn = get_connection()
+            rows = conn.execute(
+                "SELECT id FROM emails "
+                "WHERE company_id = ? AND customer_id IS NOT NULL AND id > ? "
+                "ORDER BY id ASC LIMIT ?",
+                (company_id, effective_mark, batch_size),
+            ).fetchall()
+            email_ids = [int(r["id"]) for r in rows]
+        except (sqlite3.Error, OSError):
+            break
+        finally:
+            if conn is not None:
+                conn.close()
+
+        if not email_ids:
+            break
+
+        for eid in email_ids:
+            try:
+                res = await curate_email(company_id, eid, llm_caller=llm_caller, today=today)
+                if res.get("status") in ("error", "parse_error", "db_error"):
+                    errors += 1
+            except Exception:
+                _log.warning("memory_curation 邮件补跑异常 company=%s email=%s", company_id, eid, exc_info=True)
+                record_metric(failed=True, day=ref_day)
+                advance_email_watermark(company_id, eid)
+                errors += 1
+            processed += 1
+
+        after_mark = get_email_watermark(company_id)
+        if after_mark is None or after_mark < email_ids[-1]:
+            _EMAIL_WATERMARK_FAIL_SKIP[company_id] = max(
+                _EMAIL_WATERMARK_FAIL_SKIP.get(company_id, 0), email_ids[-1]
+            )
+            errors += 1
+            record_metric(failed=True, day=ref_day)
+            _log.warning(
+                "memory_curation 邮件水位未推进到批末 company=%s expected>=%s actual=%s，已熔断跳过",
+                company_id, email_ids[-1], after_mark,
+            )
+            break
+
+        if len(email_ids) < batch_size:
+            break
+
+    return {"processed": processed, "errors": errors}
+
+
+def schedule_email_curation(company_id: int) -> None:
+    """邮件增量同步提交后在后台非阻塞触发识别；任何异常只记日志，绝不影响同步返回。"""
+    if _is_auto_curation_disabled():
+        return
+    cid = int(company_id)
+    with _INFLIGHT_LOCK:
+        if cid in _INFLIGHT_EMAIL_COMPANIES:
+            return
+        _INFLIGHT_EMAIL_COMPANIES.add(cid)
+
+    async def _runner() -> None:
+        try:
+            await catch_up_company_emails(cid, limit=20)
+        except Exception:
+            _log.warning("memory_curation 后台邮件识别异常 company=%s", cid, exc_info=True)
+        finally:
+            with _INFLIGHT_LOCK:
+                _INFLIGHT_EMAIL_COMPANIES.discard(cid)
+
+    try:
+        loop = asyncio.get_running_loop()
+        task = loop.create_task(_runner())
+        _BG_TASKS.add(task)
+        task.add_done_callback(_BG_TASKS.discard)
+    except RuntimeError:
+        def _thread_entry() -> None:
+            try:
+                asyncio.run(_runner())
+            except Exception:
+                _log.warning("memory_curation 邮件线程执行异常 company=%s", cid, exc_info=True)
+
+        threading.Thread(
+            target=_thread_entry,
+            name=f"mem-curate-email-{cid}",
+            daemon=True,
+        ).start()
