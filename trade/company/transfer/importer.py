@@ -841,6 +841,19 @@ def import_company(zip_path: Path, *, target_company_id: int | None = None,
         if _table_exists(conn, "customer_facts"):
             fact_cols = set(_columns(conn, "customer_facts"))
             has_chain_cols = {"supersedes", "superseded_by"} <= fact_cols
+            # 新 P2-1：预加载导入前目标公司已有的已作废/已作废·过期行桶（按自然键分组、消费式匹配），
+            # 既防止重复 merge 导入翻倍，又不会误吞同一导出包内同秒创建的多条合法作废历史行
+            preexisting_void_buckets: dict[tuple[int, str, str, str], list[int]] = {}
+            for er in conn.execute(
+                "SELECT id, customer_id, fingerprint, status, COALESCE(created_at, '') AS ca "
+                "FROM customer_facts "
+                "WHERE company_id = ? AND status IN ('已作废', '已作废·过期') "
+                "ORDER BY id ASC",
+                (target_id,),
+            ).fetchall():
+                bkey = (int(er["customer_id"]), str(er["fingerprint"] or ""), str(er["status"] or ""), str(er["ca"] or ""))
+                preexisting_void_buckets.setdefault(bkey, []).append(int(er["id"]))
+
             for row in source_tables["customer_facts"]:
                 mapped_cust = customer_map.get(row.get("customer_id"))
                 # 源事实所属客户未导入目标库时跳过
@@ -865,6 +878,17 @@ def import_company(zip_path: Path, *, target_company_id: int | None = None,
                     new_row["supersedes"] = None
                 if "superseded_by" in new_row:
                     new_row["superseded_by"] = None
+                row_status = str(new_row.get("status") or "")
+                fp = str(new_row.get("fingerprint") or "")
+                if row_status in ("已作废", "已作废·过期") and fp:
+                    bkey = (int(mapped_cust), fp, row_status, str(new_row.get("created_at") or ""))
+                    bucket = preexisting_void_buckets.get(bkey)
+                    if bucket:
+                        matched_void_id = bucket.pop(0)
+                        facts_skipped += 1
+                        if old_fact_id is not None:
+                            fact_id_map[int(old_fact_id)] = matched_void_id
+                        continue
                 before = conn.total_changes
                 try:
                     new_fact_id = _insert(conn, "customer_facts", new_row, or_ignore=True)
@@ -881,12 +905,14 @@ def import_company(zip_path: Path, *, target_company_id: int | None = None,
                         pending_fact_links.append((int(new_fact_id), old_supersedes, old_superseded_by))
                 else:
                     facts_skipped += 1  # INSERT OR IGNORE 被指纹去重
-                    # 若因指纹去重跳过，仍尝试找回目标库已有 ID 以便新导入节点续接覆盖链
-                    fp = row.get("fingerprint")
+                    # 若因活跃行指纹去重跳过，仅匹配活跃行 ID，避免误命中同指纹已作废旧行导致链交叉污染
                     if old_fact_id is not None and fp:
                         existing_fact = conn.execute(
-                            "SELECT id FROM customer_facts WHERE customer_id = ? AND fingerprint = ?",
-                            (mapped_cust, fp),
+                            "SELECT id FROM customer_facts "
+                            "WHERE company_id = ? AND customer_id = ? AND fingerprint = ? "
+                            "AND status NOT IN ('已作废', '已作废·过期') "
+                            "ORDER BY id DESC LIMIT 1",
+                            (target_id, mapped_cust, fp),
                         ).fetchone()
                         if existing_fact:
                             fact_id_map[int(old_fact_id)] = int(existing_fact["id"])

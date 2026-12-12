@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from trade.api.api_keys import router as api_keys_router
+
+
+@pytest.fixture(autouse=True)
+def _no_real_network_probe_by_default(monkeypatch):
+    """P3-10：默认开启 TRADE_SKIP_API_KEY_PROBE，杜绝旧测试在有网 CI 环境真打 api.deepseek.com。"""
+    monkeypatch.setenv("TRADE_SKIP_API_KEY_PROBE", "1")
 
 
 def _build_client() -> TestClient:

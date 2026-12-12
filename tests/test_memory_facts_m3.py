@@ -396,6 +396,8 @@ class TestV12PartialIndexRecoveryAndManualSlots:
 
         # 重新 init_db() 触发 v12 迁移（含迁移前自动备份）
         database.init_db()
+        backups = list((tmp_path / "backups").glob("trade-*.db"))
+        assert len(backups) >= 1, "v12 迁移前应生成自动备份文件"
         conn = database.get_connection()
         try:
             st_map = {
@@ -469,13 +471,22 @@ class TestV12PartialIndexRecoveryAndManualSlots:
         assert old_f1["status"] == "已作废"
         assert old_f1["superseded_by"] == f2["id"]
 
-        # 允许无槽自定义条款（不强制拦空槽）
+        # 允许无槽自定义条款（不强制拦空槽），并通过 update_fact 归入槽位时自动作废同槽旧已确认值
         f_custom = profile.create_fact_manual(
             cust_id, company_id=cid,
-            category="交易条款", slot="", subject="验货", content="出货前需视频验货",
+            category="交易条款", slot="", subject="验货", content="DDP Berlin",
         )
         assert f_custom["slot"] == ""
         assert f_custom["status"] == "已确认"
+
+        f_updated = profile.update_fact(
+            f_custom["id"], customer_id=cust_id, company_id=cid,
+            updates={"slot": "incoterm"},
+        )
+        assert f_updated["slot"] == "incoterm"
+        old_f2 = profile.get_fact(f2["id"], customer_id=cust_id, company_id=cid)
+        assert old_f2["status"] == "已作废"
+        assert old_f2["superseded_by"] == f_custom["id"]
 
         # 非白名单槽位报错
         try:

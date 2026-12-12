@@ -1567,12 +1567,31 @@ def _migrate_memory_partial_unique_v12(conn: sqlite3.Connection) -> None:
         return
 
     # 1) 重建 uq_facts_fingerprint 为 partial unique index
+    #    防砖保护（P3-3）：若极端脏库存在多条同 (customer_id, fingerprint) 的活跃行，
+    #    先仅保留最新一条（MAX(id)）、其余旧重复行置为「已作废」，确保建唯一索引绝不抛错砖启动
     conn.execute("DROP INDEX IF EXISTS uq_facts_fingerprint")
     conn.execute(
-        "CREATE UNIQUE INDEX IF NOT EXISTS uq_facts_fingerprint "
-        "ON customer_facts(customer_id, fingerprint) "
-        "WHERE status NOT IN ('已作废', '已作废·过期')"
+        "UPDATE customer_facts SET status = '已作废' "
+        "WHERE status NOT IN ('已作废', '已作废·过期') "
+        "AND id NOT IN ("
+        "  SELECT MAX(id) FROM customer_facts "
+        "  WHERE status NOT IN ('已作废', '已作废·过期') "
+        "  GROUP BY customer_id, fingerprint"
+        ")"
     )
+    try:
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_facts_fingerprint "
+            "ON customer_facts(customer_id, fingerprint) "
+            "WHERE status NOT IN ('已作废', '已作废·过期')"
+        )
+    except sqlite3.IntegrityError:
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "v12 创建 uq_facts_fingerprint partial 索引遇到脏数据冲突，降级放行不阻塞启动",
+            exc_info=True,
+        )
 
     # 2) 一次性恢复被 v0.9.76 越界清理误标为「已作废·过期」的非槽位事实
     #    只恢复没有同指纹活跃行的记录，防止与用户后续手工重录的记录冲突

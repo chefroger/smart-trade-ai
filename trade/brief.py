@@ -67,11 +67,16 @@ def get_today_brief(company_id: int) -> dict:
             item for item in (todos_data.get("upcoming") or [])
             if item.get("urgency") == "tomorrow"
         ]
-        due_soon = (
-            list(todos_data.get("overdue") or [])
-            + list(todos_data.get("today_items") or [])
-            + tomorrow_items
-        )
+        # 新 P2-4：与 P2-9 注入路径同口径，排除无截止日（due_date=''）的待办，不标「今天到期」
+        due_soon = [
+            item
+            for item in (
+                list(todos_data.get("overdue") or [])
+                + list(todos_data.get("today_items") or [])
+                + tomorrow_items
+            )
+            if str(item.get("due_date") or "").strip()
+        ]
         todo_alert_count = len(due_soon)
         todo_alerts = due_soon[:10]
     except Exception:

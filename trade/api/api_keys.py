@@ -12,6 +12,7 @@ import os
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -185,16 +186,63 @@ def _collect_save_warnings(ds_raw: str, tv_raw: str, current_provider: str) -> l
     return warnings
 
 
-def _probe_deepseek_key(api_key: str, *, timeout: float = 5.0) -> tuple[str, str]:
+def _resolve_deepseek_base_url() -> str:
+    """解析当前 DeepSeek / 自定义中转的 base_url，未配置时回退官方地址。"""
+    for env_name in ("DEEPSEEK_BASE_URL", "OPENAI_BASE_URL"):
+        val = (os.getenv(env_name) or "").strip()
+        if val:
+            return val
+    # 优先走 helpers.get_agent_kwargs（完整 Hermes 环境）
+    try:
+        from trade.helpers import get_agent_kwargs
+
+        kwargs = get_agent_kwargs()
+        if isinstance(kwargs, dict):
+            url = str(kwargs.get("base_url") or "").strip()
+            if url:
+                return url
+    except Exception:
+        pass
+    # 无 hermes_cli 的独立/CI 环境兜底：直读 HERMES_HOME/config.yaml 中的 model.base_url
+    try:
+        import yaml
+
+        for hdir in _target_hermes_dirs():
+            cfg_path = hdir / "config.yaml"
+            if not cfg_path.is_file():
+                continue
+            data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+            if isinstance(data, dict):
+                model_cfg = data.get("model")
+                if isinstance(model_cfg, dict):
+                    url = str(model_cfg.get("base_url") or "").strip()
+                    if url:
+                        return url
+    except Exception:
+        pass
+    return "https://api.deepseek.com"
+
+
+def _probe_deepseek_key(
+    api_key: str, *, base_url: str = "", timeout: float = 5.0,
+) -> tuple[str, str]:
     """发一次只读轻量探测验证 DeepSeek Key 是否真实可用（不消耗 token，带超时降级）。
 
-    返回 (state, message)：
+    尊重自定义 base_url（中转 Key 绝不误发到 api.deepseek.com）：
     - ("ok", "")：认证通过
-    - ("auth_failed", 提示)：401/403 明确认证失败（如输错一位或已失效）
-    - ("unverified", 提示)：网络不通/超时/服务异常，降级为未验证，绝不阻塞保存
+    - ("auth_failed", 提示)：官方端点返回 401（输错或失效）
+    - ("unverified", 提示)：403/WAF/自定义中转不兼容 /models/网络不通/超时，降级不阻断保存
     """
+    # 支持显式离线开关，方便内网隔离部署或离线测试跳过外网探测
+    if (os.getenv("TRADE_SKIP_API_KEY_PROBE") or "").strip().lower() in ("1", "true", "yes"):
+        return "unverified", "已按环境配置跳过联网探测，请发送一条消息确认 Key 是否可用。"
+    target_base = (base_url or _resolve_deepseek_base_url()).strip() or "https://api.deepseek.com"
+    url = target_base.rstrip("/") + "/models"
+    host = (urlparse(url).hostname or "").lower()
+    is_official = host == "api.deepseek.com"
+
     req = urllib.request.Request(
-        "https://api.deepseek.com/models",
+        url,
         headers={
             "Authorization": f"Bearer {api_key}",
             "Accept": "application/json",
@@ -207,8 +255,13 @@ def _probe_deepseek_key(api_key: str, *, timeout: float = 5.0) -> tuple[str, str
                 return "ok", ""
             return "unverified", "DeepSeek API Key 已保存，但连通性探测返回异常状态，请发一条消息确认。"
     except urllib.error.HTTPError as exc:
+        if exc.code == 401 and is_official:
+            return "auth_failed", "DeepSeek API Key 校验失败（认证被拒绝，请检查是否输错或已过期）。"
         if exc.code in (401, 403):
-            return "auth_failed", "DeepSeek API Key 校验失败（认证被拒绝，请检查是否输错或已失效）。"
+            return (
+                "unverified",
+                f"DeepSeek API Key 已保存，但端点返回 HTTP {exc.code}（可能为中转限制或地区/WAF 拦截），请发一条消息确认。",
+            )
         return "unverified", f"DeepSeek API Key 已保存，但远端返回 HTTP {exc.code}，请稍后发消息确认。"
     except Exception:
         return "unverified", "DeepSeek API Key 已保存，但当前无法联网校验（网络不通或超时），请稍后发消息确认。"
@@ -262,9 +315,10 @@ def save_api_keys(payload: ApiKeysUpdate) -> dict:
                 provider_ok = False
                 verification_status = "config_error"
                 warnings.append(post_err)
-        except Exception:
+        except Exception as exc:
             provider_ok = False
             verification_status = "config_error"
+            warnings.append(f"模型配置复核异常：{exc}")
 
         # 本地配置检查通过且当前 Provider 为 deepseek（或未指定）时，发一次只读轻量连通性探测
         cur_provider = (status.get("provider") or "").strip().lower()

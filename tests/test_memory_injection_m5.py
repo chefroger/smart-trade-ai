@@ -217,9 +217,17 @@ class TestM5ReadTimeInjection:
         out = profile.briefing_profile_section(cust_a, company_id=cid, today="2026-12-12")
         assert len(out) <= 800
         assert "…" in out
-        # 新 P2-3：禁忌红线提权首位，绝不被 9 槽超长交易条款挤掉，且截断时出现省略提示
+        # 新 P2-3 & P3-1：禁忌红线提权首位，且省略提示条数精确等于实际省略的关键条数（不少报 1 条）
         assert "禁忌0-" in out
-        assert "因篇幅省略" in out
+        import re as _re
+
+        m = _re.search(r"另有 (\d+) 条条款/禁忌因篇幅省略", out)
+        assert m is not None
+        shown_critical = sum(
+            1 for ln in out.splitlines()
+            if ln.startswith("- [禁忌]") or ln.startswith("- [客户要求·") or ln.startswith("- [成交条款")
+        )
+        assert int(m.group(1)) == (9 + 5) - shown_critical
 
     def test_legacy_path_respects_800_char_hard_cap(self, tmp_path, monkeypatch):
         """P3-1：无交易条款/待办的纯旧数据客户（legacy 路径），含标题总长也严格 <= 800 字。"""

@@ -1665,12 +1665,16 @@ def briefing_profile_section(
     kept_others = _fit(sec3_others)
 
     final_lines = kept_taboos + kept_terms + kept_others + kept_todos + kept_pending
+    critical_set = set(kept_taboos) | set(kept_terms)
     dropped_critical = (len(sec2_taboos) - len(kept_taboos)) + (len(sec1_terms) - len(kept_terms))
     if dropped_critical > 0:
-        # 关键条目（禁忌/条款）因 800 字上限被截断时追加短提示，不静默消失
+        # 关键条目（禁忌/条款）因 800 字上限被截断时追加短提示；若腾位弹出了关键行同步回补计数（P3-1）
         notice = f"- [提示] 另有 {dropped_critical} 条条款/禁忌因篇幅省略"
         while final_lines and len(header) + len("\n".join(final_lines)) + 1 + len(notice) > limit:
-            final_lines.pop()
+            popped = final_lines.pop()
+            if popped in critical_set:
+                dropped_critical += 1
+                notice = f"- [提示] 另有 {dropped_critical} 条条款/禁忌因篇幅省略"
         if len(header) + (len("\n".join(final_lines)) + 1 if final_lines else 0) + len(notice) <= limit:
             final_lines.append(notice)
     if not final_lines:

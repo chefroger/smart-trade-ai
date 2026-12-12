@@ -317,13 +317,12 @@ def restore_trade(backup_file: str = "") -> str:
     # 当前库可能不存在（首次还原到全新安装）—— 此时没有东西可保护，跳过即可。
     backup_ts = _real_datetime.now().strftime("%Y%m%d-%H%M%S")
     current_db = trade_home / "data" / "trade.db"
+    before_restore_snap: Path | None = None
     if current_db.is_file():
         current_db.parent.mkdir(parents=True, exist_ok=True)
+        before_restore_snap = trade_home / "data" / f"trade-before-restore-{backup_ts}.db"
         try:
-            snapshot_db(
-                current_db,
-                trade_home / "data" / f"trade-before-restore-{backup_ts}.db",
-            )
+            snapshot_db(current_db, before_restore_snap)
         except Exception as e:
             return _abort_restore(f"还原前安全备份失败: {e}")
 
@@ -365,8 +364,16 @@ def restore_trade(backup_file: str = "") -> str:
     restored: list[str] = ["database"]
     missing: list[str] = []
 
+    def _abort_partial_restore(reason: str) -> str:
+        """新 P2-3：数据库已替换后若目录还原失败，如实披露已完成部分与还原前快照路径。"""
+        detail = f"{reason}（已完成还原：{'、'.join(restored)}，服务将在当前状态下重启"
+        if before_restore_snap is not None:
+            detail += f"；还原前数据库快照保留在 {before_restore_snap}"
+        detail += "）"
+        return _abort_restore(detail)
+
     # companies/ 与 prompts/ 在 ~/.trade 下；memories/ 与 skills/ 在 ~/.hermes 下
-    # P2-1：目录拷贝任何 OSError/shutil.Error 都走 _abort_restore，避免临时目录残留与服务停死
+    # P2-1/P3-5：目录拷贝任何异常都走 _abort_partial_restore，确保清理临时目录、重启服务并如实披露半失败状态
     for rel, dst_root, label in (
         ("companies", trade_home, "companies"),
         ("prompts", trade_home, "prompts"),
@@ -381,8 +388,8 @@ def restore_trade(backup_file: str = "") -> str:
         try:
             dst_dir.mkdir(parents=True, exist_ok=True)
             shutil.copytree(str(src_dir), str(dst_dir), dirs_exist_ok=True)
-        except (OSError, shutil.Error) as e:
-            return _abort_restore(f"数据目录还原失败（{label}）: {e}")
+        except Exception as e:
+            return _abort_partial_restore(f"数据目录还原失败（{label}）: {e}")
         restored.append(label)
 
     # 还原公司级物理隔离记忆目录（.trade/{slug}/memories/）
@@ -401,8 +408,8 @@ def restore_trade(backup_file: str = "") -> str:
                     dst_co_mem.mkdir(parents=True, exist_ok=True)
                     shutil.copytree(str(src_co_mem), str(dst_co_mem), dirs_exist_ok=True)
                     restored_co_mem = True
-        except (OSError, shutil.Error) as e:
-            return _abort_restore(f"公司记忆目录还原失败: {e}")
+        except Exception as e:
+            return _abort_partial_restore(f"公司记忆目录还原失败: {e}")
     if restored_co_mem:
         restored.append("company_memories")
 

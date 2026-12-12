@@ -172,11 +172,12 @@ def make_suppression_fingerprint(
 
 
 def is_suppressed(company_id: int, kind: str, fingerprint: str) -> bool:
-    """检查给定指纹是否已被用户删除/作废屏蔽；缺表时降级返回 False。"""
+    """检查给定指纹是否已被用户删除/作废屏蔽；缺表或连接异常时降级返回 False。"""
     if not fingerprint:
         return False
-    conn = get_connection()
+    conn = None
     try:
+        conn = get_connection()
         row = conn.execute(
             "SELECT 1 FROM memory_ai_suppressions "
             "WHERE company_id = ? AND kind = ? AND fingerprint = ?",
@@ -186,15 +187,17 @@ def is_suppressed(company_id: int, kind: str, fingerprint: str) -> bool:
     except sqlite3.Error:
         return False
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 def add_suppression(company_id: int, kind: str, fingerprint: str) -> None:
-    """写入屏蔽指纹（幂等）；缺表或写失败时静默降级。"""
+    """写入屏蔽指纹（幂等）；缺表或写/连接失败时静默降级。"""
     if not fingerprint:
         return
-    conn = get_connection()
+    conn = None
     try:
+        conn = get_connection()
         begin_immediate(conn)
         conn.execute(
             "INSERT OR IGNORE INTO memory_ai_suppressions (company_id, kind, fingerprint) "
@@ -203,12 +206,14 @@ def add_suppression(company_id: int, kind: str, fingerprint: str) -> None:
         )
         conn.commit()
     except sqlite3.Error:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 # ============================================================================
@@ -217,9 +222,10 @@ def add_suppression(company_id: int, kind: str, fingerprint: str) -> None:
 
 
 def get_watermark(company_id: int) -> int | None:
-    """读取公司当前识别水位；若尚未初始化返回 None（区分于 0）。"""
-    conn = get_connection()
+    """读取公司当前识别水位；若尚未初始化或 DB 不可用返回 None（区分于 0）。"""
+    conn = None
     try:
+        conn = get_connection()
         row = conn.execute(
             "SELECT last_conversation_id FROM memory_curation_state WHERE company_id = ?",
             (company_id,),
@@ -228,13 +234,15 @@ def get_watermark(company_id: int) -> int | None:
     except sqlite3.Error:
         return None
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 def advance_watermark(company_id: int, conversation_id: int) -> None:
-    """将公司识别水位推进到 conversation_id（只增不减）。"""
-    conn = get_connection()
+    """将公司识别水位推进到 conversation_id（只增不减）；DB 异常时静默降级不抛穿。"""
+    conn = None
     try:
+        conn = get_connection()
         begin_immediate(conn)
         conn.execute(
             "INSERT INTO memory_curation_state (company_id, last_conversation_id, updated_at) "
@@ -246,12 +254,14 @@ def advance_watermark(company_id: int, conversation_id: int) -> None:
         )
         conn.commit()
     except sqlite3.Error:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 def init_watermark_if_missing(company_id: int) -> int:
@@ -260,8 +270,9 @@ def init_watermark_if_missing(company_id: int) -> int:
     # 已有水位则直接沿用，不覆盖未补跑的增量
     if existing is not None:
         return existing
-    conn = get_connection()
+    conn = None
     try:
+        conn = get_connection()
         row = conn.execute(
             "SELECT COALESCE(MAX(id), 0) AS max_id FROM conversations WHERE company_id = ?",
             (company_id,),
@@ -270,7 +281,8 @@ def init_watermark_if_missing(company_id: int) -> int:
     except sqlite3.Error:
         max_id = 0
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
     advance_watermark(company_id, max_id)
     return max_id
 
@@ -279,8 +291,9 @@ def record_metric(*, failed: bool, day: str | None = None) -> None:
     """按日累加识别调用次数与失败次数；异常全吞，不影响主流程。"""
     day_str = day or date.today().isoformat()
     fail_inc = 1 if failed else 0
-    conn = get_connection()
+    conn = None
     try:
+        conn = get_connection()
         begin_immediate(conn)
         conn.execute(
             "INSERT INTO memory_curation_metrics (day, calls, failures) VALUES (?, 1, ?) "
@@ -290,12 +303,14 @@ def record_metric(*, failed: bool, day: str | None = None) -> None:
         )
         conn.commit()
     except sqlite3.Error:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 def get_recent_metrics(
@@ -309,8 +324,9 @@ def get_recent_metrics(
     start_day = (ref_day - timedelta(days=max(1, days) - 1)).isoformat()
     end_day = ref_day.isoformat()
 
-    conn = get_connection()
+    conn = None
     try:
+        conn = get_connection()
         rows = conn.execute(
             "SELECT day, calls, failures FROM memory_curation_metrics "
             "WHERE day >= ? AND day <= ? ORDER BY day DESC",
@@ -321,7 +337,8 @@ def get_recent_metrics(
         rows = []
         table_ok = False
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
     by_day = {str(r["day"]): (int(r["calls"]), int(r["failures"])) for r in rows}
     total_calls = sum(v[0] for v in by_day.values())
@@ -860,12 +877,12 @@ async def catch_up_company(
         if len(conv_ids) < batch_size:
             break
 
-        # 若水位推进静默失败（本批处理后水位未前进），立即止损退出，防止同一批重复调用 LLM
+        # 新 P2-7：若本批水位未完整推进到最后一个已处理 ID（含零推进与部分推进），立即止损防重复调 LLM
         after_mark = get_watermark(company_id)
-        if after_mark is None or after_mark <= cur_mark:
+        if after_mark is None or after_mark < conv_ids[-1]:
             _log.warning(
-                "memory_curation 补跑水位未推进 company=%s before=%s after=%s，终止本轮补跑",
-                company_id, cur_mark, after_mark,
+                "memory_curation 补跑水位未推进到批末 company=%s expected>=%s actual=%s，终止本轮补跑",
+                company_id, conv_ids[-1], after_mark,
             )
             break
 
