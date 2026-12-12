@@ -187,19 +187,23 @@ def _collect_save_warnings(ds_raw: str, tv_raw: str, current_provider: str) -> l
 
 
 def _resolve_deepseek_base_url() -> str:
-    """解析当前 DeepSeek / 自定义中转的 base_url，未配置时回退官方地址。"""
-    for env_name in ("DEEPSEEK_BASE_URL", "OPENAI_BASE_URL"):
-        val = (os.getenv(env_name) or "").strip()
-        if val:
-            return val
-    # 优先走 helpers.get_agent_kwargs（完整 Hermes 环境）
+    """解析当前 DeepSeek / 自定义中转的 base_url，未配置时回退官方地址。
+
+    新 P2-1：不读取 OPENAI_BASE_URL（避免环境残留把 DeepSeek Key 发往 api.openai.com），
+    仅采纳 DEEPSEEK_BASE_URL 或 provider 为空/deepseek 时配置的 base_url。
+    """
+    env_ds = (os.getenv("DEEPSEEK_BASE_URL") or "").strip()
+    if env_ds:
+        return env_ds
+    # 优先走 helpers.get_agent_kwargs（完整 Hermes 环境），仅当 provider 为空或 deepseek 时采纳
     try:
         from trade.helpers import get_agent_kwargs
 
         kwargs = get_agent_kwargs()
         if isinstance(kwargs, dict):
+            prov = str(kwargs.get("provider") or "").strip().lower()
             url = str(kwargs.get("base_url") or "").strip()
-            if url:
+            if url and (not prov or prov == "deepseek"):
                 return url
     except Exception:
         pass
@@ -215,8 +219,9 @@ def _resolve_deepseek_base_url() -> str:
             if isinstance(data, dict):
                 model_cfg = data.get("model")
                 if isinstance(model_cfg, dict):
+                    prov = str(model_cfg.get("provider") or "").strip().lower()
                     url = str(model_cfg.get("base_url") or "").strip()
-                    if url:
+                    if url and (not prov or prov == "deepseek"):
                         return url
     except Exception:
         pass
@@ -231,25 +236,29 @@ def _probe_deepseek_key(
     尊重自定义 base_url（中转 Key 绝不误发到 api.deepseek.com）：
     - ("ok", "")：认证通过
     - ("auth_failed", 提示)：官方端点返回 401（输错或失效）
-    - ("unverified", 提示)：403/WAF/自定义中转不兼容 /models/网络不通/超时，降级不阻断保存
+    - ("unverified", 提示)：403/WAF/自定义中转/非法无 scheme URL/网络不通/超时，降级不阻断保存
     """
     # 支持显式离线开关，方便内网隔离部署或离线测试跳过外网探测
     if (os.getenv("TRADE_SKIP_API_KEY_PROBE") or "").strip().lower() in ("1", "true", "yes"):
         return "unverified", "已按环境配置跳过联网探测，请发送一条消息确认 Key 是否可用。"
     target_base = (base_url or _resolve_deepseek_base_url()).strip() or "https://api.deepseek.com"
     url = target_base.rstrip("/") + "/models"
-    host = (urlparse(url).hostname or "").lower()
-    is_official = host == "api.deepseek.com"
 
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Accept": "application/json",
-        },
-        method="GET",
-    )
+    # P3-5：URL 解析、合法性校验与 Request 构造全部纳入 try，无 scheme 等非法配置降级不抛 500
     try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme not in ("http", "https") or not host:
+            return "unverified", "DeepSeek API Key 已保存，但当前 base_url 缺少 http(s):// 或主机名，已跳过联网校验。"
+        is_official = host == "api.deepseek.com"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Accept": "application/json",
+            },
+            method="GET",
+        )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if 200 <= getattr(resp, "status", 200) < 300:
                 return "ok", ""

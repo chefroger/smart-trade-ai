@@ -304,14 +304,16 @@ def restore_trade(backup_file: str = "") -> str:
         return f"✗ {stop_err}"
 
     def _abort_restore(msg: str) -> str:
-        """停服后若后续步骤失败，清理临时目录并尝试拉起先前停止的服务，避免服务停死。"""
+        """停服后若后续步骤失败，清理临时目录并尝试拉起先前停止的服务，如实反馈重启结果（P3-7）。"""
         shutil.rmtree(tmp_dir, ignore_errors=True)
+        restart_note = ""
         if service_stopped:
             try:
                 _restart_trade_service()
-            except Exception:
-                pass
-        return f"✗ {msg}"
+                restart_note = "；已尝试在当前状态下重启服务"
+            except Exception as exc:
+                restart_note = f"；重启服务失败（{exc}），请手动启动服务"
+        return f"✗ {msg}{restart_note}"
 
     # 步骤 4: 备份当前数据（用 snapshot_db 走 SQLite backup API，完整保留 WAL 事务，审计 P1-6）
     # 当前库可能不存在（首次还原到全新安装）—— 此时没有东西可保护，跳过即可。
@@ -364,22 +366,27 @@ def restore_trade(backup_file: str = "") -> str:
     restored: list[str] = ["database"]
     missing: list[str] = []
 
-    def _abort_partial_restore(reason: str) -> str:
-        """新 P2-3：数据库已替换后若目录还原失败，如实披露已完成部分与还原前快照路径。"""
-        detail = f"{reason}（已完成还原：{'、'.join(restored)}，服务将在当前状态下重启"
+    def _abort_partial_restore(
+        reason: str, *, failed_label: str, unattempted: list[str],
+    ) -> str:
+        """新 P2-3 & P3-6/P3-7：数据库已替换后若目录还原失败，如实披露已完成/半拷贝失败项/未尝试项与快照路径。"""
+        parts = [f"已完成还原：{'、'.join(restored)}"]
+        parts.append(f"失败项（可能已部分写入）：{failed_label}")
+        if unattempted:
+            parts.append(f"尚未尝试：{'、'.join(unattempted)}")
         if before_restore_snap is not None:
-            detail += f"；还原前数据库快照保留在 {before_restore_snap}"
-        detail += "）"
-        return _abort_restore(detail)
+            parts.append(f"还原前数据库快照保留在 {before_restore_snap}")
+        return _abort_restore(f"{reason}（{'；'.join(parts)}）")
 
     # companies/ 与 prompts/ 在 ~/.trade 下；memories/ 与 skills/ 在 ~/.hermes 下
-    # P2-1/P3-5：目录拷贝任何异常都走 _abort_partial_restore，确保清理临时目录、重启服务并如实披露半失败状态
-    for rel, dst_root, label in (
+    # P2-1/P3-5/P3-6：目录拷贝任何异常都走 _abort_partial_restore，精确披露已完成/失败/未尝试项
+    dir_specs = (
         ("companies", trade_home, "companies"),
         ("prompts", trade_home, "prompts"),
         ("memories", _get_hermes_home(), "memories"),
         ("skills", _get_hermes_home(), "skills"),
-    ):
+    )
+    for idx, (rel, dst_root, label) in enumerate(dir_specs):
         src_dir = root / rel
         if not src_dir.is_dir():
             missing.append(label)
@@ -389,29 +396,49 @@ def restore_trade(backup_file: str = "") -> str:
             dst_dir.mkdir(parents=True, exist_ok=True)
             shutil.copytree(str(src_dir), str(dst_dir), dirs_exist_ok=True)
         except Exception as e:
-            return _abort_partial_restore(f"数据目录还原失败（{label}）: {e}")
+            remaining = [sp[2] for sp in dir_specs[idx + 1:]] + ["company_memories"]
+            return _abort_partial_restore(
+                f"数据目录还原失败（{label}）: {e}",
+                failed_label=label,
+                unattempted=remaining,
+            )
         restored.append(label)
 
-    # 还原公司级物理隔离记忆目录（.trade/{slug}/memories/）
+    # 还原公司级物理隔离记忆目录（.trade/{slug}/memories/），逐 slug 入账
     _reserved_restore = {
         "data", "companies", "prompts", "memories", "skills", ".hermes",
     }
-    restored_co_mem = False
     if root.is_dir():
         try:
-            for sub in root.iterdir():
-                if not sub.is_dir() or sub.is_symlink() or sub.name in _reserved_restore:
-                    continue
-                src_co_mem = sub / "memories"
-                if src_co_mem.is_dir() and not src_co_mem.is_symlink():
-                    dst_co_mem = trade_home / sub.name / "memories"
-                    dst_co_mem.mkdir(parents=True, exist_ok=True)
-                    shutil.copytree(str(src_co_mem), str(dst_co_mem), dirs_exist_ok=True)
-                    restored_co_mem = True
+            co_subs = sorted(
+                (
+                    sub for sub in root.iterdir()
+                    if sub.is_dir() and not sub.is_symlink() and sub.name not in _reserved_restore
+                    and (sub / "memories").is_dir() and not (sub / "memories").is_symlink()
+                ),
+                key=lambda p: p.name,
+            )
         except Exception as e:
-            return _abort_partial_restore(f"公司记忆目录还原失败: {e}")
-    if restored_co_mem:
-        restored.append("company_memories")
+            return _abort_partial_restore(
+                f"扫描公司记忆目录失败: {e}",
+                failed_label="company_memories",
+                unattempted=[],
+            )
+        for idx, sub in enumerate(co_subs):
+            slug_label = f"company_memories:{sub.name}"
+            src_co_mem = sub / "memories"
+            dst_co_mem = trade_home / sub.name / "memories"
+            try:
+                dst_co_mem.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(str(src_co_mem), str(dst_co_mem), dirs_exist_ok=True)
+            except Exception as e:
+                rem_slugs = [f"company_memories:{s.name}" for s in co_subs[idx + 1:]]
+                return _abort_partial_restore(
+                    f"公司记忆目录还原失败（{sub.name}）: {e}",
+                    failed_label=slug_label,
+                    unattempted=rem_slugs,
+                )
+            restored.append(slug_label)
 
     shutil.rmtree(tmp_dir, ignore_errors=True)
 

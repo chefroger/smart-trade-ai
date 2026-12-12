@@ -841,17 +841,26 @@ def import_company(zip_path: Path, *, target_company_id: int | None = None,
         if _table_exists(conn, "customer_facts"):
             fact_cols = set(_columns(conn, "customer_facts"))
             has_chain_cols = {"supersedes", "superseded_by"} <= fact_cols
-            # 新 P2-1：预加载导入前目标公司已有的已作废/已作废·过期行桶（按自然键分组、消费式匹配），
-            # 既防止重复 merge 导入翻倍，又不会误吞同一导出包内同秒创建的多条合法作废历史行
-            preexisting_void_buckets: dict[tuple[int, str, str, str], list[int]] = {}
+            # 新 P2-1 & P3-4：预加载导入前目标公司已有的已作废/已作废·过期行桶（按自然键分组、消费式匹配），
+            # 含空 fingerprint 脏行兜底（按 category/subject/content 判重），既防重复 merge 翻倍，又不误吞同包同秒历史行
+            preexisting_void_buckets: dict[tuple, list[int]] = {}
             for er in conn.execute(
-                "SELECT id, customer_id, fingerprint, status, COALESCE(created_at, '') AS ca "
+                "SELECT id, customer_id, fingerprint, category, subject, content, status, "
+                "COALESCE(created_at, '') AS ca "
                 "FROM customer_facts "
                 "WHERE company_id = ? AND status IN ('已作废', '已作废·过期') "
                 "ORDER BY id ASC",
                 (target_id,),
             ).fetchall():
-                bkey = (int(er["customer_id"]), str(er["fingerprint"] or ""), str(er["status"] or ""), str(er["ca"] or ""))
+                er_fp = str(er["fingerprint"] or "")
+                if er_fp:
+                    bkey: tuple = ("fp", int(er["customer_id"]), er_fp, str(er["status"] or ""), str(er["ca"] or ""))
+                else:
+                    bkey = (
+                        "nat", int(er["customer_id"]), str(er["category"] or ""),
+                        str(er["subject"] or ""), str(er["content"] or ""),
+                        str(er["status"] or ""), str(er["ca"] or ""),
+                    )
                 preexisting_void_buckets.setdefault(bkey, []).append(int(er["id"]))
 
             for row in source_tables["customer_facts"]:
@@ -880,8 +889,15 @@ def import_company(zip_path: Path, *, target_company_id: int | None = None,
                     new_row["superseded_by"] = None
                 row_status = str(new_row.get("status") or "")
                 fp = str(new_row.get("fingerprint") or "")
-                if row_status in ("已作废", "已作废·过期") and fp:
-                    bkey = (int(mapped_cust), fp, row_status, str(new_row.get("created_at") or ""))
+                if row_status in ("已作废", "已作废·过期"):
+                    if fp:
+                        bkey = ("fp", int(mapped_cust), fp, row_status, str(new_row.get("created_at") or ""))
+                    else:
+                        bkey = (
+                            "nat", int(mapped_cust), str(new_row.get("category") or ""),
+                            str(new_row.get("subject") or ""), str(new_row.get("content") or ""),
+                            row_status, str(new_row.get("created_at") or ""),
+                        )
                     bucket = preexisting_void_buckets.get(bkey)
                     if bucket:
                         matched_void_id = bucket.pop(0)

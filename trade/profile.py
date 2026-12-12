@@ -1588,23 +1588,56 @@ def briefing_profile_section(
     due_todo_lines = _due_window_todo_lines(customer_id, company_id=company_id, today=ref_today)
     pending_14d = _recent_pending_terms_count(customer_id, company_id=company_id, now=now)
 
-    # 纯旧数据客户（无交易条款事实、无成交条款、无窗口内待办、无 14 天内待确认）：保持旧格式并严守 800 硬顶
+    # 纯旧数据客户（无交易条款事实、无成交条款、无窗口内待办、无 14 天内待确认）：
+    # 未超 800 字时保持旧格式与顺序逐字不变（老用户升级安全约束 #6）；
+    # 超限时启动禁忌优先保底 + 跳过单条超长行继续装短行（不 break 吞掉短禁忌/重要日期，P3-9）
     if not term_facts and not order_terms_line and not due_todo_lines and pending_14d == 0:
-        lines: list[str] = []
-        total = len(header)
+        raw_lines: list[tuple[str, str]] = []
         for f in visible_facts:
             cat = f.get("category") or ""
             subj = (f.get("subject") or "").strip()
             cont = (f.get("content") or "").strip()
-            bit = f"- [{cat}] {subj + '：' if subj else ''}{cont}"
-            sep = 1 if lines else 0
-            if total + sep + len(bit) > limit:
-                break
-            lines.append(bit)
-            total += sep + len(bit)
-        if not lines:
+            raw_lines.append((cat, f"- [{cat}] {subj + '：' if subj else ''}{cont}"))
+        if not raw_lines:
             return ""
-        return header + "\n".join(lines)
+        full_text = header + "\n".join(line for _, line in raw_lines)
+        if len(full_text) <= limit:
+            return full_text
+
+        # 超出 800 字：禁忌提权优先装入（单条超 80 字截断），再顺次装入其余能放下的条目（continue 不 break）
+        def _clip80_legacy(text: str) -> str:
+            s = text.strip()
+            return s if len(s) <= 80 else (s[:79] + "…")
+
+        ordered_lines: list[tuple[bool, str]] = []
+        for f in visible_facts:
+            if (f.get("category") or "") == "禁忌":
+                subj = (f.get("subject") or "").strip()
+                cont = _clip80_legacy(f.get("content") or "")
+                ordered_lines.append((True, f"- [禁忌] {subj + '：' if subj else ''}{cont}"))
+        for cat, line in raw_lines:
+            if cat != "禁忌":
+                ordered_lines.append((False, line))
+
+        kept_legacy: list[str] = []
+        used_legacy = len(header)
+        for _is_taboo, bit in ordered_lines:
+            sep = 1 if kept_legacy else 0
+            if used_legacy + sep + len(bit) <= limit:
+                kept_legacy.append(bit)
+                used_legacy += sep + len(bit)
+        dropped_legacy = len(ordered_lines) - len(kept_legacy)
+        if dropped_legacy > 0:
+            notice = f"- [提示] 另有 {dropped_legacy} 条画像因篇幅省略"
+            while kept_legacy and len(header) + len("\n".join(kept_legacy)) + 1 + len(notice) > limit:
+                kept_legacy.pop()
+                dropped_legacy += 1
+                notice = f"- [提示] 另有 {dropped_legacy} 条画像因篇幅省略"
+            if len(header) + (len("\n".join(kept_legacy)) + 1 if kept_legacy else 0) + len(notice) <= limit:
+                kept_legacy.append(notice)
+        if not kept_legacy:
+            return ""
+        return header + "\n".join(kept_legacy)
 
     # ── M5 扩展装配：整块含标题严守 800 字硬顶；禁忌红线提权至首位，截断时给短提示 ──
     def _clip80(text: str) -> str:
@@ -1665,16 +1698,34 @@ def briefing_profile_section(
     kept_others = _fit(sec3_others)
 
     final_lines = kept_taboos + kept_terms + kept_others + kept_todos + kept_pending
-    critical_set = set(kept_taboos) | set(kept_terms)
+    critical_count = len(kept_taboos) + len(kept_terms)
     dropped_critical = (len(sec2_taboos) - len(kept_taboos)) + (len(sec1_terms) - len(kept_terms))
+    dropped_other = (
+        (len(sec4_todos) - len(kept_todos))
+        + (len(sec5_pending) - len(kept_pending))
+        + (len(sec3_others) - len(kept_others))
+    )
     if dropped_critical > 0:
-        # 关键条目（禁忌/条款）因 800 字上限被截断时追加短提示；若腾位弹出了关键行同步回补计数（P3-1）
+        # 关键条目（禁忌/条款）因 800 字上限被截断时追加短提示；按索引精准判定弹出项是否属关键段（P3-1）
         notice = f"- [提示] 另有 {dropped_critical} 条条款/禁忌因篇幅省略"
         while final_lines and len(header) + len("\n".join(final_lines)) + 1 + len(notice) > limit:
-            popped = final_lines.pop()
-            if popped in critical_set:
+            popped_idx = len(final_lines) - 1
+            final_lines.pop()
+            if popped_idx < critical_count:
                 dropped_critical += 1
                 notice = f"- [提示] 另有 {dropped_critical} 条条款/禁忌因篇幅省略"
+        if len(header) + (len("\n".join(final_lines)) + 1 if final_lines else 0) + len(notice) <= limit:
+            final_lines.append(notice)
+    elif dropped_other > 0:
+        # P3-10：非关键段（偏好/待办/待确认）超限省略时同样附短提示，不静默消失（绝不弹出关键段）
+        notice = f"- [提示] 另有 {dropped_other} 条待办/偏好因篇幅省略"
+        while (
+            len(final_lines) > critical_count
+            and len(header) + len("\n".join(final_lines)) + 1 + len(notice) > limit
+        ):
+            final_lines.pop()
+            dropped_other += 1
+            notice = f"- [提示] 另有 {dropped_other} 条待办/偏好因篇幅省略"
         if len(header) + (len("\n".join(final_lines)) + 1 if final_lines else 0) + len(notice) <= limit:
             final_lines.append(notice)
     if not final_lines:

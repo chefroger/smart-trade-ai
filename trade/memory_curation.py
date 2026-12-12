@@ -184,7 +184,7 @@ def is_suppressed(company_id: int, kind: str, fingerprint: str) -> bool:
             (company_id, kind, fingerprint),
         ).fetchone()
         return row is not None
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         return False
     finally:
         if conn is not None:
@@ -205,7 +205,7 @@ def add_suppression(company_id: int, kind: str, fingerprint: str) -> None:
             (company_id, kind, fingerprint),
         )
         conn.commit()
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         if conn is not None:
             try:
                 conn.rollback()
@@ -220,6 +220,10 @@ def add_suppression(company_id: int, kind: str, fingerprint: str) -> None:
 # 3. 识别水位（按公司记录，单调推进）与每日指标（供 trade doctor 观测）
 # ============================================================================
 
+# 新 P2-2：进程级熔断表（company_id -> 水位写入失败时已处理到的批末 conv_id），
+# 防止 DB 可读不可写时跨多次 catch_up_company 调用重复对同一批对话烧 LLM token
+_WATERMARK_FAIL_SKIP: dict[int, int] = {}
+
 
 def get_watermark(company_id: int) -> int | None:
     """读取公司当前识别水位；若尚未初始化或 DB 不可用返回 None（区分于 0）。"""
@@ -231,7 +235,7 @@ def get_watermark(company_id: int) -> int | None:
             (company_id,),
         ).fetchone()
         return int(row["last_conversation_id"]) if row else None
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         return None
     finally:
         if conn is not None:
@@ -253,7 +257,7 @@ def advance_watermark(company_id: int, conversation_id: int) -> None:
             (company_id, int(conversation_id)),
         )
         conn.commit()
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         if conn is not None:
             try:
                 conn.rollback()
@@ -278,7 +282,7 @@ def init_watermark_if_missing(company_id: int) -> int:
             (company_id,),
         ).fetchone()
         max_id = int(row["max_id"]) if row else 0
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         max_id = 0
     finally:
         if conn is not None:
@@ -302,7 +306,7 @@ def record_metric(*, failed: bool, day: str | None = None) -> None:
             (day_str, fail_inc),
         )
         conn.commit()
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         if conn is not None:
             try:
                 conn.rollback()
@@ -333,7 +337,7 @@ def get_recent_metrics(
             (start_day, end_day),
         ).fetchall()
         table_ok = True
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         rows = []
         table_ok = False
     finally:
@@ -592,7 +596,7 @@ async def curate_turn(
         open_todos = _list_open_todos_for_matching(
             conn, company_id, conv_dict.get("customer_id")
         )
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         _log.warning("memory_curation 读取对话失败 conv=%s，跳过并推进水位", conversation_id, exc_info=True)
         advance_watermark(company_id, conversation_id)
         return {"status": "db_error", "created_todos": 0, "completed_ai": 0, "hinted_manual": 0}
@@ -677,8 +681,9 @@ async def curate_turn(
     # 1) 落库新承诺 → todos (source='ai')
     commitments = parsed.get("commitments")
     if isinstance(commitments, list):
-        conn = get_connection()
+        conn = None
         try:
+            conn = get_connection()
             begin_immediate(conn)
             for item in commitments[:5]:
                 if not isinstance(item, dict):
@@ -714,18 +719,24 @@ async def curate_turn(
                 )
                 created_todos += 1
             conn.commit()
-        except sqlite3.Error:
-            conn.rollback()
+        except (sqlite3.Error, OSError):
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
             _log.warning("memory_curation 写入待办失败 conv=%s", conversation_id, exc_info=True)
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
 
     # 2) 处理完成信号：只勾同客户 AI 待办；手动待办只写提示不改 done
     completions = parsed.get("completions")
     if isinstance(completions, list) and completions:
         open_by_id = {int(t["id"]): t for t in open_todos}
-        conn = get_connection()
+        conn = None
         try:
+            conn = get_connection()
             begin_immediate(conn)
             now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             for item in completions[:5]:
@@ -770,11 +781,16 @@ async def curate_turn(
                     )
                     hinted_manual += 1
             conn.commit()
-        except sqlite3.Error:
-            conn.rollback()
+        except (sqlite3.Error, OSError):
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
             _log.warning("memory_curation 更新完成信号失败 conv=%s", conversation_id, exc_info=True)
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
 
     # 3) 处理客户事实与交易条款（仅当对话已绑定客户时落库，共用 profile.ingest_ai_fact）
     facts_list = parsed.get("facts")
@@ -838,6 +854,12 @@ async def catch_up_company(
         cur_mark = get_watermark(company_id)
         if cur_mark is None:
             break
+        # 新 P2-2：结合进程级熔断水位跳过已尝试但水位写失败的批次，防跨调用重复调 LLM
+        skip_mark = _WATERMARK_FAIL_SKIP.get(company_id, 0)
+        if cur_mark >= skip_mark and skip_mark > 0:
+            _WATERMARK_FAIL_SKIP.pop(company_id, None)
+        effective_mark = max(cur_mark, skip_mark)
+
         conn = None
         try:
             conn = get_connection()
@@ -845,10 +867,10 @@ async def catch_up_company(
                 "SELECT id FROM conversations "
                 "WHERE company_id = ? AND id > ? "
                 "ORDER BY id ASC LIMIT ?",
-                (company_id, cur_mark, batch_size),
+                (company_id, effective_mark, batch_size),
             ).fetchall()
             conv_ids = [int(r["id"]) for r in rows]
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError):
             break
         finally:
             if conn is not None:
@@ -873,17 +895,21 @@ async def catch_up_company(
                 errors += 1
             processed += 1
 
-        # 本批不足 batch_size 说明已追平，退出循环
-        if len(conv_ids) < batch_size:
-            break
-
-        # 新 P2-7：若本批水位未完整推进到最后一个已处理 ID（含零推进与部分推进），立即止损防重复调 LLM
+        # 新 P2-2 / P2-7：水位未推进到批末（零推进或部分推进）时：
+        # 写入进程级熔断标记（防跨调用重复烧 token）、如实计入 errors 并记失败指标暴露给 doctor
         after_mark = get_watermark(company_id)
         if after_mark is None or after_mark < conv_ids[-1]:
+            _WATERMARK_FAIL_SKIP[company_id] = max(_WATERMARK_FAIL_SKIP.get(company_id, 0), conv_ids[-1])
+            errors += 1
+            record_metric(failed=True, day=ref_day)
             _log.warning(
-                "memory_curation 补跑水位未推进到批末 company=%s expected>=%s actual=%s，终止本轮补跑",
+                "memory_curation 补跑水位未推进到批末 company=%s expected>=%s actual=%s，已熔断跳过并终止本轮补跑",
                 company_id, conv_ids[-1], after_mark,
             )
+            break
+
+        # 本批不足 batch_size 说明已追平，退出循环
+        if len(conv_ids) < batch_size:
             break
 
     return {"processed": processed, "errors": errors}

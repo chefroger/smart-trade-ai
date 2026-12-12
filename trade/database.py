@@ -416,8 +416,7 @@ CREATE TABLE IF NOT EXISTS customer_facts (
     superseded_by INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_facts_customer ON customer_facts(company_id, customer_id, status);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_facts_fingerprint ON customer_facts(customer_id, fingerprint)
-    WHERE status NOT IN ('已作废', '已作废·过期');
+-- uq_facts_fingerprint partial 索引移至 _ensure_facts_partial_unique_index 统一创建（先收敛脏数据再建，防砖启动 P3-8）
 
 -- 客户礼物往来（§9）
 CREATE TABLE IF NOT EXISTS customer_gifts (
@@ -1549,26 +1548,21 @@ def _migrate_memory_round1_v11(conn: sqlite3.Connection) -> None:
     """)
 
 
-def _migrate_memory_partial_unique_v12(conn: sqlite3.Connection) -> None:
-    """迁移 12：指纹唯一索引改 partial + 恢复 v0.9.76 误过期的非槽位待确认事实。
-
-    1) uq_facts_fingerprint 改为 partial unique index（排除已作废/已作废·过期），
-       让「30%→50%→30%」可以插入新行而不是原地复活，完整保留历史任期且绝不成环。
-    2) v0.9.76 曾对所有待确认事实执行 30 天过期（正确范围仅限带 slot 的交易条款）；
-       「已作废·过期」状态仅由该清理逻辑产生，因此非槽位的「已作废·过期」行必为误伤，
-       在 init_db 迁移前自动备份后一次性安全恢复为「待确认」（跳过已有同指纹活跃行）。
-    """
+def _ensure_facts_partial_unique_index(conn: sqlite3.Connection) -> None:
+    """幂等收敛 customer_facts 极端脏库重复活跃指纹行，再创建 partial 唯一索引（P3-8 防砖启动）。"""
     try:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(customer_facts)")}
     except sqlite3.Error:
         return
-    # 表尚不存在时跳过（全新库由 SCHEMA_SQL 直接建 partial 索引）
     if not cols:
         return
-
-    # 1) 重建 uq_facts_fingerprint 为 partial unique index
-    #    防砖保护（P3-3）：若极端脏库存在多条同 (customer_id, fingerprint) 的活跃行，
-    #    先仅保留最新一条（MAX(id)）、其余旧重复行置为「已作废」，确保建唯一索引绝不抛错砖启动
+    # 若已有同名旧全表索引或缺失索引，先收敛重复活跃行再重建 partial 唯一索引
+    idx_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='index' AND name='uq_facts_fingerprint'"
+    ).fetchone()
+    idx_sql = str(idx_row[0] or "") if idx_row else ""
+    if "WHERE" in idx_sql.upper() and "已作废·过期" in idx_sql:
+        return
     conn.execute("DROP INDEX IF EXISTS uq_facts_fingerprint")
     conn.execute(
         "UPDATE customer_facts SET status = '已作废' "
@@ -1589,9 +1583,30 @@ def _migrate_memory_partial_unique_v12(conn: sqlite3.Connection) -> None:
         import logging
 
         logging.getLogger(__name__).warning(
-            "v12 创建 uq_facts_fingerprint partial 索引遇到脏数据冲突，降级放行不阻塞启动",
+            "创建 uq_facts_fingerprint partial 索引遇到脏数据冲突，降级放行不阻塞启动",
             exc_info=True,
         )
+
+
+def _migrate_memory_partial_unique_v12(conn: sqlite3.Connection) -> None:
+    """迁移 12：指纹唯一索引改 partial + 恢复 v0.9.76 误过期的非槽位待确认事实。
+
+    1) uq_facts_fingerprint 改为 partial unique index（排除已作废/已作废·过期），
+       让「30%→50%→30%」可以插入新行而不是原地复活，完整保留历史任期且绝不成环。
+    2) v0.9.76 曾对所有待确认事实执行 30 天过期（正确范围仅限带 slot 的交易条款）；
+       「已作废·过期」状态仅由该清理逻辑产生，因此非槽位的「已作废·过期」行必为误伤，
+       在 init_db 迁移前自动备份后一次性安全恢复为「待确认」（跳过已有同指纹活跃行）。
+    """
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(customer_facts)")}
+    except sqlite3.Error:
+        return
+    # 表尚不存在时跳过
+    if not cols:
+        return
+
+    # 1) 幂等收敛脏数据并重建 partial unique index
+    _ensure_facts_partial_unique_index(conn)
 
     # 2) 一次性恢复被 v0.9.76 越界清理误标为「已作废·过期」的非槽位事实
     #    只恢复没有同指纹活跃行的记录，防止与用户后续手工重录的记录冲突
@@ -1654,6 +1669,7 @@ def init_db() -> Path:
     conn = get_connection()
     try:
         conn.executescript(SCHEMA_SQL)
+        _ensure_facts_partial_unique_index(conn)
         migrated = _migrate_from_v0(conn)
         # 如果未发生迁移（已是 v1 或全新安装），仍然确保备用列存在
         if not migrated:
