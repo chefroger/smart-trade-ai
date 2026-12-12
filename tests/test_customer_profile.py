@@ -329,7 +329,11 @@ class TestExtractMock:
         assert result["added_facts"] == 1
         assert result["dropped_invalid"] >= 1
         items = p.list_facts(customer_id, company_id=company_id)
-        assert any(i["content"] == "喜欢滑雪" and i["status"] == "待确认" for i in items)
+        # 决策 #7：非敏感的「喜好 / 禁忌」自动生效为已确认且 ai_visible=1
+        assert any(
+            i["content"] == "喜欢滑雪" and i["status"] == "已确认" and i["ai_visible"] == 1
+            for i in items
+        )
 
 
 def test_list_facts_and_gifts_include_source_at(test_db, company_id, customer_id):
