@@ -1734,9 +1734,25 @@ function openDeleteCustomerModal(cid) {
     if (!id) return;
     const c = allCustomers.find(function (x) { return Number(x.id) === id; });
     const name = (c && c.name) ? c.name : ('#' + id);
-    const orderCount = c && c.order_count != null ? Number(c.order_count) : null;
-    const orderHintZh = orderCount !== null ? ('（含 <b>' + esc(String(orderCount)) + '</b> 笔订单）') : '';
-    const orderHintEn = orderCount !== null ? (' (including <b>' + esc(String(orderCount)) + '</b> order(s))') : '';
+    // P2-4（C3 计数）：使用全部订单数（含报价中/已取消）与总联系人数，如实展示级联删除影响
+    const orderCount = c && c.total_order_count != null
+        ? Number(c.total_order_count)
+        : (c && c.order_count != null ? Number(c.order_count) : null);
+    const contactCount = c && c.contact_count != null
+        ? Number(c.contact_count)
+        : (c ? ((Array.isArray(c.extra_contacts) ? c.extra_contacts.length : 0) + (c.contact ? 1 : 0)) : null);
+    const zhParts = [];
+    const enParts = [];
+    if (orderCount !== null) {
+        zhParts.push('<b>' + esc(String(orderCount)) + '</b> 笔订单');
+        enParts.push('<b>' + esc(String(orderCount)) + '</b> order(s)');
+    }
+    if (contactCount !== null) {
+        zhParts.push('<b>' + esc(String(contactCount)) + '</b> 位联系人');
+        enParts.push('<b>' + esc(String(contactCount)) + '</b> contact(s)');
+    }
+    const orderHintZh = zhParts.length ? ('（含 ' + zhParts.join('、') + '）') : '';
+    const orderHintEn = enParts.length ? (' (including ' + enParts.join(', ') + ')') : '';
     const isEn = currentLang === 'en';
     document.querySelectorAll('#cust-del-modal').forEach(function (el) { el.remove(); });
     const bd = document.createElement('div');
@@ -2589,6 +2605,20 @@ function _showProfileFactModal(cid, cats, opts) {
     (cats || []).forEach(function (c) { if (catList.indexOf(c) < 0) catList.push(c); });
     if (item && item.category && catList.indexOf(item.category) < 0) catList.push(item.category);
     const curCat = (item && item.category) || catList[0] || '喜好';
+    const curSlot = (item && item.slot) ? String(item.slot) : '';
+    // P2-11：交易条款 9 个固定槽位，保留空值「其他/自定义」以不阻断非标条款录入
+    const _TRADE_SLOT_OPTIONS = [
+        ['', '其他 / 自定义（无固定槽位）'],
+        ['payment_terms', '付款方式'],
+        ['incoterm', '贸易术语'],
+        ['lead_time', '交期'],
+        ['port_of_loading', '装运港'],
+        ['destination_port', '目的港'],
+        ['target_price', '目标价'],
+        ['moq', '起订量'],
+        ['packaging', '包装/唛头'],
+        ['certification', '认证要求'],
+    ];
     const backdrop = document.createElement('div');
     backdrop.className = 'modal-backdrop profile-modal-backdrop';
     backdrop.style.cssText = 'display:flex;position:fixed;inset:0;background:rgba(0,0,0,.35);z-index:9999;align-items:center;justify-content:center;';
@@ -2600,6 +2630,12 @@ function _showProfileFactModal(cid, cats, opts) {
         catList.map(function (c) {
             return '<option value="' + esc(c) + '"' + (c === curCat ? ' selected' : '') + '>' +
                 esc(c) + '</option>';
+        }).join('') + '</select></label>' +
+        '<label id="pf-slot-wrap" style="display:' + (curCat === '交易条款' ? 'block' : 'none') + ';font-size:12px;margin-bottom:6px;">条款槽位' +
+        '<select id="pf-slot" style="width:100%;margin-top:2px;">' +
+        _TRADE_SLOT_OPTIONS.map(function (pair) {
+            return '<option value="' + esc(pair[0]) + '"' + (pair[0] === curSlot ? ' selected' : '') + '>' +
+                esc(pair[1]) + '</option>';
         }).join('') + '</select></label>' +
         '<label style="display:block;font-size:12px;margin-bottom:6px;">' + esc(t('profile.subject')) +
         '<input id="pf-subject" maxlength="50" style="width:100%;margin-top:2px;" value="' +
@@ -2614,13 +2650,32 @@ function _showProfileFactModal(cid, cats, opts) {
         '<button type="button" class="primary" id="pf-save">' + esc(t('btn.save')) + '</button>' +
         '</div></div>';
     document.body.appendChild(backdrop);
+    const catSel = backdrop.querySelector('#pf-category');
+    const slotWrap = backdrop.querySelector('#pf-slot-wrap');
+    const slotSel = backdrop.querySelector('#pf-slot');
+    const subjInp = backdrop.querySelector('#pf-subject');
+    if (catSel && slotWrap) {
+        catSel.addEventListener('change', function () {
+            slotWrap.style.display = catSel.value === '交易条款' ? 'block' : 'none';
+        });
+    }
+    if (slotSel && subjInp) {
+        slotSel.addEventListener('change', function () {
+            if (!subjInp.value.trim() && slotSel.value) {
+                const hit = _TRADE_SLOT_OPTIONS.find(function (p) { return p[0] === slotSel.value; });
+                if (hit) subjInp.value = hit[1];
+            }
+        });
+    }
     backdrop.querySelector('#pf-cancel').addEventListener('click', function () { backdrop.remove(); });
     backdrop.addEventListener('click', function (e) {
         if (e.target === backdrop) backdrop.remove();
     });
     backdrop.querySelector('#pf-save').addEventListener('click', async function () {
+        const chosenCat = backdrop.querySelector('#pf-category').value;
         const body = Object.assign({
-            category: backdrop.querySelector('#pf-category').value,
+            category: chosenCat,
+            slot: chosenCat === '交易条款' ? (backdrop.querySelector('#pf-slot')?.value || '') : '',
             subject: (backdrop.querySelector('#pf-subject').value || '').trim(),
             content: (backdrop.querySelector('#pf-content').value || '').trim(),
         }, _profileAttachBody(backdrop.querySelector('#pf-attach').value));

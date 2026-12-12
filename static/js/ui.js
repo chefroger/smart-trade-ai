@@ -483,17 +483,21 @@ async function showApiKeysModal() {
         }
         close();
         const warns = Array.isArray(res.warnings) ? res.warnings : [];
-        // 只有在复核通过且无格式/Provider 警告时才提示「立即生效」；不自动重发避免重复扣费
+        // P2-2：按保存范围与真实复核结果给出准确提示，绝不假报「已生效」
         if (warns.length) {
             toast((isEn ? 'Saved with notice: ' : '已保存，但请注意：') + warns.join(' '));
-        } else if (res.effective === false) {
+        } else if (res.saved_scope === 'tavily_only') {
             toast(isEn
-                ? 'API Key saved, but model provider is still not ready.'
-                : 'API Key 已保存，但当前模型配置仍未就绪，请检查配置。');
+                ? 'Tavily API Key saved.'
+                : 'Tavily API Key 已保存（用于联网搜索与核验）。');
+        } else if (res.effective !== true) {
+            toast(isEn
+                ? 'API Key saved, but model provider is not yet verified.'
+                : 'API Key 已保存，但模型配置尚未通过连通性验证，请检查配置。');
         } else {
             toast(isEn
-                ? 'API Key saved and active. Please resend your last message.'
-                : 'API Key 已保存并生效，请重新发送上一条消息');
+                ? 'API Key saved and verified. Please resend your last message.'
+                : 'API Key 已保存并验证生效，请重新发送上一条消息');
         }
     });
     bd.querySelector('#ak-deepseek')?.focus();

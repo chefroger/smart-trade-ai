@@ -416,7 +416,8 @@ CREATE TABLE IF NOT EXISTS customer_facts (
     superseded_by INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_facts_customer ON customer_facts(company_id, customer_id, status);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_facts_fingerprint ON customer_facts(customer_id, fingerprint);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_facts_fingerprint ON customer_facts(customer_id, fingerprint)
+    WHERE status NOT IN ('已作废', '已作废·过期');
 
 -- 客户礼物往来（§9）
 CREATE TABLE IF NOT EXISTS customer_gifts (
@@ -1064,7 +1065,7 @@ _EXPECTED_TABLES = frozenset({
 })
 
 # 已知迁移版本集合；_needs_schema_work 与 _apply_pending_migrations 共用
-_KNOWN_MIGRATION_VERSIONS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11})
+_KNOWN_MIGRATION_VERSIONS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12})
 
 
 def _needs_schema_work(conn: sqlite3.Connection) -> bool:
@@ -1251,6 +1252,8 @@ def _apply_pending_migrations(conn: sqlite3.Connection) -> int:
         (10, "usage_ledger_call_type", ""),
         # v11：记忆进化第一轮（customer_facts 补槽位/到期/覆盖链列 + 识别水位/屏蔽/指标表）
         (11, "memory_evolution_round1", ""),
+        # v12：指纹唯一索引改 partial（排除已作废，保留完整覆盖链）+ 恢复 v0.9.76 误过期非 slot 事实
+        (12, "memory_partial_unique_and_recover_expired", ""),
     ]
 
     # 获取已应用的版本
@@ -1282,6 +1285,8 @@ def _apply_pending_migrations(conn: sqlite3.Connection) -> int:
             _migrate_usage_ledger_call_type_v10(conn)
         elif version == 11:
             _migrate_memory_round1_v11(conn)
+        elif version == 12:
+            _migrate_memory_partial_unique_v12(conn)
         else:
             conn.executescript(sql)
         conn.execute(
@@ -1542,6 +1547,60 @@ def _migrate_memory_round1_v11(conn: sqlite3.Connection) -> None:
             failures INTEGER NOT NULL DEFAULT 0
         )
     """)
+
+
+def _migrate_memory_partial_unique_v12(conn: sqlite3.Connection) -> None:
+    """迁移 12：指纹唯一索引改 partial + 恢复 v0.9.76 误过期的非槽位待确认事实。
+
+    1) uq_facts_fingerprint 改为 partial unique index（排除已作废/已作废·过期），
+       让「30%→50%→30%」可以插入新行而不是原地复活，完整保留历史任期且绝不成环。
+    2) v0.9.76 曾对所有待确认事实执行 30 天过期（正确范围仅限带 slot 的交易条款）；
+       「已作废·过期」状态仅由该清理逻辑产生，因此非槽位的「已作废·过期」行必为误伤，
+       在 init_db 迁移前自动备份后一次性安全恢复为「待确认」（跳过已有同指纹活跃行）。
+    """
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(customer_facts)")}
+    except sqlite3.Error:
+        return
+    # 表尚不存在时跳过（全新库由 SCHEMA_SQL 直接建 partial 索引）
+    if not cols:
+        return
+
+    # 1) 重建 uq_facts_fingerprint 为 partial unique index
+    conn.execute("DROP INDEX IF EXISTS uq_facts_fingerprint")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_facts_fingerprint "
+        "ON customer_facts(customer_id, fingerprint) "
+        "WHERE status NOT IN ('已作废', '已作废·过期')"
+    )
+
+    # 2) 一次性恢复被 v0.9.76 越界清理误标为「已作废·过期」的非槽位事实
+    #    只恢复没有同指纹活跃行的记录，防止与用户后续手工重录的记录冲突
+    if "slot" in cols:
+        conn.execute(
+            "UPDATE customer_facts "
+            "SET status = '待确认', updated_at = datetime('now', 'localtime') "
+            "WHERE status = '已作废·过期' "
+            "AND (category <> '交易条款' OR COALESCE(slot, '') = '') "
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM customer_facts AS active "
+            "  WHERE active.customer_id = customer_facts.customer_id "
+            "    AND active.fingerprint = customer_facts.fingerprint "
+            "    AND active.status NOT IN ('已作废', '已作废·过期')"
+            ")"
+        )
+    else:
+        conn.execute(
+            "UPDATE customer_facts "
+            "SET status = '待确认', updated_at = datetime('now', 'localtime') "
+            "WHERE status = '已作废·过期' "
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM customer_facts AS active "
+            "  WHERE active.customer_id = customer_facts.customer_id "
+            "    AND active.fingerprint = customer_facts.fingerprint "
+            "    AND active.status NOT IN ('已作废', '已作废·过期')"
+            ")"
+        )
 
 
 def init_db() -> Path:

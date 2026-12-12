@@ -361,3 +361,128 @@ class TestExpirationAndSharedDedup:
         assert len(all_facts) == 1
         assert all_facts[0]["slot"] == "payment_terms"
         assert all_facts[0]["content"] == "100% L/C"
+
+
+class TestV12PartialIndexRecoveryAndManualSlots:
+    """新 P2-1/P2-2/老 P2-11：v12 受损过期行恢复、重提旧值插新行保历史链无环、手动槽位同槽作废。"""
+
+    def test_v12_recovers_non_slot_expired_facts_with_backup(self, tmp_path, monkeypatch):
+        """新 P2-1：v12 迁移把非槽位的「已作废·过期」误伤行恢复为待确认，带槽位交易条款保持过期。"""
+        cid, cust_id = _setup_db(monkeypatch, tmp_path)
+        conn = database.get_connection()
+        try:
+            # 模拟 v0.9.76 升级后（仅应用到 v11，尚未应用 v12）留下的 4 条「已作废·过期」行
+            conn.execute("DELETE FROM schema_migrations WHERE version = 12")
+            conn.execute("DROP INDEX IF EXISTS uq_facts_fingerprint")
+            conn.execute(
+                "CREATE UNIQUE INDEX uq_facts_fingerprint ON customer_facts(customer_id, fingerprint)"
+            )
+            rows = [
+                ("交易条款", "payment_terms", "付款方式", "30% T/T", "fp-slot-term"),
+                ("交易条款", "", "自定义条款", "装柜前拍视频", "fp-noslot-term"),
+                ("重要日期", "", "展会", "每年4月汉诺威展", "fp-date"),
+                ("喜好", "", "爱好", "喜欢喝绿茶", "fp-pref"),
+            ]
+            for cat, slot, subj, cont, fp in rows:
+                conn.execute(
+                    "INSERT INTO customer_facts "
+                    "(company_id, customer_id, category, slot, subject, content, status, fingerprint) "
+                    "VALUES (?, ?, ?, ?, ?, ?, '已作废·过期', ?)",
+                    (cid, cust_id, cat, slot, subj, cont, fp),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # 重新 init_db() 触发 v12 迁移（含迁移前自动备份）
+        database.init_db()
+        conn = database.get_connection()
+        try:
+            st_map = {
+                r["fingerprint"]: r["status"]
+                for r in conn.execute("SELECT fingerprint, status FROM customer_facts").fetchall()
+            }
+        finally:
+            conn.close()
+
+        assert st_map["fp-slot-term"] == "已作废·过期"
+        assert st_map["fp-noslot-term"] == "待确认"
+        assert st_map["fp-date"] == "待确认"
+        assert st_map["fp-pref"] == "待确认"
+
+    def test_re_ingesting_old_term_inserts_new_row_preserves_history_without_cycle(self, tmp_path, monkeypatch):
+        """新 P2-2：30% → 50% → 30% 插入新行不原地复活，supersedes 无环且两段旧任期完整保留。"""
+        cid, cust_id = _setup_db(monkeypatch, tmp_path)
+
+        # 第 1 任：30% T/T
+        assert profile.ingest_ai_fact(
+            company_id=cid, customer_id=cust_id,
+            category="交易条款", slot="payment_terms", subject="付款方式",
+            content="30% T/T", source_type="chat", source_ref=1, source_quote="30% T/T",
+        ) == "inserted"
+        f1 = profile.list_facts(cust_id, company_id=cid, status="待确认")[0]
+        profile.confirm_fact(f1["id"], customer_id=cust_id, company_id=cid)
+
+        # 第 2 任：50% T/T
+        assert profile.ingest_ai_fact(
+            company_id=cid, customer_id=cust_id,
+            category="交易条款", slot="payment_terms", subject="付款方式",
+            content="50% T/T", source_type="chat", source_ref=2, source_quote="50% T/T",
+        ) == "inserted"
+        f2 = profile.list_facts(cust_id, company_id=cid, status="待确认")[0]
+        profile.confirm_fact(f2["id"], customer_id=cust_id, company_id=cid)
+
+        # 第 3 任：改回 30% T/T -> 必须插入新 id，不复用 f1
+        assert profile.ingest_ai_fact(
+            company_id=cid, customer_id=cust_id,
+            category="交易条款", slot="payment_terms", subject="付款方式",
+            content="30% T/T", source_type="chat", source_ref=3, source_quote="改回 30% T/T",
+        ) == "inserted"
+        f3 = profile.list_facts(cust_id, company_id=cid, status="待确认")[0]
+        assert f3["id"] != f1["id"]
+        assert f3["supersedes"] == f2["id"]
+        profile.confirm_fact(f3["id"], customer_id=cust_id, company_id=cid)
+
+        # 校验无环且历史链包含 50% 与原始 30% 两段任期
+        hist = profile.list_trade_term_history(cust_id, company_id=cid)
+        assert len(hist) == 2
+        assert {h["id"] for h in hist} == {f1["id"], f2["id"]}
+        assert {h["content"] for h in hist} == {"30% T/T", "50% T/T"}
+
+    def test_manual_create_and_update_trade_term_slot_supersedes_old_active(self, tmp_path, monkeypatch):
+        """老 P2-11：手工建/改带槽位交易条款同事务作废同槽旧已确认值，且不阻断空槽自定义条款。"""
+        cid, cust_id = _setup_db(monkeypatch, tmp_path)
+
+        f1 = profile.create_fact_manual(
+            cust_id, company_id=cid,
+            category="交易条款", slot="incoterm", subject="贸易术语", content="FOB Shanghai",
+        )
+        assert f1["slot"] == "incoterm"
+        assert f1["status"] == "已确认"
+
+        f2 = profile.create_fact_manual(
+            cust_id, company_id=cid,
+            category="交易条款", slot="incoterm", subject="贸易术语", content="CIF Hamburg",
+        )
+        assert f2["supersedes"] == f1["id"]
+        old_f1 = profile.get_fact(f1["id"], customer_id=cust_id, company_id=cid)
+        assert old_f1["status"] == "已作废"
+        assert old_f1["superseded_by"] == f2["id"]
+
+        # 允许无槽自定义条款（不强制拦空槽）
+        f_custom = profile.create_fact_manual(
+            cust_id, company_id=cid,
+            category="交易条款", slot="", subject="验货", content="出货前需视频验货",
+        )
+        assert f_custom["slot"] == ""
+        assert f_custom["status"] == "已确认"
+
+        # 非白名单槽位报错
+        try:
+            profile.create_fact_manual(
+                cust_id, company_id=cid,
+                category="交易条款", slot="bad_slot", subject="错槽", content="abc",
+            )
+            raise AssertionError("应拒绝非法槽位")
+        except profile.ProfileError:
+            pass

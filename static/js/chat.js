@@ -152,8 +152,34 @@ async function loadTodayBrief(silent) {
         silent: !!silent,
     });
     if (!data) return;
-    // 复用 /brief/today 已返回的交期提醒，避免前端再发被付费门禁拦截的 /purchase-orders/alerts
+    // 复用 /brief/today 已返回的交期提醒与待办到期提醒
     window._lastBriefDeliveryAlerts = Array.isArray(data.delivery_alerts) ? data.delivery_alerts : [];
+    const todoAlerts = Array.isArray(data.todo_alerts) ? data.todo_alerts : [];
+    const todoAlertCount = Number(data.todo_alert_count || todoAlerts.length || 0);
+    let todoAlertsHtml = '';
+    if (todoAlerts.length) {
+        // P2-8：在今日简报内消费并渲染 todo_alerts（逾期/今天到期/明天到期）
+        const isEn = typeof currentLang !== 'undefined' && currentLang === 'en';
+        const rowsHtml = todoAlerts.slice(0, 5).map(function (item) {
+            const urg = item.urgency || '';
+            const badge = urg === 'overdue'
+                ? (isEn ? 'Overdue' : '逾期')
+                : (urg === 'today' ? (isEn ? 'Today' : '今天') : (isEn ? 'Tomorrow' : '明天'));
+            const cls = urg === 'overdue' ? 'color:var(--danger,#DC2626);font-weight:600;' : 'color:var(--warn,#D97706);';
+            const custPart = item.customer_name ? (' · ' + esc(item.customer_name)) : '';
+            return '<li style="margin:3px 0;font-size:12px;line-height:1.4;">' +
+                '<span style="' + cls + '">[' + esc(badge) + ']</span> ' +
+                esc(item.title || '') + '<span class="muted">' + custPart + '</span></li>';
+        }).join('');
+        const extraNote = todoAlertCount > 5
+            ? ('<div class="muted" style="font-size:11px;margin-top:2px;">' +
+                (isEn ? ('+' + (todoAlertCount - 5) + ' more in Todos') : ('另有 ' + (todoAlertCount - 5) + ' 条见待办列表')) + '</div>')
+            : '';
+        todoAlertsHtml = '<div id="rail-brief-todo-alerts" style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--line,rgba(128,128,128,.25));">' +
+            '<div style="font-size:11px;font-weight:600;margin-bottom:4px;">' +
+            (isEn ? ('Due Todos (' + todoAlertCount + ')') : ('近期到期/逾期待办（' + todoAlertCount + '）')) +
+            '</div><ul style="list-style:none;margin:0;padding:0;">' + rowsHtml + '</ul>' + extraNote + '</div>';
+    }
     _updateDailyBriefBadge(data.overdue_followups);
     const ni = data.new_inquiries;
     const niText = (ni === null || ni === undefined) ? t('brief.dash') : String(ni);
@@ -175,7 +201,7 @@ async function loadTodayBrief(silent) {
             '<div><div class="n">' + esc(niText) + '</div><div class="lbl">' + esc(t('brief.new_inquiries')) + '</div></div>' +
             '<div><div class="n' + (overdue ? ' r' : '') + '">' + esc(String(overdue)) + '</div><div class="lbl">' + esc(t('brief.overdue')) + '</div></div>' +
             '<div><div class="n">' + esc(String(pending)) + '</div><div class="lbl">' + esc(t('brief.pending_ship')) + '</div></div>' +
-            '</div><p class="rail-line">' + esc(summaryText) + '</p>';
+            '</div><p class="rail-line">' + esc(summaryText) + '</p>' + todoAlertsHtml;
         return;
     }
     // 无右栏时旧聊天内卡片兜底
@@ -190,7 +216,7 @@ async function loadTodayBrief(silent) {
     html += '<div><div class="n' + (overdue ? ' r' : '') + '">' + overdue + '</div><div class="lbl">' + esc(t('brief.overdue')) + '</div></div>';
     html += '<div><div class="n">' + pending + '</div><div class="lbl">' + esc(t('brief.pending_ship')) + '</div></div>';
     html += '</div>';
-    html += '<p class="brief-line">' + esc(summaryText) + '</p></div>';
+    html += '<p class="brief-line">' + esc(summaryText) + '</p>' + todoAlertsHtml + '</div>';
     let card = container.querySelector('.brief-kpi-card');
     if (card) {
         card.outerHTML = html;

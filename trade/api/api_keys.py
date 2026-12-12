@@ -9,6 +9,8 @@ HERMES_HOME/.env 并立即生效（无需重启，也不再依赖终端运行 he
 from __future__ import annotations
 
 import os
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
@@ -183,9 +185,38 @@ def _collect_save_warnings(ds_raw: str, tv_raw: str, current_provider: str) -> l
     return warnings
 
 
+def _probe_deepseek_key(api_key: str, *, timeout: float = 5.0) -> tuple[str, str]:
+    """发一次只读轻量探测验证 DeepSeek Key 是否真实可用（不消耗 token，带超时降级）。
+
+    返回 (state, message)：
+    - ("ok", "")：认证通过
+    - ("auth_failed", 提示)：401/403 明确认证失败（如输错一位或已失效）
+    - ("unverified", 提示)：网络不通/超时/服务异常，降级为未验证，绝不阻塞保存
+    """
+    req = urllib.request.Request(
+        "https://api.deepseek.com/models",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Accept": "application/json",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if 200 <= getattr(resp, "status", 200) < 300:
+                return "ok", ""
+            return "unverified", "DeepSeek API Key 已保存，但连通性探测返回异常状态，请发一条消息确认。"
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            return "auth_failed", "DeepSeek API Key 校验失败（认证被拒绝，请检查是否输错或已失效）。"
+        return "unverified", f"DeepSeek API Key 已保存，但远端返回 HTTP {exc.code}，请稍后发消息确认。"
+    except Exception:
+        return "unverified", "DeepSeek API Key 已保存，但当前无法联网校验（网络不通或超时），请稍后发消息确认。"
+
+
 @router.post("/api-keys")
 def save_api_keys(payload: ApiKeysUpdate) -> dict:
-    """保存 DeepSeek / Tavily API Key 到 .env 并写入当前进程环境变量，返回核验结果。"""
+    """保存 DeepSeek / Tavily API Key 到 .env 并写入当前进程环境变量，返回真实核验结果。"""
     ds_raw = (payload.deepseek_api_key or "").strip()
     tv_raw = (payload.tavily_api_key or "").strip()
 
@@ -216,19 +247,44 @@ def save_api_keys(payload: ApiKeysUpdate) -> dict:
     status = _read_current_status()
     warnings = _collect_save_warnings(ds_raw, tv_raw, status.get("provider", ""))
 
-    # 保存后做一次轻量配置复核，只有复核通过才向前端标明 effective=True
-    effective = True
+    # P2-2：默认 effective=False，只有真正通过配置检查与轻量连通性校验才标记 effective=True
+    effective = False
+    verification_status = "not_checked"
+    saved_scope = "both" if (ds_raw and tv_raw) else ("deepseek_only" if ds_raw else "tavily_only")
+
     if ds_raw:
+        provider_ok = True
         try:
             from trade.helpers import check_provider
 
             post_err = check_provider()
             if post_err:
-                effective = False
+                provider_ok = False
+                verification_status = "config_error"
                 warnings.append(post_err)
         except Exception:
-            effective = False
+            provider_ok = False
+            verification_status = "config_error"
+
+        # 本地配置检查通过且当前 Provider 为 deepseek（或未指定）时，发一次只读轻量连通性探测
+        cur_provider = (status.get("provider") or "").strip().lower()
+        if provider_ok:
+            if not cur_provider or cur_provider == "deepseek":
+                probe_state, probe_msg = _probe_deepseek_key(ds_raw)
+                verification_status = probe_state
+                if probe_state == "ok":
+                    effective = True
+                elif probe_msg:
+                    warnings.append(probe_msg)
+            else:
+                # 当前活跃 Provider 不是 DeepSeek：已落盘但不声称替换了活跃模型
+                verification_status = "provider_mismatch"
+    else:
+        # 仅保存 Tavily Key：不声称 LLM 已生效，由前端按 saved_scope 明确提示「Tavily 已保存」
+        verification_status = "tavily_saved"
 
     status["warnings"] = warnings
     status["effective"] = effective
+    status["verification_status"] = verification_status
+    status["saved_scope"] = saved_scope
     return status

@@ -620,17 +620,27 @@ def create_fact_manual(
     category: str,
     content: str,
     subject: str = "",
+    slot: str = "",
     attach_to: str = "none",
     contact_id: Any = None,
 ) -> dict:
-    """手工新建：直接已确认。"""
+    """手工新建：直接已确认；带槽位交易条款同事务作废同槽旧已确认值。"""
     _require_customer(customer_id, company_id)
     if not facts_available():
         raise RuntimeError("表不存在")
     cat = _as_str(category, "category").strip()
     if cat not in FACT_CATEGORIES:
         raise ProfileError("分类无效")
+    clean_slot = _as_str(slot, "slot").strip() if slot is not None else ""
+    if cat == "交易条款":
+        # 允许留空（非标自定义条款），但只要传了槽位就必须在 9 槽白名单内（P2-11）
+        if clean_slot and clean_slot not in TRADE_TERM_SLOTS:
+            raise ProfileError("交易条款槽位无效")
+    else:
+        clean_slot = ""
     subj = _as_str(subject, "subject").strip()
+    if cat == "交易条款" and clean_slot and not subj:
+        subj = TRADE_TERM_SLOTS[clean_slot]
     cont = _as_str(content, "content").strip()
     if not cont:
         raise ProfileError("内容不能为空")
@@ -649,46 +659,86 @@ def create_fact_manual(
     conn = get_connection()
     try:
         begin_immediate(conn)
+        has_slots = _has_slot_columns(conn)
+        # 仅检查活跃行（非已作废/已作废·过期）；历史已作废行保留在链中，本次插新行
         existing = conn.execute(
-            "SELECT * FROM customer_facts WHERE customer_id=? AND fingerprint=?",
-            (customer_id, fp),
+            "SELECT * FROM customer_facts "
+            "WHERE company_id=? AND customer_id=? AND fingerprint=? "
+            "AND status NOT IN ('已作废', '已作废·过期')",
+            (company_id, customer_id, fp),
         ).fetchone()
+        supersedes_id: int | None = None
+        if cat == "交易条款" and clean_slot and has_slots:
+            prev_active = conn.execute(
+                "SELECT id FROM customer_facts "
+                "WHERE company_id=? AND customer_id=? AND slot=? AND status='已确认' "
+                "ORDER BY id DESC LIMIT 1",
+                (company_id, customer_id, clean_slot),
+            ).fetchone()
+            if prev_active:
+                supersedes_id = int(prev_active["id"])
+
+        new_id: int
         if existing:
             st = existing["status"]
             if st == "已确认":
                 conn.rollback()
                 raise ProfileConflictError("已有相同条目")
-            # 已作废 / 待确认 → 复活为已确认
-            conn.execute(
-                "UPDATE customer_facts SET status='已确认', subject=?, content=?, "
-                "category=?, attach_to=?, contact_id=?, ai_visible=?, "
-                "confirmed_at=?, updated_at=? WHERE id=? AND company_id=?",
-                (subj, cont, cat, at, cid, ai_vis, now, now,
-                 existing["id"], company_id),
-            )
-            conn.commit()
-            row = conn.execute(
-                "SELECT * FROM customer_facts WHERE id=?", (existing["id"],)
-            ).fetchone()
-            return _fact_row(row)
+            # 待确认 → 升级为已确认
+            new_id = int(existing["id"])
+            if has_slots:
+                conn.execute(
+                    "UPDATE customer_facts SET status='已确认', subject=?, content=?, "
+                    "category=?, slot=?, supersedes=?, attach_to=?, contact_id=?, ai_visible=?, "
+                    "confirmed_at=?, updated_at=? WHERE id=? AND company_id=?",
+                    (subj, cont, cat, clean_slot, supersedes_id, at, cid, ai_vis, now, now,
+                     new_id, company_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE customer_facts SET status='已确认', subject=?, content=?, "
+                    "category=?, attach_to=?, contact_id=?, ai_visible=?, "
+                    "confirmed_at=?, updated_at=? WHERE id=? AND company_id=?",
+                    (subj, cont, cat, at, cid, ai_vis, now, now, new_id, company_id),
+                )
+        else:
+            if has_slots:
+                cur = conn.execute(
+                    "INSERT INTO customer_facts ("
+                    "company_id, customer_id, attach_to, contact_id, category, subject, "
+                    "content, source_type, source_ref, source_quote, status, ai_visible, "
+                    "fingerprint, confirmed_at, slot, supersedes) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (company_id, customer_id, at, cid, cat, subj, cont, "manual", None, "",
+                     "已确认", ai_vis, fp, now, clean_slot, supersedes_id),
+                )
+            else:
+                cur = conn.execute(
+                    "INSERT INTO customer_facts ("
+                    "company_id, customer_id, attach_to, contact_id, category, subject, "
+                    "content, source_type, source_ref, source_quote, status, ai_visible, "
+                    "fingerprint, confirmed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (company_id, customer_id, at, cid, cat, subj, cont, "manual", None, "",
+                     "已确认", ai_vis, fp, now),
+                )
+            new_id = int(cur.lastrowid)
 
-        cur = conn.execute(
-            "INSERT OR IGNORE INTO customer_facts ("
-            "company_id, customer_id, attach_to, contact_id, category, subject, "
-            "content, source_type, source_ref, source_quote, status, ai_visible, "
-            "fingerprint, confirmed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (company_id, customer_id, at, cid, cat, subj, cont, "manual", None, "",
-             "已确认", ai_vis, fp, now),
-        )
-        if cur.rowcount == 0:
-            conn.rollback()
-            raise ProfileConflictError("已有相同条目")
-        new_id = cur.lastrowid
+        # 带槽位交易条款手工保存为已确认时，同事务作废同槽旧已确认值并挂接 superseded_by
+        if cat == "交易条款" and clean_slot and has_slots:
+            conn.execute(
+                "UPDATE customer_facts SET status='已作废', superseded_by=?, updated_at=? "
+                "WHERE company_id=? AND customer_id=? AND slot=? "
+                "AND status='已确认' AND id<>?",
+                (new_id, now, company_id, customer_id, clean_slot, new_id),
+            )
         conn.commit()
         row = conn.execute(
             "SELECT * FROM customer_facts WHERE id=?", (new_id,)
         ).fetchone()
         return _fact_row(row)
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        raise ProfileConflictError("已有相同条目")
     except (ProfileConflictError, ProfileError, ProfileNotFoundError):
         raise
     except Exception:
@@ -729,6 +779,7 @@ def update_fact(
     cat = existing["category"]
     subj = existing["subject"]
     cont = existing["content"]
+    slot = str(existing.get("slot") or "").strip()
     at = existing["attach_to"]
     cid = existing["contact_id"]
     ai_vis = int(existing.get("ai_visible") or 0)
@@ -737,10 +788,20 @@ def update_fact(
         cat = _as_str(updates["category"], "category").strip()
         if cat not in FACT_CATEGORIES:
             raise ProfileError("分类无效")
+    if "slot" in updates and updates["slot"] is not None:
+        slot = _as_str(updates["slot"], "slot").strip()
+    # 交易条款槽位校验；若分类不是交易条款，强制清空槽位（P2-11）
+    if cat == "交易条款":
+        if slot and slot not in TRADE_TERM_SLOTS:
+            raise ProfileError("交易条款槽位无效")
+    else:
+        slot = ""
     if "subject" in updates and updates["subject"] is not None:
         subj = _as_str(updates["subject"], "subject").strip()
         if _ulen(subj) > _SUBJECT_MAX:
             raise ProfileError(f"对象最长 {_SUBJECT_MAX} 字")
+    if cat == "交易条款" and slot and not subj:
+        subj = TRADE_TERM_SLOTS[slot]
     if "content" in updates and updates["content"] is not None:
         cont = _as_str(updates["content"], "content").strip()
         if not cont:
@@ -776,28 +837,43 @@ def update_fact(
     conn = get_connection()
     try:
         begin_immediate(conn)
+        has_slots = _has_slot_columns(conn)
+        # v12 partial 索引下只检查同指纹活跃行，不再物理删除已作废历史行
         clash = conn.execute(
             "SELECT id, status FROM customer_facts "
-            "WHERE customer_id=? AND fingerprint=? AND id!=?",
-            (customer_id, fp, fact_id),
+            "WHERE company_id=? AND customer_id=? AND fingerprint=? AND id!=? "
+            "AND status NOT IN ('已作废', '已作废·过期')",
+            (company_id, customer_id, fp, fact_id),
         ).fetchone()
         if clash:
-            # 同指纹记录若已作废，清理该作废行以释放唯一索引，不阻塞正常修改
-            if clash["status"] == "已作废":
+            conn.rollback()
+            raise ProfileConflictError("已有相同条目")
+        if has_slots:
+            conn.execute(
+                "UPDATE customer_facts SET category=?, subject=?, content=?, slot=?, "
+                "attach_to=?, contact_id=?, ai_visible=?, fingerprint=?, updated_at=? "
+                "WHERE id=? AND company_id=? AND customer_id=?",
+                (cat, subj, cont, slot, at, cid, ai_vis, fp, now, fact_id, company_id, customer_id),
+            )
+            # 若该条当前为「已确认」且带交易条款槽位，作废同槽其他已确认旧值保持唯一生效
+            if existing.get("status") == "已确认" and cat == "交易条款" and slot:
                 conn.execute(
-                    "DELETE FROM customer_facts WHERE id=? AND company_id=? AND customer_id=?",
-                    (clash["id"], company_id, customer_id),
+                    "UPDATE customer_facts SET status='已作废', superseded_by=?, updated_at=? "
+                    "WHERE company_id=? AND customer_id=? AND slot=? "
+                    "AND status='已确认' AND id<>?",
+                    (fact_id, now, company_id, customer_id, slot, fact_id),
                 )
-            else:
-                conn.rollback()
-                raise ProfileConflictError("已有相同条目")
-        conn.execute(
-            "UPDATE customer_facts SET category=?, subject=?, content=?, "
-            "attach_to=?, contact_id=?, ai_visible=?, fingerprint=?, updated_at=? "
-            "WHERE id=? AND company_id=? AND customer_id=?",
-            (cat, subj, cont, at, cid, ai_vis, fp, now, fact_id, company_id, customer_id),
-        )
+        else:
+            conn.execute(
+                "UPDATE customer_facts SET category=?, subject=?, content=?, "
+                "attach_to=?, contact_id=?, ai_visible=?, fingerprint=?, updated_at=? "
+                "WHERE id=? AND company_id=? AND customer_id=?",
+                (cat, subj, cont, at, cid, ai_vis, fp, now, fact_id, company_id, customer_id),
+            )
         conn.commit()
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        raise ProfileConflictError("已有相同条目")
     except (ProfileConflictError, ProfileError):
         raise
     except Exception:
@@ -1367,7 +1443,7 @@ def _latest_order_terms_line(customer_id: int, *, company_id: int) -> str:
             "created_at, updated_at FROM orders "
             "WHERE company_id = ? AND customer_id = ? "
             "AND status NOT IN ('报价中', '已取消') "
-            "ORDER BY id DESC LIMIT 5",
+            "ORDER BY id DESC LIMIT 20",
             (company_id, customer_id),
         ).fetchall()
     except sqlite3.Error:
@@ -1508,45 +1584,45 @@ def briefing_profile_section(
         pass
 
     term_facts = [f for f in visible_facts if (f.get("category") or "") == "交易条款"]
+    order_terms_line = _latest_order_terms_line(customer_id, company_id=company_id)
     due_todo_lines = _due_window_todo_lines(customer_id, company_id=company_id, today=ref_today)
     pending_14d = _recent_pending_terms_count(customer_id, company_id=company_id, now=now)
 
-    # 纯旧数据客户（无交易条款事实、无窗口内待办、无 14 天内待确认）：保持旧格式逐字不变
-    if not term_facts and not due_todo_lines and pending_14d == 0:
+    # 纯旧数据客户（无交易条款事实、无成交条款、无窗口内待办、无 14 天内待确认）：保持旧格式并严守 800 硬顶
+    if not term_facts and not order_terms_line and not due_todo_lines and pending_14d == 0:
         lines: list[str] = []
-        total = 0
+        total = len(header)
         for f in visible_facts:
             cat = f.get("category") or ""
             subj = (f.get("subject") or "").strip()
             cont = (f.get("content") or "").strip()
             bit = f"- [{cat}] {subj + '：' if subj else ''}{cont}"
-            need = len(bit) + 1
-            if total + need > limit:
+            sep = 1 if lines else 0
+            if total + sep + len(bit) > limit:
                 break
             lines.append(bit)
-            total += need
+            total += sep + len(bit)
         if not lines:
             return ""
-        return "**客户画像（已确认）**：\n" + "\n".join(lines)
+        return header + "\n".join(lines)
 
-    # ── M5 扩展装配：整块含标题严守 800 字硬顶（P2-10），单条条款/禁忌超 80 字截断 ──
+    # ── M5 扩展装配：整块含标题严守 800 字硬顶；禁忌红线提权至首位，截断时给短提示 ──
     def _clip80(text: str) -> str:
         """单条事实内容超 80 字截断加省略号，防止单条撑爆预算。"""
         s = text.strip()
         return s if len(s) <= 80 else (s[:79] + "…")
 
     sec1_terms: list[str] = []
-    if term_facts:
-        order_terms_line = _latest_order_terms_line(customer_id, company_id=company_id)
-        if order_terms_line:
-            sec1_terms.append(order_terms_line)
-        for f in term_facts:
-            slot = str(f.get("slot") or "")
-            label = TRADE_TERM_SLOTS.get(slot) or (f.get("subject") or "交易条款").strip()
-            cont = _clip80(f.get("content") or "")
-            dt = str(f.get("confirmed_at") or f.get("source_at") or f.get("updated_at") or "")[:10]
-            dt_part = f"（{dt}）" if dt else ""
-            sec1_terms.append(f"- [客户要求·{label}] {cont}{dt_part}")
+    # P2-12：即使没有已确认条款事实，只要客户有已下单/成交订单条款也要展示
+    if order_terms_line:
+        sec1_terms.append(order_terms_line)
+    for f in term_facts:
+        slot = str(f.get("slot") or "")
+        label = TRADE_TERM_SLOTS.get(slot) or (f.get("subject") or "交易条款").strip()
+        cont = _clip80(f.get("content") or "")
+        dt = str(f.get("confirmed_at") or f.get("source_at") or f.get("updated_at") or "")[:10]
+        dt_part = f"（{dt}）" if dt else ""
+        sec1_terms.append(f"- [客户要求·{label}] {cont}{dt_part}")
 
     sec2_taboos: list[str] = []
     sec3_others: list[str] = []
@@ -1569,7 +1645,7 @@ def briefing_profile_section(
             f"请在回复末尾简短提一句「有 {pending_14d} 条条款变更待你确认」（不要展开内容）。"
         )
 
-    # 严格 800 字硬顶（含标题行）：按 ① → ② → ④ → ⑤ → ③ 顺序装入预算，最终展示顺序 ① → ② → ③ → ④ → ⑤
+    # 严格 800 字硬顶（含标题行）：禁忌红线优先装入，再装交易条款 → 待办 → 待确认 → 其他
     used = len(header)
 
     def _fit(items: list[str]) -> list[str]:
@@ -1582,13 +1658,21 @@ def briefing_profile_section(
                 used += sep + len(line)
         return kept
 
-    kept_terms = _fit(sec1_terms)
     kept_taboos = _fit(sec2_taboos)
+    kept_terms = _fit(sec1_terms)
     kept_todos = _fit(sec4_todos)
     kept_pending = _fit(sec5_pending)
     kept_others = _fit(sec3_others)
 
-    final_lines = kept_terms + kept_taboos + kept_others + kept_todos + kept_pending
+    final_lines = kept_taboos + kept_terms + kept_others + kept_todos + kept_pending
+    dropped_critical = (len(sec2_taboos) - len(kept_taboos)) + (len(sec1_terms) - len(kept_terms))
+    if dropped_critical > 0:
+        # 关键条目（禁忌/条款）因 800 字上限被截断时追加短提示，不静默消失
+        notice = f"- [提示] 另有 {dropped_critical} 条条款/禁忌因篇幅省略"
+        while final_lines and len(header) + len("\n".join(final_lines)) + 1 + len(notice) > limit:
+            final_lines.pop()
+        if len(header) + (len("\n".join(final_lines)) + 1 if final_lines else 0) + len(notice) <= limit:
+            final_lines.append(notice)
     if not final_lines:
         return ""
     return header + "\n".join(final_lines)
@@ -2052,57 +2136,22 @@ def ingest_ai_fact(
                     conn.commit()
                     return "duplicate"
 
-        # P1-2 方案 A：检查是否撞上历史已作废行的唯一指纹；撞上则原地复活，绝不静默丢弃
+        # 新 P2-2（v12 partial 唯一索引）：只对活跃行判重，重提已作废旧值直接插新行，完整保留历史链且绝不成环
         written_id: int | None = None
-        clash_row = conn.execute(
-            "SELECT id, status FROM customer_facts "
-            "WHERE customer_id = ? AND fingerprint = ?",
-            (customer_id, fp),
+        active_clash = conn.execute(
+            "SELECT id FROM customer_facts "
+            "WHERE company_id = ? AND customer_id = ? AND fingerprint = ? "
+            "AND status NOT IN ('已作废', '已作废·过期')",
+            (company_id, customer_id, fp),
         ).fetchone()
-        if clash_row is not None:
-            # 撞上的是未作废行：真重复，直接返回
-            if clash_row["status"] not in ("已作废", "已作废·过期"):
-                conn.commit()
-                return "duplicate"
-            # 撞上的是已作废/已作废·过期行（如换回旧条款或换新对话重提）：原地复活
-            revive_id = int(clash_row["id"])
-            if has_slots:
-                conn.execute(
-                    "UPDATE customer_facts SET "
-                    "company_id=?, category=?, subject=?, content=?, "
-                    "source_type=?, source_ref=?, source_quote=?, "
-                    "status=?, ai_visible=?, confirmed_at=?, "
-                    "slot=?, expires_at=?, supersedes=?, superseded_by=NULL, "
-                    "created_at=?, updated_at=? "
-                    "WHERE id=?",
-                    (
-                        company_id, cat, clean_subj, clean_cont,
-                        source_type, source_ref, clean_quote,
-                        init_status, init_ai_vis, init_confirmed_at,
-                        clean_slot, clean_exp, supersedes_id,
-                        now, now, revive_id,
-                    ),
-                )
-            else:
-                conn.execute(
-                    "UPDATE customer_facts SET "
-                    "company_id=?, category=?, subject=?, content=?, "
-                    "source_type=?, source_ref=?, source_quote=?, "
-                    "status=?, ai_visible=?, confirmed_at=?, "
-                    "created_at=?, updated_at=? "
-                    "WHERE id=?",
-                    (
-                        company_id, cat, clean_subj, clean_cont,
-                        source_type, source_ref, clean_quote,
-                        init_status, init_ai_vis, init_confirmed_at,
-                        now, now, revive_id,
-                    ),
-                )
-            written_id = revive_id
-        else:
+        if active_clash is not None:
+            conn.commit()
+            return "duplicate"
+
+        try:
             if has_slots:
                 cur = conn.execute(
-                    "INSERT OR IGNORE INTO customer_facts ("
+                    "INSERT INTO customer_facts ("
                     "company_id, customer_id, attach_to, contact_id, category, subject, "
                     "content, source_type, source_ref, source_quote, status, ai_visible, "
                     "fingerprint, confirmed_at, slot, expires_at, supersedes) "
@@ -2115,7 +2164,7 @@ def ingest_ai_fact(
                 )
             else:
                 cur = conn.execute(
-                    "INSERT OR IGNORE INTO customer_facts ("
+                    "INSERT INTO customer_facts ("
                     "company_id, customer_id, attach_to, contact_id, category, subject, "
                     "content, source_type, source_ref, source_quote, status, ai_visible, "
                     "fingerprint, confirmed_at) "
@@ -2128,6 +2177,50 @@ def ingest_ai_fact(
                 )
             if cur.rowcount > 0:
                 written_id = int(cur.lastrowid)
+        except sqlite3.IntegrityError:
+            # 极旧库尚未跑 v12（仍持旧全表唯一索引）：兜底原地复活同公司已作废行并重置附件归属
+            legacy_clash = conn.execute(
+                "SELECT id, status FROM customer_facts "
+                "WHERE company_id = ? AND customer_id = ? AND fingerprint = ?",
+                (company_id, customer_id, fp),
+            ).fetchone()
+            if legacy_clash is None or legacy_clash["status"] not in ("已作废", "已作废·过期"):
+                conn.commit()
+                return "duplicate"
+            revive_id = int(legacy_clash["id"])
+            if has_slots:
+                conn.execute(
+                    "UPDATE customer_facts SET "
+                    "attach_to='none', contact_id=NULL, category=?, subject=?, content=?, "
+                    "source_type=?, source_ref=?, source_quote=?, "
+                    "status=?, ai_visible=?, confirmed_at=?, "
+                    "slot=?, expires_at=?, supersedes=?, superseded_by=NULL, "
+                    "created_at=?, updated_at=? "
+                    "WHERE id=? AND company_id=?",
+                    (
+                        cat, clean_subj, clean_cont,
+                        source_type, source_ref, clean_quote,
+                        init_status, init_ai_vis, init_confirmed_at,
+                        clean_slot, clean_exp, supersedes_id,
+                        now, now, revive_id, company_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    "UPDATE customer_facts SET "
+                    "attach_to='none', contact_id=NULL, category=?, subject=?, content=?, "
+                    "source_type=?, source_ref=?, source_quote=?, "
+                    "status=?, ai_visible=?, confirmed_at=?, "
+                    "created_at=?, updated_at=? "
+                    "WHERE id=? AND company_id=?",
+                    (
+                        cat, clean_subj, clean_cont,
+                        source_type, source_ref, clean_quote,
+                        init_status, init_ai_vis, init_confirmed_at,
+                        now, now, revive_id, company_id,
+                    ),
+                )
+            written_id = revive_id
 
         # 确认新条插入或复活成功后，再作废同槽其余旧待确认项（杜绝队列被清空）
         if written_id is not None and cat == "交易条款" and has_slots:

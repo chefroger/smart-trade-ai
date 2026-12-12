@@ -410,3 +410,65 @@ class TestWatermarkResilienceAndDoctor:
         assert data["todo_alert_count"] == 3
         assert titles == ["逾期待办", "今天待办", "明天待办"]
         assert [t["urgency"] for t in data["todo_alerts"]] == ["overdue", "today", "tomorrow"]
+
+
+class TestReviewHardening:
+    """复审尾项回归：单标点/单字 quote 守卫、数字日期正则收紧、catch_up 水位失败止损。"""
+
+    def test_numeric_date_regex_avoids_spec_and_battery_false_positives(self):
+        """P3-12/P3-2：规格/数量/电池型号不误命中 time，真实日期仍正常命中。"""
+        for non_date in ("交期1-2天", "3/4英寸接头", "规格 10-20mm", "需要5号电池两节"):
+            hit, cats = memory_curation.prefilter(non_date)
+            assert "time" not in cats, f"{non_date} 不应误命中 time"
+
+        for real_date in ("12月20号前出货", "2026-12-20 确认", "12/20前回复", "20号前寄样"):
+            hit, cats = memory_curation.prefilter(real_date)
+            assert hit is True and "time" in cats, f"{real_date} 应命中 time"
+
+    async def test_single_punctuation_or_char_quote_blocked_everywhere(self, tmp_path, monkeypatch):
+        """P2-6/P3-7：单标点「。」或单字「好」无法绕过 commitments/completions/facts 原话守卫。"""
+        cid, cust_a, _ = _setup_isolated_db(monkeypatch, tmp_path)
+        t_ai = todo.create_todo(
+            cid, title="发报价单", due_date="2026-12-15", customer_id=cust_a, source="ai",
+        )
+        conv_id = _insert_conv(cid, "好的，明天再说。", customer_id=cust_a)
+
+        async def bad_quote_llm(messages, company_id):
+            return json.dumps({
+                "commitments": [{"title": "编造承诺", "due_date": "2026-12-12", "quote": "。"}],
+                "completions": [{"todo_id": t_ai["id"], "quote": "好"}],
+                "facts": [{
+                    "category": "禁忌", "slot": "", "subject": "编造禁忌",
+                    "content": "不要发邮件", "quote": "。",
+                }],
+            }, ensure_ascii=False)
+
+        res = await memory_curation.curate_turn(
+            cid, conv_id, llm_caller=bad_quote_llm, today=date(2026, 12, 11)
+        )
+        assert res["created_todos"] == 0
+        assert res["completed_ai"] == 0
+        assert res["created_facts"] == 0
+
+    async def test_catch_up_stops_if_watermark_fails_to_advance(self, tmp_path, monkeypatch):
+        """P2-7/P3-3：水位推进静默失败时立即止损退出，绝不重复调 LLM 多批。"""
+        cid, cust_a, _ = _setup_isolated_db(monkeypatch, tmp_path)
+        memory_curation.advance_watermark(cid, 0)
+        _insert_conv(cid, "明天前发报价A", customer_id=cust_a)
+        _insert_conv(cid, "明天前发报价B", customer_id=cust_a)
+        _insert_conv(cid, "明天前发报价C", customer_id=cust_a)
+
+        llm_calls = {"n": 0}
+
+        async def counting_llm(messages, company_id):
+            llm_calls["n"] += 1
+            return '{"commitments":[],"completions":[]}'
+
+        # 模拟 advance_watermark 静默失败（不改库）
+        monkeypatch.setattr(memory_curation, "advance_watermark", lambda *_a, **_kw: None)
+
+        res = await memory_curation.catch_up_company(
+            cid, limit=2, max_batches=5, llm_caller=counting_llm, today=date(2026, 12, 11)
+        )
+        assert res["processed"] == 2
+        assert llm_calls["n"] == 2

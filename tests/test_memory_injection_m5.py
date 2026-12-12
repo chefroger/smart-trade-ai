@@ -140,13 +140,13 @@ class TestM5ReadTimeInjection:
         assert "客户要求·付款方式" in out
         assert "100% L/C" in out
 
-        # 严格顺序：① 交易条款 < ② 禁忌 < ③ 喜好 < ④ 待办 < ⑤ 待确认提醒
-        pos_term = out.index("客户要求·付款方式")
+        # 严格顺序：禁忌红线提权首位 < 交易条款 < 喜好 < 待办 < 待确认提醒（新 P2-3）
         pos_taboo = out.index("外箱禁印中文")
+        pos_term = out.index("客户要求·付款方式")
         pos_pref = out.index("周一上午回邮件")
         pos_todo = out.index("发更新后PI")
         pos_pending = out.index("有 1 条条款变更待你确认")
-        assert pos_term < pos_taboo < pos_pref < pos_todo < pos_pending
+        assert pos_taboo < pos_term < pos_pref < pos_todo < pos_pending
 
         # 待办窗口：逾期/今天/明天都在；无期限、下周与别家客户都不在（P2-9）
         assert "确认船期" in out
@@ -217,3 +217,36 @@ class TestM5ReadTimeInjection:
         out = profile.briefing_profile_section(cust_a, company_id=cid, today="2026-12-12")
         assert len(out) <= 800
         assert "…" in out
+        # 新 P2-3：禁忌红线提权首位，绝不被 9 槽超长交易条款挤掉，且截断时出现省略提示
+        assert "禁忌0-" in out
+        assert "因篇幅省略" in out
+
+    def test_legacy_path_respects_800_char_hard_cap(self, tmp_path, monkeypatch):
+        """P3-1：无交易条款/待办的纯旧数据客户（legacy 路径），含标题总长也严格 <= 800 字。"""
+        cid, cust_a, _ = _setup_db(monkeypatch, tmp_path)
+        for idx in range(5):
+            profile.create_fact_manual(
+                cust_a, company_id=cid, category="喜好",
+                subject=f"偏好{idx}", content="详细说明" * 45,
+            )
+        out = profile.briefing_profile_section(cust_a, company_id=cid, today="2026-12-12")
+        assert out.startswith("**客户画像（已确认）**：\n")
+        assert len(out) <= 800
+
+    def test_order_terms_shown_even_without_term_facts(self, tmp_path, monkeypatch):
+        """P2-12：即使客户没有已确认的交易条款事实，只要有已下单订单仍应展示成交条款行。"""
+        cid, cust_a, _ = _setup_db(monkeypatch, tmp_path)
+        conn = database.get_connection()
+        try:
+            conn.execute(
+                "INSERT INTO orders "
+                "(company_id, customer_id, order_no, product_name, status, payment_terms, incoterm, created_at) "
+                "VALUES (?, ?, 'PO-ONLY-01', 'LED Lamp', '已下单', '50% T/T', 'FOB Ningbo', '2026-12-01 09:00:00')",
+                (cid, cust_a),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        out = profile.briefing_profile_section(cust_a, company_id=cid, today="2026-12-12")
+        assert "成交条款（PO-ONLY-01，2026-12-01）" in out
+        assert "50% T/T" in out

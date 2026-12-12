@@ -10,14 +10,14 @@ test('删除 P2-2: 侧滑详情面板与画像页均有删除客户按钮，且�
     assert.ok(custSrc.includes('id="detail-delete-customer"'), '侧滑详情面板应含删除客户按钮');
     assert.ok(custSrc.includes('id="profile-delete-customer"'), '画像页顶栏应含删除客户按钮');
     const fnIdx = custSrc.indexOf('function openDeleteCustomerModal');
-    const fnBody = custSrc.slice(fnIdx, fnIdx + 3000);
+    const fnBody = custSrc.slice(fnIdx, fnIdx + 4000);
     assert.ok(fnBody.includes("if ($('customer-detail-panel')) closeCustomerDetail();"), '删除成功后应关闭侧滑面板');
 });
 
-test('删除 P2-3: 客户删除确认弹窗列出完整级联范围与订单数', () => {
+test('删除 P2-3: 客户删除确认弹窗列出完整级联范围与订单数/联系人数', () => {
     const fnIdx = custSrc.indexOf('function openDeleteCustomerModal');
-    const fnBody = custSrc.slice(fnIdx, fnIdx + 1600);
-    for (const kw of ['订单', '联系人', '询盘', '画像事实', '文档库关联', 'order_count']) {
+    const fnBody = custSrc.slice(fnIdx, fnIdx + 2400);
+    for (const kw of ['订单', '联系人', '询盘', '画像事实', '文档库关联', 'total_order_count', 'contact_count']) {
         assert.ok(fnBody.includes(kw), '客户删除确认弹窗应包含：' + kw);
     }
 });

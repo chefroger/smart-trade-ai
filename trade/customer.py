@@ -396,6 +396,16 @@ def _attach_list_aggregates(
     ).fetchall():
         order_rows.setdefault(int(r["customer_id"]), []).append(r)
 
+    # P2-4（C3 计数）：统计全部订单数（含报价中与已取消），供删除二次确认准确展示级联影响
+    total_order_counts: dict[int, int] = {
+        int(r["customer_id"]): int(r["total_count"] or 0)
+        for r in conn.execute(
+            "SELECT customer_id, COUNT(*) AS total_count "
+            "FROM orders WHERE company_id = ? GROUP BY customer_id",
+            (company_id,),
+        ).fetchall()
+    }
+
     last_talk = {
         int(r["customer_id"]): r["last_talk_at"]
         for r in conn.execute(
@@ -472,14 +482,19 @@ def _attach_list_aggregates(
             contact_at = talk_at if _ts_key(talk_at) >= _ts_key(email_at) else email_at
         else:
             contact_at = talk_at or email_at
+        extras = extra_by_cust.get(cid, [])
+        # P2-4（C3 计数）：总联系人数 = contacts 表行数 + 主联系人（若存在且非空）
+        has_primary = bool(str(c.get("contact") or "").strip())
         c["order_count"] = count
+        c["total_order_count"] = total_order_counts.get(cid, count)
+        c["contact_count"] = len(extras) + (1 if has_primary else 0)
         c["order_total_amount"] = total
         c["order_total_currency"] = currency
         c["order_totals_by_currency"] = by_cur
         c["last_talk_at"] = talk_at
         c["last_email_at"] = email_at
         c["last_contact_at"] = contact_at
-        c["extra_contacts"] = extra_by_cust.get(cid, [])
+        c["extra_contacts"] = extras
         c["libraries"] = libs_by_cust.get(cid, [])
 
 

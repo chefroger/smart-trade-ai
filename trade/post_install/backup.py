@@ -366,6 +366,7 @@ def restore_trade(backup_file: str = "") -> str:
     missing: list[str] = []
 
     # companies/ 与 prompts/ 在 ~/.trade 下；memories/ 与 skills/ 在 ~/.hermes 下
+    # P2-1：目录拷贝任何 OSError/shutil.Error 都走 _abort_restore，避免临时目录残留与服务停死
     for rel, dst_root, label in (
         ("companies", trade_home, "companies"),
         ("prompts", trade_home, "prompts"),
@@ -377,8 +378,11 @@ def restore_trade(backup_file: str = "") -> str:
             missing.append(label)
             continue
         dst_dir = dst_root / rel
-        dst_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(str(src_dir), str(dst_dir), dirs_exist_ok=True)
+        try:
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(str(src_dir), str(dst_dir), dirs_exist_ok=True)
+        except (OSError, shutil.Error) as e:
+            return _abort_restore(f"数据目录还原失败（{label}）: {e}")
         restored.append(label)
 
     # 还原公司级物理隔离记忆目录（.trade/{slug}/memories/）
@@ -387,15 +391,18 @@ def restore_trade(backup_file: str = "") -> str:
     }
     restored_co_mem = False
     if root.is_dir():
-        for sub in root.iterdir():
-            if not sub.is_dir() or sub.is_symlink() or sub.name in _reserved_restore:
-                continue
-            src_co_mem = sub / "memories"
-            if src_co_mem.is_dir() and not src_co_mem.is_symlink():
-                dst_co_mem = trade_home / sub.name / "memories"
-                dst_co_mem.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(str(src_co_mem), str(dst_co_mem), dirs_exist_ok=True)
-                restored_co_mem = True
+        try:
+            for sub in root.iterdir():
+                if not sub.is_dir() or sub.is_symlink() or sub.name in _reserved_restore:
+                    continue
+                src_co_mem = sub / "memories"
+                if src_co_mem.is_dir() and not src_co_mem.is_symlink():
+                    dst_co_mem = trade_home / sub.name / "memories"
+                    dst_co_mem.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(str(src_co_mem), str(dst_co_mem), dirs_exist_ok=True)
+                    restored_co_mem = True
+        except (OSError, shutil.Error) as e:
+            return _abort_restore(f"公司记忆目录还原失败: {e}")
     if restored_co_mem:
         restored.append("company_memories")
 

@@ -2606,6 +2606,12 @@ html[data-theme="dark"] #license-bar {
     border: 1px solid var(--frame-line) !important; border-radius: 0 !important;
 }
 html[data-theme="dark"] #license-bar a { color: var(--machine-y) !important; }
+/* 深色模式下覆盖 api.js 的浅色内联 code 底色，保证请求码对比度 ≥ 10:1（P2-5） */
+html[data-theme="dark"] #license-bar code {
+    background: rgba(245, 197, 24, .14) !important;
+    color: #F8FAFC !important;
+    border: 1px solid rgba(245, 197, 24, .35);
+}
 html[data-theme="dark"] .nav-item:hover { background: rgba(226, 230, 233, .05) !important; }
 html[data-theme="dark"] .nav-item.active {
     background: rgba(245, 197, 24, .07) !important; color: #FFFFFF !important;

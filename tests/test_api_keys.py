@@ -197,3 +197,54 @@ def test_provider_config_error_is_subclass_and_not_retried():
         encoding="utf-8"
     )
     assert chat_src.count("isinstance(e, ProviderConfigError)") >= 2
+
+
+def test_save_api_keys_verification_modes(monkeypatch, tmp_path):
+    """P2-2：保存复核不再默认 effective=True；区分只存 Tavily、认证失败、网络未验证与探测通过。"""
+    from trade import helpers
+    from trade.api import api_keys
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    client = _build_client()
+
+    # 1) 只存 Tavily Key：saved_scope=tavily_only，不假报 LLM effective=True
+    r_tv = client.post("/api/trade/api-keys", json={"tavily_api_key": "tvly-only-9999"})
+    assert r_tv.status_code == 200
+    d_tv = r_tv.json()
+    assert d_tv["saved_scope"] == "tavily_only"
+    assert d_tv["effective"] is False
+
+    # 2) 存 DeepSeek Key 但远端返回 401/403 认证失败：effective=False 且给出明确警告
+    monkeypatch.setattr(helpers, "check_provider", lambda: None)
+    monkeypatch.setattr(
+        api_keys, "_probe_deepseek_key",
+        lambda _k, **_kw: ("auth_failed", "DeepSeek API Key 校验失败（认证被拒绝，请检查是否输错或已过期）。"),
+    )
+    r_bad = client.post("/api/trade/api-keys", json={"deepseek_api_key": "sk-typo-wrong-1111"})
+    assert r_bad.status_code == 200
+    d_bad = r_bad.json()
+    assert d_bad["effective"] is False
+    assert d_bad["verification_status"] == "auth_failed"
+    assert any("校验失败" in w for w in d_bad["warnings"])
+
+    # 3) 存 DeepSeek Key 但网络超时未验证：effective=False 且提示稍后发消息确认
+    monkeypatch.setattr(
+        api_keys, "_probe_deepseek_key",
+        lambda _k, **_kw: ("unverified", "DeepSeek API Key 已保存，但当前无法联网校验（网络不通或超时），请稍后发消息确认。"),
+    )
+    r_net = client.post("/api/trade/api-keys", json={"deepseek_api_key": "sk-net-timeout-2222"})
+    assert r_net.status_code == 200
+    d_net = r_net.json()
+    assert d_net["effective"] is False
+    assert d_net["verification_status"] == "unverified"
+
+    # 4) 探测通过：effective=True 且无警告
+    monkeypatch.setattr(api_keys, "_probe_deepseek_key", lambda _k, **_kw: ("ok", ""))
+    r_ok = client.post("/api/trade/api-keys", json={"deepseek_api_key": "sk-valid-key-3333"})
+    assert r_ok.status_code == 200
+    d_ok = r_ok.json()
+    assert d_ok["effective"] is True
+    assert d_ok["verification_status"] == "ok"
+    assert d_ok["warnings"] == []

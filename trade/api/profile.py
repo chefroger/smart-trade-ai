@@ -19,6 +19,7 @@ class LooseBody(BaseModel):
     category: Any = None
     subject: Any = None
     content: Any = None
+    slot: Any = None
     attach_to: Any = None
     contact_id: Any = None
     ai_visible: Any = None
@@ -133,6 +134,7 @@ def post_fact(
             category=body.category,
             content=body.content,
             subject=body.subject or "",
+            slot=body.slot or "",
             attach_to=body.attach_to or "none",
             contact_id=body.contact_id,
         )

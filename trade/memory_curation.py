@@ -81,9 +81,31 @@ def load_keywords(*, custom_path: Path | None = None) -> dict[str, list[str]]:
     return merged
 
 
-# P3-12：数字日期正则（覆盖「12月20号」「12/20」「20号前」等，补齐粗筛召回洞）
-_NUMERIC_DATE_RE = re.compile(r"(?:\d{1,2}\s*[月/-]\s*\d{1,2}\s*[号日]?|\d{1,2}\s*[号日])")
+# P3-12：数字日期正则（覆盖「12月20号」「2026-12-20」「12/20前」「20号前」，排除规格/数量/电池型号误命中）
+_NUMERIC_DATE_RE = re.compile(
+    r"(?:"
+    r"(?:1[0-2]|0?[1-9])\s*月\s*(?:3[01]|[12]\d|0?[1-9])\s*[号日]?"
+    r"|20\d{2}\s*[-/]\s*(?:1[0-2]|0?[1-9])\s*[-/]\s*(?:3[01]|[12]\d|0?[1-9])(?![0-9a-zA-Z])"
+    r"|(?<![0-9a-zA-Z])(?:1[0-2]|0?[1-9])\s*[/-]\s*(?:3[01]|[12]\d|0?[1-9])"
+    r"(?=\s*(?:前|之前|以前|左右|截止|发|寄|给|到|回复|出货|交付|确认|$|[，。！？,.!?]))"
+    r"|(?<![0-9a-zA-Z])(?:3[01]|[12]\d|0?[1-9])\s*[号日]"
+    r"(?!(?:电池|钢|铁|线|孔|槽|件|品|机|车|船|柜|箱|包|袋|瓶|盒|罐))"
+    r")"
+)
 _ASCII_WORD_RE = re.compile(r"^[a-z0-9/_ -]+$")
+# P2-6/P3-7：原话守卫有效字符统计（至少 2 个中文/字母/数字，防单标点/单字绕过）
+_QUOTE_MEANINGFUL_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
+
+
+def _is_valid_source_quote(quote: str, norm_query: str, norm_fn: Callable[[str], str]) -> bool:
+    """校验 LLM 摘录的 quote 是否满足原话守卫：非空、至少 2 个有效字符、且为业务员原话子串。"""
+    if not quote or not norm_query:
+        return False
+    # 排除纯标点或单字（如 "。" / "," / "好"）绕过子串守卫
+    if len(_QUOTE_MEANINGFUL_RE.findall(quote)) < 2:
+        return False
+    nq = norm_fn(quote)
+    return bool(nq) and nq in norm_query
 
 
 def _keyword_matches(word: str, text: str) -> bool:
@@ -529,8 +551,9 @@ async def curate_turn(
 
     任何 LLM 异常、超时、乱码都捕获记录日志、累加失败指标，并照常推进水位，不堵塞后续轮次。
     """
-    conn = get_connection()
+    conn = None
     try:
+        conn = get_connection()
         conv = conn.execute(
             "SELECT id, company_id, customer_id, query, response, context, created_at "
             "FROM conversations WHERE id = ? AND company_id = ?",
@@ -557,7 +580,8 @@ async def curate_turn(
         advance_watermark(company_id, conversation_id)
         return {"status": "db_error", "created_todos": 0, "completed_ai": 0, "hinted_manual": 0}
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
     # OSINT 独立背调对话不参与日常记忆整理
     if (conv_dict.get("context") or "").strip().lower() == "osint":
@@ -645,8 +669,8 @@ async def curate_turn(
                 title = str(item.get("title") or "").strip()[:200]
                 due_date = _valid_iso_date(item.get("due_date"))
                 quote = str(item.get("quote") or "").strip()[:300]
-                # 必须同时具备明确标题、合法具体日期，且 quote 必须是业务员原话子串（P2-6）
-                if not title or not due_date or not quote or _profile_norm(quote) not in norm_query:
+                # 必须同时具备明确标题、合法具体日期，且 quote 通过原话守卫（至少 2 有效字符且为 query 子串）
+                if not title or not due_date or not _is_valid_source_quote(quote, norm_query, _profile_norm):
                     continue
                 fp = make_suppression_fingerprint(company_id, conversation_id, quote)
                 # 已屏蔽（用户删过同对话此条）或同指纹已存在则跳过
@@ -699,8 +723,8 @@ async def curate_turn(
                 if not target:
                     continue
                 quote = str(item.get("quote") or "").strip()[:300]
-                # 硬守卫：完成信号的原话也必须是业务员 query 的子串（P2-6）
-                if not quote or _profile_norm(quote) not in norm_query:
+                # 硬守卫：完成信号的原话也必须通过原话守卫（P2-6/P3-7）
+                if not _is_valid_source_quote(quote, norm_query, _profile_norm):
                     continue
                 extra = _load_extra_dict(target.get("extra1"))
                 if target.get("source") == "ai":
@@ -744,8 +768,8 @@ async def curate_turn(
             if not isinstance(item, dict):
                 continue
             quote = str(item.get("quote") or "").strip()
-            # 硬守卫：原话必须是业务员 query 的子串，杜绝把 AI 回复的假设性建议写进事实
-            if not quote or _profile_norm(quote) not in norm_query:
+            # 硬守卫：原话必须通过原话守卫，杜绝单标点绕过或把 AI 回复写进事实
+            if not _is_valid_source_quote(quote, norm_query, _profile_norm):
                 continue
             outcome = ingest_ai_fact(
                 company_id=company_id,
@@ -797,8 +821,9 @@ async def catch_up_company(
         cur_mark = get_watermark(company_id)
         if cur_mark is None:
             break
-        conn = get_connection()
+        conn = None
         try:
+            conn = get_connection()
             rows = conn.execute(
                 "SELECT id FROM conversations "
                 "WHERE company_id = ? AND id > ? "
@@ -809,7 +834,8 @@ async def catch_up_company(
         except sqlite3.Error:
             break
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
 
         if not conv_ids:
             break
@@ -832,6 +858,15 @@ async def catch_up_company(
 
         # 本批不足 batch_size 说明已追平，退出循环
         if len(conv_ids) < batch_size:
+            break
+
+        # 若水位推进静默失败（本批处理后水位未前进），立即止损退出，防止同一批重复调用 LLM
+        after_mark = get_watermark(company_id)
+        if after_mark is None or after_mark <= cur_mark:
+            _log.warning(
+                "memory_curation 补跑水位未推进 company=%s before=%s after=%s，终止本轮补跑",
+                company_id, cur_mark, after_mark,
+            )
             break
 
     return {"processed": processed, "errors": errors}

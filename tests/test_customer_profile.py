@@ -632,6 +632,7 @@ class TestApiValidation:
         assert r.json()["detail"]
 
     def test_voided_manual_fact_resurrects(self, company_id, customer_id, test_db):
+        """v12 partial 唯一索引下：作废后手工重录同内容不再原地覆盖旧行，而是插入新已确认行保留历史。"""
         from trade import profile as p
 
         first = p.create_fact_manual(
@@ -641,8 +642,10 @@ class TestApiValidation:
         again = p.create_fact_manual(
             customer_id, company_id=company_id, category="喜好", content="喜欢足球",
         )
-        assert again["id"] == first["id"]
+        assert again["id"] != first["id"]
         assert again["status"] == "已确认"
+        old = p.get_fact(first["id"], customer_id=customer_id, company_id=company_id)
+        assert old is not None and old["status"] == "已作废"
 
     def test_concurrent_same_fingerprint_one_row(self, company_id, customer_id, test_db):
         from trade import profile as p
