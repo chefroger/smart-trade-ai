@@ -1063,3 +1063,90 @@ def handle_classify_urls(args: dict[str, Any], **_kw) -> str:
     except Exception as exc:  # noqa: BLE001
         _log.exception("handle_classify_urls failed")
         return _err(f"网址分类失败：{exc}")
+
+
+# ==============================================================================
+# M8（L3）：客户历史业务结论检索工具（只读，仅 TRADE_HOST=1 注册）
+# ==============================================================================
+
+CUSTOMER_DECISIONS_SEARCH_SCHEMA = _schema(
+    "customer_decisions_search",
+    (
+        "Search confirmed historical business decisions for a customer "
+        "(e.g. agreed discounts, lead time commitments, sample approvals, claim resolutions). "
+        "Supports Chinese substring matching via query."
+    ),
+    {
+        "customer_id": {
+            "type": "integer",
+            "description": "Target customer ID (preferred when known).",
+        },
+        "customer_name": _str(
+            "Optional customer name substring when customer_id is not provided."
+        ),
+        "query": _str(
+            "Optional keyword to filter decision summaries or quotes (e.g. '折扣', '交期', '样品')."
+        ),
+        "limit": {
+            "type": "integer",
+            "description": "Maximum number of decisions to return (default 10, max 30).",
+        },
+    },
+)
+
+
+def handle_customer_decisions_search(args: dict[str, Any], **_kw) -> str:
+    """M8：按客户和可选关键词检索历史业务结论（只读，带公司隔离）。"""
+    company_id, err = _bound_company()
+    if err:
+        return err
+    raw_cid = args.get("customer_id")
+    cust_name = str(args.get("customer_name") or "").strip()
+    query = str(args.get("query") or "").strip()
+    try:
+        lim = max(1, min(int(args.get("limit") or 10), 30))
+    except (TypeError, ValueError):
+        lim = 10
+
+    cust_id: int | None = None
+    if raw_cid is not None:
+        try:
+            cust_id = int(raw_cid)
+        except (TypeError, ValueError):
+            return _err("customer_id must be an integer")
+
+    try:
+        from trade import database as db_mod
+        from trade import decisions as decisions_mod
+
+        conn = db_mod.get_connection()
+        try:
+            if cust_id is None:
+                if not cust_name:
+                    return _err("customer_id or customer_name is required")
+                like_pat = f"%{decisions_mod._escape_like(cust_name)}%"
+                row = conn.execute(
+                    "SELECT id FROM customers WHERE company_id = ? AND name LIKE ? ESCAPE '\\' "
+                    "ORDER BY id ASC LIMIT 1",
+                    (company_id, like_pat),
+                ).fetchone()
+                if not row:
+                    return _json({"customer_id": None, "count": 0, "items": [], "note": "未找到匹配客户"})
+                cust_id = int(row["id"])
+            else:
+                row = conn.execute(
+                    "SELECT id FROM customers WHERE id = ? AND company_id = ?",
+                    (cust_id, company_id),
+                ).fetchone()
+                if not row:
+                    return _err("客户不存在或不属于当前公司")
+        finally:
+            conn.close()
+
+        items = decisions_mod.list_decisions(
+            cust_id, company_id=company_id, query=query, status="生效", limit=lim,
+        )
+        return _json({"customer_id": cust_id, "count": len(items), "items": items})
+    except Exception as exc:  # noqa: BLE001
+        _log.exception("handle_customer_decisions_search failed")
+        return _err(f"历史结论检索失败：{exc}")

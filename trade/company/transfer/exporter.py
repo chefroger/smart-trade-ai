@@ -365,6 +365,15 @@ def export_company(company_id: int, dest_zip: Path | None = None,
                     "AND direction != '客户索要'",
                     (company_id,),
                 ),
+                # M8（L3）历史结论摘要：排除家庭称谓，缺表时导出空列表
+                "memory_decisions": [
+                    row for row in _safe_table_rows(
+                        conn,
+                        "SELECT * FROM memory_decisions WHERE company_id = ?",
+                        (company_id,),
+                    )
+                    if not _row_has_family_terms(row)
+                ],
                 # 询盘实体（N4）；缺表时空列表
                 "inquiries": _safe_table_rows(
                     conn,

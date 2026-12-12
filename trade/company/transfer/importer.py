@@ -633,7 +633,7 @@ def import_company(zip_path: Path, *, target_company_id: int | None = None,
                 "conversations", "orders", "order_items", "order_libraries",
                 "order_events",
                 "usage_ledger", "doc_extractions", "contacts",
-                "customer_facts", "customer_gifts", "inquiries", "visit_plans",
+                "customer_facts", "customer_gifts", "memory_decisions", "inquiries", "visit_plans",
                 "suppliers", "supplier_contacts", "supplier_products", "supplier_quotes",
                 "rfqs", "rfq_responses",
                 "purchase_orders", "consolidations", "consolidation_items",
@@ -957,6 +957,63 @@ def import_company(zip_path: Path, *, target_company_id: int | None = None,
         report["tables"]["customer_facts"] = {
             "inserted": facts_inserted, "skipped": facts_skipped,
             "contact_unmapped": contact_unmapped,
+        }
+
+        # M8（L3）历史结论摘要导入：重映射 customer_id / source_ref，并用预加载桶消费式去重防重复 merge 翻倍
+        dec_inserted = dec_skipped = 0
+        if _table_exists(conn, "memory_decisions"):
+            existing_dec_buckets: dict[tuple, list[int]] = {}
+            for er in conn.execute(
+                "SELECT id, customer_id, fingerprint, summary, status, COALESCE(created_at, '') AS ca "
+                "FROM memory_decisions WHERE company_id = ? ORDER BY id ASC",
+                (target_id,),
+            ).fetchall():
+                er_fp = str(er["fingerprint"] or "")
+                er_st = str(er["status"] or "")
+                if er_st != "已作废" and er_fp:
+                    dkey: tuple = ("active", int(er["customer_id"]), er_fp)
+                elif er_fp:
+                    dkey = ("void_fp", int(er["customer_id"]), er_fp, er_st, str(er["ca"] or ""))
+                else:
+                    dkey = ("void_nat", int(er["customer_id"]), str(er["summary"] or ""), er_st, str(er["ca"] or ""))
+                existing_dec_buckets.setdefault(dkey, []).append(int(er["id"]))
+
+            for row in source_tables.get("memory_decisions") or []:
+                mapped_cust = customer_map.get(row.get("customer_id"))
+                if not mapped_cust:
+                    dec_skipped += 1
+                    continue
+                new_row = _without_id(dict(row))
+                new_row["company_id"] = target_id
+                new_row["customer_id"] = mapped_cust
+                new_row["source_ref"] = _remap_source_ref(row)
+                d_st = str(new_row.get("status") or "生效")
+                d_fp = str(new_row.get("fingerprint") or "")
+                if d_st != "已作废" and d_fp:
+                    dkey = ("active", int(mapped_cust), d_fp)
+                elif d_fp:
+                    dkey = ("void_fp", int(mapped_cust), d_fp, d_st, str(new_row.get("created_at") or ""))
+                else:
+                    dkey = ("void_nat", int(mapped_cust), str(new_row.get("summary") or ""), d_st, str(new_row.get("created_at") or ""))
+                bucket = existing_dec_buckets.get(dkey)
+                if bucket:
+                    bucket.pop(0)
+                    dec_skipped += 1
+                    continue
+                before = conn.total_changes
+                try:
+                    _insert(conn, "memory_decisions", new_row, or_ignore=True)
+                except Exception:
+                    dec_skipped += 1
+                    continue
+                if conn.total_changes > before:
+                    dec_inserted += 1
+                else:
+                    dec_skipped += 1
+        else:
+            dec_skipped = len(source_tables.get("memory_decisions") or [])
+        report["tables"]["memory_decisions"] = {
+            "inserted": dec_inserted, "skipped": dec_skipped,
         }
 
         gifts_inserted = gifts_skipped = 0

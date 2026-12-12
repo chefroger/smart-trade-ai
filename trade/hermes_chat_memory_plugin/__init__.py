@@ -31,6 +31,7 @@ from trade.hermes_chat_memory_plugin.soft_budget import (
 from trade.hermes_chat_memory_plugin.tools import (
     CHAT_MEMORY_LIST_SCHEMA,
     CLASSIFY_URLS_SCHEMA,
+    CUSTOMER_DECISIONS_SEARCH_SCHEMA,
     OSINT_FACT_LIST_SCHEMA,
     OSINT_FACT_SAVE_SCHEMA,
     OSINT_JOB_RESULT_SCHEMA,
@@ -42,6 +43,7 @@ from trade.hermes_chat_memory_plugin.tools import (
     SUPPLIER_QUOTE_SEARCH_SCHEMA,
     handle_chat_memory_list,
     handle_classify_urls,
+    handle_customer_decisions_search,
     handle_osint_fact_list,
     handle_osint_fact_save,
     handle_osint_job_result,
@@ -74,6 +76,7 @@ if os.environ.get("TRADE_HOST") == "1":
         ("supplier_list", SUPPLIER_LIST_SCHEMA, handle_supplier_list, "📋"),
         ("supplier_delivery_alerts", SUPPLIER_DELIVERY_ALERTS_SCHEMA, handle_supplier_delivery_alerts, "⏰"),
         ("classify_urls", CLASSIFY_URLS_SCHEMA, handle_classify_urls, "🏷️"),
+        ("customer_decisions_search", CUSTOMER_DECISIONS_SEARCH_SCHEMA, handle_customer_decisions_search, "📌"),
     )
 
 

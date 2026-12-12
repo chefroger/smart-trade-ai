@@ -2501,8 +2501,64 @@ function renderProfilePrefsSection(cid, factsPayload, giftsPayload, people, dela
     }
     html += '</div>';
     if (gAvail) html += _profilePendingHtml(gifts, 'gift');
+    html += '<div class="profile-decisions-box" data-cid="' + esc(String(cid)) + '" style="margin-top:16px;padding-top:12px;border-top:1px dashed var(--line-strong);">' +
+        '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">' +
+        '<h4 style="margin:0;font-size:13px;">历史业务结论</h4>' +
+        '<input type="search" class="profile-decisions-q" placeholder="搜索结论关键词…" style="max-width:200px;font-size:12px;padding:3px 8px;">' +
+        '</div>' +
+        '<div class="profile-decisions-list"><span class="muted" style="font-size:12px;">加载中…</span></div>' +
+        '</div>';
     html += '</div>';
     return html;
+}
+
+/** M8：渲染并绑定客户画像页「历史业务结论」区块（支持中文实时搜索、展开原话与作废）。 */
+async function _loadCustomerDecisionsSection(cid, root, query) {
+    if (!root) return;
+    const box = root.querySelector('.profile-decisions-box');
+    const listEl = box ? box.querySelector('.profile-decisions-list') : null;
+    if (!box || !listEl) return;
+    const q = String(query || '').trim();
+    const url = '/api/trade/customers/' + Number(cid) + '/decisions' + (q ? ('?q=' + encodeURIComponent(q)) : '');
+    const res = await api('GET', url, null, undefined, { silent: true });
+    if (!res || res.available === false) {
+        box.style.display = 'none';
+        return;
+    }
+    const items = Array.isArray(res.items) ? res.items : [];
+    if (!items.length) {
+        listEl.innerHTML = '<p class="muted" style="font-size:12px;margin:4px 0;">' +
+            (q ? '未找到匹配的历史结论' : '暂无已沉淀的历史业务结论（聊天与邮件敲定关键结论后自动记录）') + '</p>';
+        return;
+    }
+    listEl.innerHTML = items.map(function (d) {
+        const dt = String(d.happened_at || d.created_at || '').slice(0, 10);
+        const srcTag = d.source_type === 'email' ? '邮件' : '对话';
+        return '<article class="wcard profile-decision-card" data-decision-id="' + esc(String(d.id)) + '" style="margin-bottom:6px;padding:8px 10px;">' +
+            '<div style="font-size:13px;font-weight:500;">' + esc(d.summary || '') + '</div>' +
+            '<p class="muted" style="font-size:11px;margin:4px 0 0;">' + esc(srcTag) + (dt ? (' · ' + esc(dt)) : '') +
+            (d.source_quote ? ' · <a href="#" class="pd-toggle-quote">原话</a>' : '') +
+            ' · <a href="#" class="pd-void">作废</a></p>' +
+            (d.source_quote ? ('<p class="pd-quote muted" hidden style="font-size:11px;margin:4px 0 0;">' + esc(d.source_quote) + '</p>') : '') +
+            '</article>';
+    }).join('');
+    listEl.querySelectorAll('.pd-toggle-quote').forEach(function (a) {
+        a.addEventListener('click', function (e) {
+            e.preventDefault();
+            const qEl = a.closest('.profile-decision-card')?.querySelector('.pd-quote');
+            if (qEl) qEl.hidden = !qEl.hidden;
+        });
+    });
+    listEl.querySelectorAll('.pd-void').forEach(function (a) {
+        a.addEventListener('click', async function (e) {
+            e.preventDefault();
+            const card = a.closest('.profile-decision-card');
+            const did = Number(card?.dataset.decisionId || 0);
+            if (!did) return;
+            const r = await api('POST', '/api/trade/customers/' + Number(cid) + '/decisions/' + did + '/void');
+            if (r) _loadCustomerDecisionsSection(cid, root, box.querySelector('.profile-decisions-q')?.value || '');
+        });
+    });
 }
 
 async function _refreshProfileSections(cid, root, people, mailboxBound) {
@@ -2537,8 +2593,23 @@ async function _refreshProfileSections(cid, root, people, mailboxBound) {
 }
 
 function _bindProfileCardActions(cid, root, mailboxBound, refreshFn, people) {
-    /** 绑定画像卡上的确认/作废/提取等操作。 */
+    /** 绑定画像卡上的确认/作废/提取及 M8 历史结论搜索操作。 */
     if (!root) return;
+    // M8：在客户墙、画像页与局部刷新三处入口统一加载历史业务结论并绑定中文实时搜索
+    const decInput = root.querySelector('.profile-decisions-q');
+    if (decInput && !decInput._pdBound) {
+        decInput._pdBound = true;
+        let _pdTimer = null;
+        decInput.addEventListener('input', function () {
+            clearTimeout(_pdTimer);
+            _pdTimer = setTimeout(function () {
+                _loadCustomerDecisionsSection(cid, root, decInput.value);
+            }, 200);
+        });
+    }
+    if (root.querySelector('.profile-decisions-box')) {
+        _loadCustomerDecisionsSection(cid, root, decInput ? decInput.value : '');
+    }
     root.querySelectorAll('.profile-toggle-quote').forEach(function (a) {
         a.addEventListener('click', function (e) {
             e.preventDefault();

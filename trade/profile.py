@@ -1648,11 +1648,25 @@ def briefing_profile_section(
     order_terms_line = _latest_order_terms_line(customer_id, company_id=company_id)
     due_todo_lines = _due_window_todo_lines(customer_id, company_id=company_id, today=ref_today)
     pending_14d = _recent_pending_terms_count(customer_id, company_id=company_id, now=now)
+    # M8：读取最近 2 条生效历史结论（缺表优雅降级为空；无结论时旧客户完全走 legacy 路径保持快照不变）
+    decision_lines: list[str] = []
+    try:
+        from trade.decisions import list_decisions
 
-    # 纯旧数据客户（无交易条款事实、无成交条款、无窗口内待办、无 14 天内待确认）：
+        for dec in list_decisions(customer_id, company_id=company_id, status="生效", limit=2):
+            s = str(dec.get("summary") or "").strip()
+            if not s or contains_family_terms(s):
+                continue
+            dt = str(dec.get("happened_at") or "")[:10]
+            dt_part = f"（{dt}）" if dt else ""
+            decision_lines.append(f"- [历史结论]{dt_part} {s[:80]}")
+    except Exception:
+        decision_lines = []
+
+    # 纯旧数据客户（无交易条款事实、无成交条款、无窗口内待办、无 14 天内待确认、无历史结论）：
     # 未超 800 字时保持旧格式与顺序逐字不变（老用户升级安全约束 #6）；
     # 超限时启动禁忌优先保底 + 跳过单条超长行继续装短行（不 break 吞掉短禁忌/重要日期，P3-9）
-    if not term_facts and not order_terms_line and not due_todo_lines and pending_14d == 0:
+    if not term_facts and not order_terms_line and not due_todo_lines and pending_14d == 0 and not decision_lines:
         raw_lines: list[tuple[str, str]] = []
         for f in visible_facts:
             cat = f.get("category") or ""
@@ -1757,14 +1771,16 @@ def briefing_profile_section(
     kept_todos = _fit(sec4_todos)
     kept_pending = _fit(sec5_pending)
     kept_others = _fit(sec3_others)
+    kept_decisions = _fit(decision_lines)
 
-    final_lines = kept_taboos + kept_terms + kept_others + kept_todos + kept_pending
+    final_lines = kept_taboos + kept_terms + kept_others + kept_todos + kept_pending + kept_decisions
     critical_count = len(kept_taboos) + len(kept_terms)
     dropped_critical = (len(sec2_taboos) - len(kept_taboos)) + (len(sec1_terms) - len(kept_terms))
     dropped_other = (
         (len(sec4_todos) - len(kept_todos))
         + (len(sec5_pending) - len(kept_pending))
         + (len(sec3_others) - len(kept_others))
+        + (len(decision_lines) - len(kept_decisions))
     )
     if dropped_critical > 0:
         # 关键条目（禁忌/条款）因 800 字上限被截断时追加短提示；按索引精准判定弹出项是否属关键段（P3-1）

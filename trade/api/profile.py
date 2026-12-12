@@ -104,6 +104,44 @@ def get_customer_order_prefill(
     return profile_mod.get_order_prefill(customer_id, company_id=cid)
 
 
+@router.get("/customers/{customer_id}/decisions")
+def get_customer_decisions(
+    customer_id: int,
+    q: str = "",
+    status: str = "生效",
+    limit: int = 50,
+    cid: int = Depends(require_company),
+):
+    """M8：查询客户的历史结论摘要（支持中文子串 LIKE 实时检索）。"""
+    from trade import decisions as decisions_mod
+
+    _ensure_customer(customer_id, cid)
+    if not decisions_mod.decisions_available():
+        return {"available": False, "items": []}
+    items = decisions_mod.list_decisions(
+        customer_id, company_id=cid, query=q, status=status, limit=limit,
+    )
+    return {"available": True, "items": items}
+
+
+@router.post("/customers/{customer_id}/decisions/{decision_id}/void")
+def post_void_customer_decision(
+    customer_id: int,
+    decision_id: int,
+    cid: int = Depends(require_company),
+):
+    """M8：作废一条客户历史结论摘要并写入屏蔽指纹。"""
+    from trade import decisions as decisions_mod
+
+    _ensure_customer(customer_id, cid)
+    res = decisions_mod.void_decision(
+        decision_id, customer_id=customer_id, company_id=cid,
+    )
+    if res is None:
+        raise HTTPException(status_code=404, detail="历史结论不存在")
+    return res
+
+
 @router.post("/customers/{customer_id}/facts/confirm-pending-terms")
 def confirm_customer_pending_terms(
     customer_id: int, cid: int = Depends(require_company),

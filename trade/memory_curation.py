@@ -411,6 +411,10 @@ def _build_curation_system_prompt() -> str:
         + TRADE_TERMS_PROMPT_BLOCK
         + """
 
+4. decisions（历史业务结论摘要，可选，仅当已绑定客户且本轮明确敲定了具体业务结论时输出）：
+   - 例如：最终定价让步、交期拍板、样品确认结果、投诉赔付方案、验货标准敲定等；闲聊、试探性报价或未达成定论时输出空数组 []。
+   - summary ≤ 80 字，必须附业务员/邮件原话子串作为 quote。
+
 严格输出 JSON（不要输出解释文字）：
 {
   "commitments": [
@@ -421,6 +425,9 @@ def _build_curation_system_prompt() -> str:
   ],
   "facts": [
     {"category": "交易条款", "slot": "payment_terms", "subject": "付款方式", "content": "100% L/C", "expires_at": "", "quote": "业务员原话子串"}
+  ],
+  "decisions": [
+    {"summary": "同意给 3% 阶梯折扣，前提是首单满 5000 pcs", "quote": "业务员原话子串"}
   ]
 }
 """
@@ -673,6 +680,7 @@ async def curate_turn(
     completed_ai = 0
     hinted_manual = 0
     created_facts = 0
+    created_decisions = 0
     conv_customer_id = conv_dict.get("customer_id")
 
     # P2-6：统一对 commitments / completions / facts 执行业务员原话子串硬守卫
@@ -821,6 +829,29 @@ async def curate_turn(
             if outcome == "inserted":
                 created_facts += 1
 
+    # 4) M8：顺手沉淀客户历史业务结论（零额外 LLM 调用，走同一套原话守卫与家庭词红线）
+    decisions_list = parsed.get("decisions")
+    if conv_customer_id is not None and isinstance(decisions_list, list) and decisions_list:
+        from trade.decisions import ingest_ai_decision
+
+        for item in decisions_list[:3]:
+            if not isinstance(item, dict):
+                continue
+            quote = str(item.get("quote") or "").strip()
+            if not _is_valid_source_quote(quote, norm_query, _profile_norm):
+                continue
+            outcome = ingest_ai_decision(
+                company_id=company_id,
+                customer_id=int(conv_customer_id),
+                summary=str(item.get("summary") or ""),
+                source_type="chat",
+                source_ref=conversation_id,
+                source_quote=quote,
+                happened_at=str(conv_dict.get("created_at") or ""),
+            )
+            if outcome == "inserted":
+                created_decisions += 1
+
     advance_watermark(company_id, conversation_id)
     return {
         "status": "ok",
@@ -829,6 +860,7 @@ async def curate_turn(
         "completed_ai": completed_ai,
         "hinted_manual": hinted_manual,
         "created_facts": created_facts,
+        "created_decisions": created_decisions,
     }
 
 
@@ -1251,7 +1283,7 @@ async def curate_email(
         return {"status": "parse_error", "created_todos": 0, "completed_ai": 0, "hinted_manual": 0, "created_facts": 0}
 
     record_metric(failed=False, day=ref_date.isoformat())
-    created_todos = completed_ai = hinted_manual = created_facts = 0
+    created_todos = completed_ai = hinted_manual = created_facts = created_decisions = 0
     cust_id = int(mail_dict["customer_id"])
 
     from trade.profile import ingest_ai_fact
@@ -1384,6 +1416,29 @@ async def curate_email(
             if outcome == "inserted":
                 created_facts += 1
 
+    # 4) M8：邮件顺手沉淀历史业务结论（零额外 LLM 调用）
+    decisions_list = parsed.get("decisions")
+    if isinstance(decisions_list, list) and decisions_list:
+        from trade.decisions import ingest_ai_decision
+
+        for item in decisions_list[:3]:
+            if not isinstance(item, dict):
+                continue
+            quote = str(item.get("quote") or "").strip()
+            if not _is_valid_source_quote(quote, norm_source, _profile_norm):
+                continue
+            outcome = ingest_ai_decision(
+                company_id=company_id,
+                customer_id=cust_id,
+                summary=str(item.get("summary") or ""),
+                source_type="email",
+                source_ref=email_id,
+                source_quote=quote,
+                happened_at=str(mail_dict.get("received_at") or ""),
+            )
+            if outcome == "inserted":
+                created_decisions += 1
+
     advance_email_watermark(company_id, email_id)
     return {
         "status": "ok",
@@ -1393,6 +1448,7 @@ async def curate_email(
         "completed_ai": completed_ai,
         "hinted_manual": hinted_manual,
         "created_facts": created_facts,
+        "created_decisions": created_decisions,
     }
 
 
