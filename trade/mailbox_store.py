@@ -540,6 +540,12 @@ def pull_one(mailbox_id: int) -> dict[str, Any]:
                 (last_uid, last_v_write, now, last_error, mailbox_id),
             )
             conn.commit()
+            _post_pull_email_curation(
+                conn,
+                mailbox_id,
+                is_first_pull=is_first_pull,
+                has_new=bool(pulled > 0 or matched_total > 0),
+            )
             return {"pulled": pulled, "matched": matched_total, "error": last_error}
 
         if hold_cursor:
@@ -554,6 +560,12 @@ def pull_one(mailbox_id: int) -> dict[str, Any]:
             )
             # 刻意不改 last_uid（保持 NULL/原值）
             conn.commit()
+            _post_pull_email_curation(
+                conn,
+                mailbox_id,
+                is_first_pull=True,
+                has_new=False,
+            )
             return {"pulled": pulled, "matched": matched_total, "truncated": True}
 
         # 全量完成且未截断：游标与 fetch_new 一致

@@ -181,3 +181,17 @@ def test_decisions_export_import_and_idempotent_merge(tmp_path, monkeypatch):
     # 二次重复 merge 导入：生效行与已作废行全部跳过，0 新增
     r2 = importer.import_company(pkg, target_company_id=dst_cid)
     assert r2["tables"]["memory_decisions"]["inserted"] == 0
+
+    # 自审加固：跨机重编号后，同摘要结论再次识别精准判重（duplicate），不产生重复行
+    dst_cust = database.get_connection().execute(
+        "SELECT id FROM customers WHERE company_id = ? LIMIT 1", (dst_cid,)
+    ).fetchone()["id"]
+    assert decisions.ingest_ai_decision(
+        company_id=dst_cid, customer_id=int(dst_cust),
+        summary="确认 25 天交期", source_type="chat", source_ref=999,
+        source_quote="确认 25 天交期",
+    ) == "duplicate"
+
+    # 自审加固：_row_has_family_terms 检查 summary/source_quote，过滤含家庭词的脏结论行
+    assert exporter._row_has_family_terms({"summary": "客户女儿在德国读书"}) is True
+    assert exporter._row_has_family_terms({"summary": "确认交期 25 天", "source_quote": "25 天交期"}) is False

@@ -34,10 +34,11 @@ def decisions_available() -> bool:
 
 
 def decision_fingerprint(company_id: int, customer_id: int, summary: str) -> str:
-    """计算历史结论去重指纹：hash(company_id + customer_id + 归一化摘要)。"""
+    """计算历史结论去重指纹：与 fact_fingerprint 同口径不绑定公司/客户 ID，避免跨机导入重编号失配。"""
     from trade.profile import norm
 
-    payload = f"dec:{int(company_id)}:{int(customer_id)}:{norm(summary)}"
+    _ = (company_id, customer_id)  # 唯一索引本身已按 (customer_id, fingerprint) 作用域隔离
+    payload = f"dec:{norm(summary)}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
 
 

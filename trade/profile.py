@@ -962,12 +962,22 @@ def void_fact(fact_id: int, *, customer_id: int, company_id: int) -> dict:
     finally:
         conn.close()
 
-    # 聊天来源的 AI 事实时写入屏蔽指纹（按 company_id + conversation_id + 归一化原话）
-    if existing.get("source_type") == "chat" and existing.get("source_ref") is not None:
+    # 聊天/邮件来源的 AI 事实时按各自口径写入屏蔽指纹，防同对话/同邮件重复生成
+    src_type = existing.get("source_type")
+    if src_type in ("chat", "email") and existing.get("source_ref") is not None:
         try:
-            from trade.memory_curation import add_suppression, make_suppression_fingerprint
+            from trade.memory_curation import (
+                add_suppression,
+                make_email_suppression_fingerprint,
+                make_suppression_fingerprint,
+            )
 
-            fp = make_suppression_fingerprint(
+            fp_fn = (
+                make_email_suppression_fingerprint
+                if src_type == "email"
+                else make_suppression_fingerprint
+            )
+            fp = fp_fn(
                 company_id,
                 int(existing["source_ref"]),
                 str(existing.get("source_quote") or existing.get("content") or ""),
@@ -2195,12 +2205,21 @@ def ingest_ai_fact(
         return "dropped"
     clean_exp = _clean_expires_at(expires_at)
 
-    # 聊天来源检查屏蔽指纹：用户作废过同对话此条事实则跳过（换新对话仍可识别）
-    if source_type == "chat" and source_ref is not None:
+    # 聊天/邮件来源检查屏蔽指纹：用户作废过同对话/同邮件此条事实则跳过（换新源仍可识别）
+    if source_type in ("chat", "email") and source_ref is not None:
         try:
-            from trade.memory_curation import is_suppressed, make_suppression_fingerprint
+            from trade.memory_curation import (
+                is_suppressed,
+                make_email_suppression_fingerprint,
+                make_suppression_fingerprint,
+            )
 
-            sup_fp = make_suppression_fingerprint(
+            fp_fn = (
+                make_email_suppression_fingerprint
+                if source_type == "email"
+                else make_suppression_fingerprint
+            )
+            sup_fp = fp_fn(
                 company_id, int(source_ref), clean_quote or clean_cont
             )
             if is_suppressed(company_id, "fact", sup_fp):

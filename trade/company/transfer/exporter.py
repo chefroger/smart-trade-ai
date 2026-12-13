@@ -35,7 +35,11 @@ def _row_has_family_terms(row: dict) -> bool:
         from trade.profile import contains_family_terms
     except Exception:
         return True
-    text = f"{row.get('subject') or ''} {row.get('content') or ''}"
+    # 覆盖 customer_facts（subject/content）与 memory_decisions（summary/source_quote）
+    text = (
+        f"{row.get('subject') or ''} {row.get('content') or ''} "
+        f"{row.get('summary') or ''} {row.get('source_quote') or ''}"
+    )
     return contains_family_terms(text)
 
 

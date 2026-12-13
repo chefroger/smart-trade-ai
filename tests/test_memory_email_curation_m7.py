@@ -198,6 +198,15 @@ async def test_email_curation_skips_legacy_and_unbound_extracts_inbound_and_outb
     assert pending_facts[0]["source_type"] == "email"
     assert pending_facts[0]["source_ref"] == e_in
 
+    # 自审加固：作废邮件来源事实后写屏蔽指纹，同邮件重跑被拦截（suppressed）
+    profile.void_fact(pending_facts[0]["id"], customer_id=cust_id, company_id=cid)
+    assert profile.ingest_ai_fact(
+        company_id=cid, customer_id=cust_id,
+        category="交易条款", slot="payment_terms", subject="付款方式",
+        content="50% T/T before shipment", source_type="email",
+        source_ref=e_in, source_quote="change payment terms to 50% T/T",
+    ) == "suppressed"
+
     # 我方发件抽出 AI 待办，且删除屏蔽后同邮件不重复生成
     todos = todo.list_todos(cid, today="2026-12-13")
     all_t = todos["overdue"] + todos["today_items"] + todos["upcoming"]
