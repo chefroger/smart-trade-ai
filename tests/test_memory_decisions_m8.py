@@ -42,7 +42,7 @@ async def test_curate_turn_emits_decisions_with_quote_guard_family_block_and_lik
     try:
         conv_id = int(conn.execute(
             "INSERT INTO conversations (company_id, customer_id, query, response) "
-            "VALUES (?, ?, '和客户拍板了，首单满 5000 pcs 给 3% 阶梯折扣，另外他儿子下周过生日。', '好的')",
+            "VALUES (?, ?, '和客户拍板了，样品通过 CE 认证测试并采用中性英文彩盒包装，另外他儿子下周过生日。', '好的')",
             (cid, cust_a),
         ).lastrowid)
         conn.commit()
@@ -55,7 +55,7 @@ async def test_curate_turn_emits_decisions_with_quote_guard_family_block_and_lik
             "completions": [],
             "facts": [],
             "decisions": [
-                {"summary": "首单满 5000 pcs 同意给 3% 阶梯折扣", "quote": "首单满 5000 pcs 给 3% 阶梯折扣"},
+                {"summary": "样品通过 CE 认证测试并采用中性英文彩盒包装", "quote": "样品通过 CE 认证测试并采用中性英文彩盒包装"},
                 {"summary": "编造未在原话出现的结论", "quote": "AI 自己编的原话"},
                 {"summary": "他儿子下周过生日", "quote": "他儿子下周过生日"},
             ],
@@ -65,10 +65,10 @@ async def test_curate_turn_emits_decisions_with_quote_guard_family_block_and_lik
     assert res["created_decisions"] == 1
 
     # 2 字中文 LIKE 检索命中，且 % 通配符被转义不误匹配全表
-    hit = decisions.list_decisions(cust_a, company_id=cid, query="折扣")
+    hit = decisions.list_decisions(cust_a, company_id=cid, query="彩盒")
     assert len(hit) == 1
-    assert "3% 阶梯折扣" in hit[0]["summary"]
-    assert decisions.list_decisions(cust_a, company_id=cid, query="%") == [hit[0]]
+    assert "CE 认证" in hit[0]["summary"]
+    assert decisions.list_decisions(cust_a, company_id=cid, query="%") == []
     assert decisions.list_decisions(cust_a, company_id=cid, query="不存在词") == []
 
     # 作废后写屏蔽指纹：同对话重跑被拦截
@@ -77,9 +77,9 @@ async def test_curate_turn_emits_decisions_with_quote_guard_family_block_and_lik
     assert decisions.list_decisions(cust_a, company_id=cid, status="生效") == []
     assert decisions.ingest_ai_decision(
         company_id=cid, customer_id=cust_a,
-        summary="首单满 5000 pcs 同意给 3% 阶梯折扣",
+        summary="样品通过 CE 认证测试并采用中性英文彩盒包装",
         source_type="chat", source_ref=conv_id,
-        source_quote="首单满 5000 pcs 给 3% 阶梯折扣",
+        source_quote="样品通过 CE 认证测试并采用中性英文彩盒包装",
     ) == "suppressed"
 
 
@@ -89,14 +89,14 @@ def test_decisions_briefing_injection_never_evicts_taboos_or_terms(tmp_path, mon
     profile.create_fact_manual(cust_a, company_id=cid, category="禁忌", subject="包装", content="外箱禁印中文")
     assert decisions.ingest_ai_decision(
         company_id=cid, customer_id=cust_a,
-        summary="同意首单给 3% 阶梯折扣", source_type="chat", source_ref=1,
-        source_quote="同意首单给 3% 阶梯折扣", happened_at="2026-12-12 10:00:00",
+        summary="确认样品通过 CE 认证测试", source_type="chat", source_ref=1,
+        source_quote="确认样品通过 CE 认证测试", happened_at="2026-12-12 10:00:00",
     ) == "inserted"
 
     out = profile.briefing_profile_section(cust_a, company_id=cid, today="2026-12-13")
     assert len(out) <= 800
     assert "外箱禁印中文" in out
-    assert "[历史结论]（2026-12-12） 同意首单给 3% 阶梯折扣" in out
+    assert "[历史结论]（2026-12-12） 确认样品通过 CE 认证测试" in out
     assert out.index("外箱禁印中文") < out.index("[历史结论]")
 
 
@@ -121,16 +121,30 @@ def test_decisions_api_and_hermes_plugin_search_tool(tmp_path, monkeypatch):
     assert len(items) == 1 and "CE 认证" in items[0]["summary"]
     assert client.get(f"/api/trade/customers/{cust_b}/decisions").status_code == 404
 
-    # 2) Hermes 插件只读工具测试（按客户名与客户 ID 检索）
-    monkeypatch.setattr(plugin_tools, "_bound_company", lambda: (cid, None))
-    raw_by_name = plugin_tools.handle_customer_decisions_search({"customer_name": "Acme", "query": "样品"})
-    parsed_name = json.loads(raw_by_name)
-    assert parsed_name["count"] == 1
-    assert parsed_name["customer_id"] == cust_a
+    # 2) P1-3：走真实 agent_context.bind_company 绑定路径（严禁 monkeypatch _bound_company）
+    from trade import agent_context
 
-    # 跨公司 customer_id 被拒绝
-    raw_cross = plugin_tools.handle_customer_decisions_search({"customer_id": cust_b})
-    assert "不存在或不属于当前公司" in raw_cross
+    # 未绑定时返回错误文案且不抛 TypeError
+    raw_unbound = plugin_tools.handle_customer_decisions_search({"customer_id": cust_a})
+    assert "没有公司上下文" in raw_unbound
+
+    with agent_context.bind_company(cid):
+        raw_by_name = plugin_tools.handle_customer_decisions_search({"customer_name": "Acme", "query": "样品"})
+        parsed_name = json.loads(raw_by_name)
+        assert parsed_name["count"] == 1
+        assert parsed_name["customer_id"] == cust_a
+
+        # 跨公司 customer_id 被拒绝
+        raw_cross = plugin_tools.handle_customer_decisions_search({"customer_id": cust_b})
+        assert "不存在或不属于当前公司" in raw_cross
+
+    # 换绑到另一公司 CoB：查不到 CoA 的 Acme 与结论
+    cid2 = database.get_connection().execute("SELECT id FROM companies WHERE slug = 'cob'").fetchone()["id"]
+    with agent_context.bind_company(int(cid2)):
+        raw_other = plugin_tools.handle_customer_decisions_search({"customer_id": cust_a})
+        assert "不存在或不属于当前公司" in raw_other
+        raw_other_name = plugin_tools.handle_customer_decisions_search({"customer_name": "Acme"})
+        assert json.loads(raw_other_name)["count"] == 0
 
     # 作废接口
     did = items[0]["id"]
@@ -153,16 +167,16 @@ def test_decisions_export_import_and_idempotent_merge(tmp_path, monkeypatch):
 
     decisions.ingest_ai_decision(
         company_id=cid, customer_id=cust_a,
-        summary="确认 25 天交期", source_type="chat", source_ref=conv_id,
-        source_quote="确认 25 天交期",
+        summary="确认采用中性英文彩盒包装方案", source_type="chat", source_ref=conv_id,
+        source_quote="确认采用中性英文彩盒包装方案",
     )
     decisions.ingest_ai_decision(
         company_id=cid, customer_id=cust_a,
-        summary="旧作废结论", source_type="chat", source_ref=conv_id,
-        source_quote="旧作废结论",
+        summary="旧作废彩盒包装方案", source_type="chat", source_ref=conv_id,
+        source_quote="旧作废彩盒包装方案",
     )
-    all_d = decisions.list_decisions(cust_a, company_id=cid)
-    old_d = [d for d in all_d if d["summary"] == "旧作废结论"][0]
+    all_d = decisions.list_decisions(cust_a, company_id=cid, status="all")
+    old_d = [d for d in all_d if d["summary"] == "旧作废彩盒包装方案"][0]
     decisions.void_decision(old_d["id"], customer_id=cust_a, company_id=cid)
 
     pkg = tmp_path / "m8_export.zip"
@@ -188,10 +202,120 @@ def test_decisions_export_import_and_idempotent_merge(tmp_path, monkeypatch):
     ).fetchone()["id"]
     assert decisions.ingest_ai_decision(
         company_id=dst_cid, customer_id=int(dst_cust),
-        summary="确认 25 天交期", source_type="chat", source_ref=999,
-        source_quote="确认 25 天交期",
+        summary="确认采用中性英文彩盒包装方案", source_type="chat", source_ref=999,
+        source_quote="确认采用中性英文彩盒包装方案",
     ) == "duplicate"
 
     # 自审加固：_row_has_family_terms 检查 summary/source_quote，过滤含家庭词的脏结论行
     assert exporter._row_has_family_terms({"summary": "客户女儿在德国读书"}) is True
-    assert exporter._row_has_family_terms({"summary": "确认交期 25 天", "source_quote": "25 天交期"}) is False
+    assert exporter._row_has_family_terms({"summary": "确认采用中性英文彩盒包装", "source_quote": "中性英文彩盒包装"}) is False
+
+
+def test_p1_4_decision_anti_fabrication_numbers_and_trade_terms_gate(tmp_path, monkeypatch):
+    """P1-4 端到端回归：短 quote 编造、无出处数字编造被拒；含交易条款词降待确认不注入；正常结论正常生效注入。"""
+    cid, cust_a, _, _ = _setup_db(monkeypatch, tmp_path)
+
+    # 1) 审计原样实测构造：短 quote 「确认」托底编造「同意降价50%并承担全部运费和赔付」
+    assert decisions.ingest_ai_decision(
+        company_id=cid, customer_id=cust_a,
+        summary="同意降价50%并承担全部运费和赔付",
+        source_type="chat", source_ref=10,
+        source_quote="确认",
+    ) == "dropped"
+
+    # 2) summary 含 quote 中未出现的数字（编造数量 20）
+    assert decisions.ingest_ai_decision(
+        company_id=cid, customer_id=cust_a,
+        summary="同意免费寄送 20 套测试样品",
+        source_type="chat", source_ref=11,
+        source_quote="客户同意先寄测试样品看看品质",
+    ) == "dropped"
+
+    # 3) quote 完整且数字有出处，但含交易条款词（折扣/交期）→ 降「待确认」，绝不自动注入 briefing
+    assert decisions.ingest_ai_decision(
+        company_id=cid, customer_id=cust_a,
+        summary="首单满 5000 pcs 同意给 3% 阶梯折扣",
+        source_type="chat", source_ref=12,
+        source_quote="首单满 5000 pcs 给 3% 阶梯折扣",
+    ) == "inserted"
+    pending_list = decisions.list_decisions(cust_a, company_id=cid, status="待确认")
+    assert len(pending_list) == 1
+    assert decisions.list_decisions(cust_a, company_id=cid, status="生效") == []
+
+    # 4) 正常业务结论（quote 充分、数字有出处、不含交易条款词）→ 照常「生效」并注入 briefing
+    assert decisions.ingest_ai_decision(
+        company_id=cid, customer_id=cust_a,
+        summary="确认样品通过 CE 认证测试并采用英文彩盒包装",
+        source_type="chat", source_ref=13,
+        source_quote="样品通过 CE 认证测试，采用英文彩盒包装",
+        happened_at="2026-12-13 09:00:00",
+    ) == "inserted"
+
+    briefing = profile.briefing_profile_section(cust_a, company_id=cid, today="2026-12-13")
+    assert "降价50%" not in briefing
+    assert "20 套测试样品" not in briefing
+    assert "3% 阶梯折扣" not in briefing
+    assert "确认样品通过 CE 认证测试并采用英文彩盒包装" in briefing
+
+
+def test_p1_5_gift_and_family_variants_blocked_at_ingest_injection_and_export(tmp_path, monkeypatch):
+    """P1-5 端到端回归：礼物/回扣/红包与 7 个家庭变体在入库、briefing 注入、导出三处全拦，正常结论不受影响。"""
+    import zipfile
+
+    cid, cust_a, _, _ = _setup_db(monkeypatch, tmp_path)
+
+    sensitive_samples = [
+        "同意送客户一份礼物作为节庆答谢",
+        "答应给客户采购负责人回扣和红包",
+        "客户要了两盒高档茶叶作为答谢",
+        "客户闺女今年秋天在柏林上大学",
+        "客户丈母娘下月来工厂所在城市旅游",
+        "客户老丈人喜欢收藏中国瓷器工艺品",
+        "客户表哥在鹿特丹经营清关代理行",
+        "客户那口子非常喜欢这款新配色设计",
+        "Customer said their baby was born last week",
+        "Customer plans to visit grandkids in Munich",
+    ]
+
+    # 1) 入库边界全拦
+    for idx, text in enumerate(sensitive_samples, start=100):
+        assert decisions.ingest_ai_decision(
+            company_id=cid, customer_id=cust_a,
+            summary=text, source_type="chat", source_ref=idx, source_quote=text,
+        ) == "dropped", f"入库未拦截敏感样本: {text}"
+
+    # 写入 1 条正常业务结论对照
+    assert decisions.ingest_ai_decision(
+        company_id=cid, customer_id=cust_a,
+        summary="确认采用中性英文彩盒包装并加贴客户条码",
+        source_type="chat", source_ref=200,
+        source_quote="确认采用中性英文彩盒包装并加贴客户条码",
+    ) == "inserted"
+
+    # 2) 绕过入库直接写脏行进库，验证 briefing 注入与导出两道防线独立兜底
+    conn = database.get_connection()
+    try:
+        for idx, text in enumerate(sensitive_samples, start=300):
+            conn.execute(
+                "INSERT INTO memory_decisions "
+                "(company_id, customer_id, source_type, source_ref, summary, source_quote, "
+                "happened_at, status, fingerprint) VALUES (?, ?, 'chat', ?, ?, ?, '2026-12-13 12:00:00', '生效', ?)",
+                (cid, cust_a, idx, text, text, f"dirty-fp-{idx}"),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # 注入边界全拦
+    briefing = profile.briefing_profile_section(cust_a, company_id=cid, today="2026-12-13")
+    for marker in ("礼物", "回扣", "红包", "茶叶", "闺女", "丈母娘", "老丈人", "表哥", "那口子", "baby", "grandkids"):
+        assert marker not in briefing, f"briefing 注入泄露敏感词: {marker}"
+    assert "确认采用中性英文彩盒包装并加贴客户条码" in briefing
+
+    # 导出边界全拦
+    pkg = tmp_path / "p1_5_export.zip"
+    exporter.export_company(cid, dest_zip=pkg)
+    with zipfile.ZipFile(pkg, "r") as zf:
+        raw_decisions = json.loads(zf.read("db/memory_decisions.json").decode("utf-8"))
+    exported_summaries = [str(r.get("summary") or "") for r in raw_decisions]
+    assert exported_summaries == ["确认采用中性英文彩盒包装并加贴客户条码"]

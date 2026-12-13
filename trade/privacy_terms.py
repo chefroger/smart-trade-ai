@@ -20,15 +20,16 @@ from typing import Any
 FAMILY_TERMS_CJK = (
     # 伴侣。「先生/夫人」同时是泛称（王先生/王夫人），不能裸子串匹配，
     # 由 _SPOUSE_TITLE_RE 按所属语境识别（O-新5 / O-新21）。
-    "太太", "妻子", "老婆", "爱人", "丈夫", "老公", "配偶",
+    "太太", "妻子", "老婆", "爱人", "丈夫", "老公", "配偶", "那口子",
     "男朋友", "女朋友", "未婚夫", "未婚妻",
     # 子女与孙辈
-    "儿子", "女儿", "孩子", "宝宝", "小孩", "孙子", "孙女", "孙辈",
+    "儿子", "女儿", "闺女", "孩子", "宝宝", "小孩", "孙子", "孙女", "孙辈",
     # 父母与祖辈
-    "父母", "爸爸", "妈妈", "父亲", "母亲", "岳父", "岳母", "公公", "婆婆",
+    "父母", "爸爸", "妈妈", "父亲", "母亲", "岳父", "岳母", "丈母娘", "老丈人", "公公", "婆婆",
     "奶奶", "爷爷", "外公", "外婆",
     # 兄弟姐妹与姻亲
     "兄弟", "姐妹", "哥哥", "弟弟", "姐姐", "妹妹",
+    "表哥", "表姐", "表弟", "表妹",
     "女婿", "儿媳", "媳妇",
     # 晚辈与旁系
     "侄子", "侄女", "外甥", "外甥女",
@@ -45,10 +46,10 @@ FAMILY_TERMS_CJK_CONTEXT = ("夫", "娘")
 
 # 英文/西欧语（按词边界匹配，避免 person/reason 里的 son）
 FAMILY_TERMS_EN = (
-    "spouse", "kid", "kids", "child", "children",
+    "spouse", "kid", "kids", "child", "children", "baby",
     "wife", "husband", "daughter", "father", "mother", "sister",
     "mom", "mum", "dad",
-    "grandson", "granddaughter", "grandmother", "grandfather",
+    "grandson", "granddaughter", "grandkid", "grandkids", "grandmother", "grandfather",
     "girlfriend", "boyfriend", "fiancé", "fiancée", "fiance", "fiancee",
     "niece", "nephew",
     "in-law", "in-laws", "in law",
@@ -66,8 +67,16 @@ FAMILY_TERMS_OTHER = (
 # 日常英文词：只有所属/人称所有格语境才算（S4）
 FAMILY_TERMS_EN_CONTEXT = ("partner", "brother", "son", "family")
 
-# 客户索要/礼物：不进未完成报告的工具结果预览
-GIFT_TERMS_CJK = ("客户索要", "索要", "礼物")
+# 客户索要/礼物：不进未完成报告的工具结果预览、历史结论与导出包（P1-5）
+GIFT_TERMS_CJK = (
+    "客户索要", "索要", "礼物", "礼品", "送礼",
+    "回扣", "红包", "好处费", "购物卡", "礼品卡", "贿赂",
+)
+
+_GIFT_EN_RE = re.compile(
+    r"\b(?:gift|gifts|gift\s?cards?|kickback|kickbacks|bribe|bribes|red\s?envelopes?)\b",
+    re.IGNORECASE,
+)
 
 _FAMILY_LATIN_RE = re.compile(
     r"\b(?:" + "|".join(
@@ -118,6 +127,31 @@ def contains_family_terms(text: Any) -> bool:
     if _FAMILY_LATIN_RE.search(value):
         return True
     return bool(_CONTEXT_EN_RE.search(value))
+
+
+def contains_gift_terms(text: Any) -> bool:
+    """内容是否涉及礼物往来、回扣、红包或客户索要（P1-5：与家庭红线同口径拦截）。"""
+    value = str(text or "")
+    if not value:
+        return False
+    # 直接命中中文礼尚往来/回扣红包词表
+    if any(term in value for term in GIFT_TERMS_CJK):
+        return True
+    # 命中英文 gift/kickback/bribe 词边界
+    if _GIFT_EN_RE.search(value):
+        return True
+    # 复用 profile.looks_like_gift 捕捉「客户要了两盒茶叶」等语境型索要
+    try:
+        from trade.profile import looks_like_gift
+
+        return bool(looks_like_gift(value))
+    except Exception:
+        return False
+
+
+def contains_sensitive_terms(text: Any) -> bool:
+    """统一敏感红线检查：命中家庭称谓或礼物/回扣红线均返回 True（宁可多滤）。"""
+    return contains_family_terms(text) or contains_gift_terms(text)
 
 
 def family_terms_payload() -> dict:

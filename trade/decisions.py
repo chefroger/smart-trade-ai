@@ -4,17 +4,72 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import sqlite3
 from datetime import datetime
 from typing import Any
 
 from trade.database import begin_immediate, get_connection
-from trade.privacy_terms import contains_family_terms
+from trade.privacy_terms import contains_sensitive_terms
 
 _log = logging.getLogger(__name__)
 
 _SUMMARY_MAX = 80
 _QUOTE_MAX = 300
+_MIN_DECISION_QUOTE_CHARS = 6
+_MEANINGFUL_CHAR_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_ALNUM_TOKEN_RE = re.compile(r"[A-Za-z0-9]{2,}")
+_NUMBER_TOKEN_RE = re.compile(r"\d+(?:\.\d+)?%?")
+
+# P1-4：涉及交易条款与财务让步的结论一律降为「待确认」（不自动注入 AI），与第一轮交易条款红线对齐
+_TRADE_TERM_KEYWORDS_CJK = (
+    "价格", "定价", "报价", "降价", "涨价", "折扣", "单价", "总价", "金额",
+    "运费", "赔付", "赔偿", "退款", "罚款", "违约金",
+    "付款", "定金", "尾款", "账期", "信用证",
+    "交期", "货期", "船期", "装运期", "起订量",
+    "贸易术语", "装运港", "出货港", "质保", "保修", "佣金",
+)
+_TRADE_TERM_KEYWORDS_EN_RE = re.compile(
+    r"\b(?:price|pricing|discount|freight|shipping\s+cost|compensation|refund|penalty|"
+    r"payment|deposit|l/c|t/t|fob|cif|ddp|exw|moq|lead\s+time|delivery\s+time|"
+    r"warranty|incoterms?)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_grounded_decision_quote(summary: str, quote: str) -> bool:
+    """P1-4：校验 AI 结论的 quote 是否具备足够信息量且与 summary 有实质重合（防「确认」二字托底编造）。"""
+    if len(_MEANINGFUL_CHAR_RE.findall(quote)) < _MIN_DECISION_QUOTE_CHARS:
+        return False
+    # 中文字符至少 2 个重合，或英文/数字词（≥2 字符）至少 1 个重合
+    sum_cjk = set(_CJK_CHAR_RE.findall(summary))
+    quo_cjk = set(_CJK_CHAR_RE.findall(quote))
+    if len(sum_cjk & quo_cjk) >= 2:
+        return True
+    sum_alnum = {t.lower() for t in _ALNUM_TOKEN_RE.findall(summary)}
+    quo_alnum = {t.lower() for t in _ALNUM_TOKEN_RE.findall(quote)}
+    return bool(sum_alnum & quo_alnum)
+
+
+def _numbers_grounded_in_quote(summary: str, quote: str) -> bool:
+    """P1-4：校验 summary 中出现的每个数字/百分比/金额均在 quote 中有出处，防模型编造数字。"""
+    sum_nums = _NUMBER_TOKEN_RE.findall(summary)
+    if not sum_nums:
+        return True
+    quo_nums = set(_NUMBER_TOKEN_RE.findall(quote))
+    for num in sum_nums:
+        # 含百分号的数字必须以相同百分号形式出现；纯数字须精确出现在 quote 的数字集合中
+        if num not in quo_nums:
+            return False
+    return True
+
+
+def _contains_trade_term_keywords(summary: str) -> bool:
+    """P1-4：判断结论摘要是否涉及交易条款/价格/赔付/交期等须人工确认事项。"""
+    if any(kw in summary for kw in _TRADE_TERM_KEYWORDS_CJK):
+        return True
+    return bool(_TRADE_TERM_KEYWORDS_EN_RE.search(summary))
 
 
 def decisions_available() -> bool:
@@ -79,13 +134,25 @@ def ingest_ai_decision(
     clean_quote = str(source_quote or "").strip()[:_QUOTE_MAX]
     if not clean_summary:
         return "dropped"
-    # 家庭称谓硬红线：绝不写入结论库（亦绝不进导出包与 AI 注入）
-    if contains_family_terms(f"{clean_summary} {clean_quote}"):
+    # P1-5 家庭称谓与礼物/回扣红线：绝不写入结论库（亦绝不进导出包与 AI 注入）
+    if contains_sensitive_terms(f"{clean_summary} {clean_quote}"):
         return "dropped"
+    src_type = source_type if source_type in ("chat", "email", "manual") else "chat"
+    # P1-4 防编造校验（AI 来源必须满足 quote 信息量、与 summary 重合及数字出处校验）
+    if src_type in ("chat", "email"):
+        if not _is_grounded_decision_quote(clean_summary, clean_quote):
+            return "dropped"
+        if not _numbers_grounded_in_quote(clean_summary, clean_quote):
+            return "dropped"
     if not decisions_available():
         return "dropped"
 
-    src_type = source_type if source_type in ("chat", "email", "manual") else "chat"
+    # P1-4 交易条款关键词降级「待确认」（不自动注入 briefing，须人工确认）
+    init_status = (
+        "待确认"
+        if src_type in ("chat", "email") and _contains_trade_term_keywords(clean_summary)
+        else "生效"
+    )
     # 检查屏蔽指纹（同对话/同邮件作废过的不再生成）
     if src_type in ("chat", "email") and source_ref is not None:
         try:
@@ -119,10 +186,10 @@ def ingest_ai_decision(
             "INSERT INTO memory_decisions ("
             "company_id, customer_id, source_type, source_ref, summary, source_quote, "
             "happened_at, status, fingerprint, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, '生效', ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 company_id, customer_id, src_type, source_ref,
-                clean_summary, clean_quote, hap, fp, now, now,
+                clean_summary, clean_quote, hap, init_status, fp, now, now,
             ),
         )
         conn.commit()

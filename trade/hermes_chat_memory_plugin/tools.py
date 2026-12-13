@@ -1097,9 +1097,9 @@ CUSTOMER_DECISIONS_SEARCH_SCHEMA = _schema(
 
 def handle_customer_decisions_search(args: dict[str, Any], **_kw) -> str:
     """M8：按客户和可选关键词检索历史业务结论（只读，带公司隔离）。"""
-    company_id, err = _bound_company()
-    if err:
-        return err
+    company_id = _bound_company()
+    if company_id is None:
+        return _err("没有公司上下文，拒绝检索历史结论")
     raw_cid = args.get("customer_id")
     cust_name = str(args.get("customer_name") or "").strip()
     query = str(args.get("query") or "").strip()

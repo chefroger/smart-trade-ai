@@ -14,7 +14,7 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from trade.database import begin_immediate, get_connection
-from trade.privacy_terms import contains_family_terms
+from trade.privacy_terms import contains_family_terms, contains_sensitive_terms
 
 _log = logging.getLogger(__name__)
 
@@ -1663,13 +1663,15 @@ def briefing_profile_section(
     try:
         from trade.decisions import list_decisions
 
-        for dec in list_decisions(customer_id, company_id=company_id, status="生效", limit=2):
+        for dec in list_decisions(customer_id, company_id=company_id, status="生效", limit=20):
             s = str(dec.get("summary") or "").strip()
-            if not s or contains_family_terms(s):
+            if not s or contains_sensitive_terms(s):
                 continue
             dt = str(dec.get("happened_at") or "")[:10]
             dt_part = f"（{dt}）" if dt else ""
             decision_lines.append(f"- [历史结论]{dt_part} {s[:80]}")
+            if len(decision_lines) >= 2:
+                break
     except Exception:
         decision_lines = []
 

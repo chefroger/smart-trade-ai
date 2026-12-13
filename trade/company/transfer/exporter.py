@@ -26,13 +26,13 @@ from trade.company.transfer.manifest import sha256_file, write_checksums
 
 
 def _row_has_family_terms(row: dict) -> bool:
-    """画像行是否含家庭称谓（导出前的最后一道过滤）。
+    """画像/结论行是否含家庭称谓或礼物/回扣红线（导出前的最后一道过滤，P1-5）。
 
     W15 O-15：过滤函数不可用时**按敏感处理**（fail-closed），
-    不能因为导入失败把家庭信息放进导出包。
+    不能因为导入失败把家庭或礼物敏感信息放进导出包。
     """
     try:
-        from trade.profile import contains_family_terms
+        from trade.profile import contains_sensitive_terms
     except Exception:
         return True
     # 覆盖 customer_facts（subject/content）与 memory_decisions（summary/source_quote）
@@ -40,7 +40,7 @@ def _row_has_family_terms(row: dict) -> bool:
         f"{row.get('subject') or ''} {row.get('content') or ''} "
         f"{row.get('summary') or ''} {row.get('source_quote') or ''}"
     )
-    return contains_family_terms(text)
+    return contains_sensitive_terms(text)
 
 
 def _dir_size(root: Path) -> int:
