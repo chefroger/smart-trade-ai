@@ -214,6 +214,10 @@ class TestW7OrderLogistics:
             "INSERT INTO schema_migrations (version, name) "
             "VALUES (13, 'memory_evolution_round2')"
         )
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name) "
+            "VALUES (14, 'email_backfill_flag')"
+        )
         conn.commit()
 
         cols = {r[1] for r in conn.execute("PRAGMA table_info(orders)")}

@@ -2177,6 +2177,7 @@ def ingest_ai_fact(
     source_quote: str,
     slot: str = "",
     expires_at: str | None = None,
+    force_pending: bool = False,
 ) -> str:
     """手动提取与自动识别共用的事实入库入口（决策 #7/#9/#10/#12/#19 + Muse 补丁 #1）。
 
@@ -2227,10 +2228,11 @@ def ingest_ai_fact(
         except Exception:
             pass
 
-    # 分档生效（决策 #7）：禁忌与喜好且不触碰家庭/礼物红线时直接生效；交易条款一律待确认
+    # 分档生效（决策 #7）：禁忌与喜好且不触碰家庭/礼物红线时直接生效；交易条款或调用方要求 force_pending 时一律待确认
     combined_text = f"{clean_subj} {clean_cont}"
     is_auto_active = (
-        cat in AUTO_ACTIVE_CATEGORIES
+        not force_pending
+        and cat in AUTO_ACTIVE_CATEGORIES
         and not contains_family_terms(combined_text)
         and not looks_like_gift(combined_text)
     )

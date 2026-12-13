@@ -166,17 +166,24 @@ def find_customer_matches(from_addr: str, to_addrs: list[str]) -> list[tuple[int
 # ==== 邮件入库 ====
 
 
-def insert_email_ignore(conn: sqlite3.Connection, mailbox_id: int, msg: dict) -> int | None:
-    """INSERT OR IGNORE；重复 message_id 不更新正文（D1）。"""
+def insert_email_ignore(
+    conn: sqlite3.Connection,
+    mailbox_id: int,
+    msg: dict,
+    *,
+    is_backfill: bool = False,
+) -> int | None:
+    """INSERT OR IGNORE；重复 message_id 不更新正文（D1）。首拉历史邮件标记 is_backfill=1。"""
     to_list = msg.get("to_addrs") or []
     to_json = json.dumps(to_list, ensure_ascii=False)
     uid = msg.get("uid")
     uid_s = str(uid) if uid is not None else None
+    backfill_flag = 1 if is_backfill else 0
     conn.execute(
         """
         INSERT OR IGNORE INTO emails
-        (mailbox_id, message_id, uid, from_addr, to_addrs, subject, snippet, body_text, received_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (mailbox_id, message_id, uid, from_addr, to_addrs, subject, snippet, body_text, received_at, is_backfill)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             mailbox_id,
@@ -188,6 +195,7 @@ def insert_email_ignore(conn: sqlite3.Connection, mailbox_id: int, msg: dict) ->
             msg.get("snippet") or "",
             msg.get("body_text") or "",
             msg.get("received_at") or "",
+            backfill_flag,
         ),
     )
     row = conn.execute(
@@ -226,13 +234,15 @@ def _ingest_message(
     conn: sqlite3.Connection,
     mailbox_id: int,
     msg: dict,
+    *,
+    is_backfill: bool = False,
 ) -> tuple[bool, int]:
     """单封入库+匹配；返回 (是否新插入邮件, 本封新增匹配数)。"""
     before = conn.execute(
         "SELECT COUNT(*) AS c FROM emails WHERE mailbox_id = ?",
         (mailbox_id,),
     ).fetchone()["c"]
-    email_id = insert_email_ignore(conn, mailbox_id, msg)
+    email_id = insert_email_ignore(conn, mailbox_id, msg, is_backfill=is_backfill)
     if email_id is None:
         return False, 0
     after = conn.execute(
@@ -495,7 +505,9 @@ def pull_one(mailbox_id: int) -> dict[str, Any]:
                 # 超时：停拉但不回滚已写入
                 timed_out = True
                 break
-            is_new, matched_n = _ingest_message(conn, mailbox_id, msg)
+            is_new, matched_n = _ingest_message(
+                conn, mailbox_id, msg, is_backfill=is_first_pull,
+            )
             # O-6：去重跳过的不计入 pulled
             if is_new:
                 pulled += 1

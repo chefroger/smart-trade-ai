@@ -55,6 +55,10 @@ def _fresh_db(tmp_path: Path) -> Path:
         "INSERT INTO schema_migrations (version, name) "
         "VALUES (13, 'memory_evolution_round2')"
     )
+    conn.execute(
+        "INSERT INTO schema_migrations (version, name) "
+        "VALUES (14, 'email_backfill_flag')"
+    )
     conn.execute("ALTER TABLE conversations ADD COLUMN context TEXT DEFAULT ''")
     conn.execute("ALTER TABLE conversations ADD COLUMN customer_id INTEGER")
     # 与 _needs_schema_work / _add_context_column 对齐：缺 is_important 也会触发备份

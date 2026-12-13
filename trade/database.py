@@ -345,6 +345,7 @@ CREATE TABLE IF NOT EXISTS emails (
     received_at TEXT,
     company_id INTEGER,
     customer_id INTEGER,
+    is_backfill INTEGER NOT NULL DEFAULT 0,
     created_at TEXT DEFAULT (datetime('now', 'localtime')),
     UNIQUE(mailbox_id, message_id)
 );
@@ -1084,7 +1085,7 @@ _EXPECTED_TABLES = frozenset({
 })
 
 # 已知迁移版本集合；_needs_schema_work 与 _apply_pending_migrations 共用
-_KNOWN_MIGRATION_VERSIONS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13})
+_KNOWN_MIGRATION_VERSIONS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14})
 
 
 def _needs_schema_work(conn: sqlite3.Connection) -> bool:
@@ -1275,6 +1276,8 @@ def _apply_pending_migrations(conn: sqlite3.Connection) -> int:
         (12, "memory_partial_unique_and_recover_expired", ""),
         # v13：记忆进化第二轮（邮件识别水位 last_email_id + L3 历史结论摘要表 memory_decisions）
         (13, "memory_evolution_round2", ""),
+        # v14：emails 补 is_backfill 标记（首拉历史邮件绝不进入自动识别回扫，P1-1）
+        (14, "email_backfill_flag", ""),
     ]
 
     # 获取已应用的版本
@@ -1310,6 +1313,8 @@ def _apply_pending_migrations(conn: sqlite3.Connection) -> int:
             _migrate_memory_partial_unique_v12(conn)
         elif version == 13:
             _migrate_memory_round2_v13(conn)
+        elif version == 14:
+            _migrate_email_backfill_flag_v14(conn)
         else:
             conn.executescript(sql)
         conn.execute(
@@ -1734,6 +1739,19 @@ def _migrate_memory_round2_v13(conn: sqlite3.Connection) -> None:
         "ON memory_decisions(company_id, customer_id, status, happened_at DESC)"
     )
     _ensure_decisions_partial_unique_index(conn)
+
+
+def _migrate_email_backfill_flag_v14(conn: sqlite3.Connection) -> None:
+    """迁移 14：emails 表补 is_backfill 列（首拉历史标记，默认 0，只做加法、幂等安全）。"""
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(emails)")}
+    except sqlite3.Error:
+        return
+    # 仅当表已存在且缺列时追加，避免新库重复 ADD COLUMN 报错
+    if cols and "is_backfill" not in cols:
+        conn.execute(
+            "ALTER TABLE emails ADD COLUMN is_backfill INTEGER NOT NULL DEFAULT 0"
+        )
 
 
 def init_db() -> Path:
