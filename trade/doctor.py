@@ -1097,6 +1097,27 @@ def check_memory_curation(*, metrics: dict | None = None) -> list[CheckResult]:
     consec = int(metrics.get("consecutive_high_fail_days") or 0)
     detail = f"近 7 天识别调用 {calls} 次，失败 {failures} 次（失败率 {rate:.1%}）"
 
+    # C7 + C12：补充跨重启水位熔断状态与当日邮件调用上限触发计数（仅实读不虚报）
+    breaker_warn = False
+    try:
+        from trade.memory_curation import get_breaker_status
+
+        b_info = get_breaker_status()
+        active_conv = len(b_info.get("conversation_breakers") or {})
+        active_email = len(b_info.get("email_breakers") or {})
+        trips = int(b_info.get("total_trips") or 0)
+        cap_skips = int(b_info.get("today_email_cap_skips") or 0)
+        if active_conv or active_email or trips:
+            breaker_warn = True
+            detail += (
+                f"；水位熔断活跃（对话 {active_conv} / 邮件 {active_email}，"
+                f"累计熔断 {trips} 次）"
+            )
+        if cap_skips > 0:
+            detail += f"；今日邮件超上限跳过 {cap_skips} 封"
+    except Exception:
+        pass
+
     # 连续 3 天失败率超过 20% 标红告警（但不阻断安装/启动）
     if metrics.get("alert"):
         return [
@@ -1104,6 +1125,15 @@ def check_memory_curation(*, metrics: dict | None = None) -> list[CheckResult]:
                 "记忆整理健康度",
                 STATUS_FAIL,
                 f"{detail}；连续 {consec} 天失败率超过 20%",
+                fatal=False,
+            )
+        ]
+    if breaker_warn:
+        return [
+            CheckResult(
+                "记忆整理健康度",
+                STATUS_WARN,
+                detail,
                 fatal=False,
             )
         ]

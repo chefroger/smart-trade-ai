@@ -269,22 +269,25 @@ def rematch_unmatched_emails(
     mailbox_id: int | None = None,
     *,
     conn: sqlite3.Connection | None = None,
+    newly_matched_out: dict[int, list[int]] | None = None,
 ) -> int:
     """对尚未挂客户的已入库邮件重新跑匹配（改客户邮箱后无需等新信）。
 
     只填 ``customer_id IS NULL`` 的行，不覆盖已有关联。返回新挂上的封数。
     支持传入调用方已打开的 ``conn``（如 pull_one 事务内），避免跨连接写锁自死锁与连接泄漏。
+    C4（M7-2）：对非首拉回填（is_backfill=0）的新补绑邮件按公司触发定向识别，避免因 id<=水位永不识别。
     """
     own_conn = conn is None
     if own_conn:
         # 调用方未传入连接时自行开启，并在 finally 中关闭
         conn = get_connection()
+    rematched_non_backfill: dict[int, list[int]] = {}
     try:
         if mailbox_id is not None:
             # 仅重匹配指定邮箱下未归属客户的邮件
             rows = conn.execute(
                 """
-                SELECT id, from_addr, to_addrs FROM emails
+                SELECT id, from_addr, to_addrs, COALESCE(is_backfill, 0) AS is_backfill FROM emails
                 WHERE mailbox_id = ? AND customer_id IS NULL
                 """,
                 (mailbox_id,),
@@ -293,7 +296,7 @@ def rematch_unmatched_emails(
             # 全局重匹配所有未归属客户的邮件
             rows = conn.execute(
                 """
-                SELECT id, from_addr, to_addrs FROM emails
+                SELECT id, from_addr, to_addrs, COALESCE(is_backfill, 0) AS is_backfill FROM emails
                 WHERE customer_id IS NULL
                 """
             ).fetchall()
@@ -313,14 +316,29 @@ def rematch_unmatched_emails(
             # 挂接成功后累计计数
             if attach_matches(conn, int(row["id"]), pairs):
                 fixed += 1
+                if int(row["is_backfill"] or 0) == 0:
+                    comp_id = int(pairs[0][0])
+                    rematched_non_backfill.setdefault(comp_id, []).append(int(row["id"]))
+        if newly_matched_out is not None:
+            for comp_id, eids in rematched_non_backfill.items():
+                newly_matched_out.setdefault(comp_id, []).extend(eids)
         # 仅当本函数自管连接时提交事务；外部传入连接由外层统一提交
         if own_conn:
             conn.commit()
-        return fixed
     finally:
         # 自建连接必须确保关闭，防止句柄泄漏
         if own_conn and conn is not None:
             conn.close()
+    # 独立调用（如修改客户邮箱触发补绑）提交后非阻塞调度定向识别
+    if own_conn and rematched_non_backfill:
+        try:
+            from trade.memory_curation import schedule_rematched_emails
+
+            for comp_id, eids in rematched_non_backfill.items():
+                schedule_rematched_emails(comp_id, eids)
+        except Exception:
+            pass
+    return fixed
 
 
 # ==== Mailbox CRUD ====
@@ -523,7 +541,10 @@ def pull_one(mailbox_id: int) -> dict[str, Any]:
                         max_ingested_uid = uid_i
 
         # 复用当前事务连接回填未挂客户邮件，避免新开连接撞上本连接未提交的写锁
-        matched_total += rematch_unmatched_emails(mailbox_id, conn=conn)
+        rematched_by_company: dict[int, list[int]] = {}
+        matched_total += rematch_unmatched_emails(
+            mailbox_id, conn=conn, newly_matched_out=rematched_by_company,
+        )
 
         now = datetime.now().astimezone().replace(microsecond=0).isoformat()
 
@@ -600,6 +621,7 @@ def pull_one(mailbox_id: int) -> dict[str, Any]:
             mailbox_id,
             is_first_pull=is_first_pull,
             has_new=bool(pulled > 0 or matched_total > 0),
+            rematched_by_company=rematched_by_company,
         )
         return {"pulled": pulled, "matched": matched_total}
     finally:
@@ -612,15 +634,24 @@ def _post_pull_email_curation(
     *,
     is_first_pull: bool,
     has_new: bool,
+    rematched_by_company: dict[int, list[int]] | None = None,
 ) -> None:
     """M7：邮箱同步提交后初始化邮件水位或非阻塞调度新邮件识别；任何异常静默降级不挡同步。"""
-    if not is_first_pull and not has_new:
+    if not is_first_pull and not has_new and not rematched_by_company:
         return
     try:
         from trade.memory_curation import (
             init_email_watermark_if_missing,
             schedule_email_curation,
+            schedule_rematched_emails,
         )
+
+        if is_first_pull:
+            # C4（M7-2）：首拉无论是否为空或全未绑定，为全部公司初始化水位，防下一封真实新邮件被首初始化吞掉
+            co_rows = conn.execute("SELECT id FROM companies").fetchall()
+            for r in co_rows:
+                init_email_watermark_if_missing(int(r["id"]))
+            return
 
         rows = conn.execute(
             "SELECT DISTINCT company_id FROM emails "
@@ -629,11 +660,11 @@ def _post_pull_email_curation(
         ).fetchall()
         for r in rows:
             cid = int(r["company_id"])
-            if is_first_pull:
-                # 首次拉取历史邮件仅推进水位，绝不回扫老邮件烧 Token
-                init_email_watermark_if_missing(cid)
-            else:
-                schedule_email_curation(cid)
+            schedule_email_curation(cid)
+        if rematched_by_company:
+            for cid, eids in rematched_by_company.items():
+                if eids:
+                    schedule_rematched_emails(int(cid), eids)
     except Exception:
         pass
 

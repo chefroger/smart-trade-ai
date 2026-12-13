@@ -979,6 +979,17 @@ def import_company(zip_path: Path, *, target_company_id: int | None = None,
                 existing_dec_buckets.setdefault(dkey, []).append(int(er["id"]))
 
             for row in source_tables.get("memory_decisions") or []:
+                # C8（M8-1）：导入端统一家庭/礼物红线过滤（fail-closed），脏包敏感结论绝不入库
+                try:
+                    from trade.privacy_terms import contains_sensitive_terms
+
+                    _dec_text = f"{row.get('summary') or ''} {row.get('source_quote') or ''}"
+                    if contains_sensitive_terms(_dec_text):
+                        dec_skipped += 1
+                        continue
+                except Exception:
+                    dec_skipped += 1
+                    continue
                 mapped_cust = customer_map.get(row.get("customer_id"))
                 if not mapped_cust:
                     dec_skipped += 1

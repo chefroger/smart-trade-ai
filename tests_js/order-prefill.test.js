@@ -58,3 +58,81 @@ test('M6: 编辑订单模式不触发自动预填，仅新建模式渲染 #order
     assert.ok(fnBody.includes("_loadOrderPrefill(presetCid)"), '带 presetCid 时应自动预填');
     assert.ok(fnBody.includes("_loadOrderPrefill(sel.value)"), '切换客户下拉时应触发预填');
 });
+
+function _makePrefillHarness(apiImpl) {
+    const dom = {
+        'order-prefill-bar': { style: { display: 'none' }, innerHTML: '' },
+        'order-customer': { value: '1' },
+        'order-payment': { value: '', dataset: {} },
+        'order-incoterm': { value: '', dataset: {} },
+        'order-port': { value: '', dataset: {} },
+        'order-lead-time': { value: '', dataset: {} },
+    };
+    const ctx = {
+        $: (id) => dom[id] || null,
+        api: apiImpl,
+        esc: (s) => String(s || '').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
+        currentLang: 'zh',
+    };
+    vm.runInNewContext(custSrc.slice(start, end), ctx);
+    return { dom, _loadOrderPrefill: ctx._loadOrderPrefill };
+}
+
+test('C1 M6-1: 切换客户竞态（A 响应晚到、B 响应先到）丢弃 A，表单只留 B 的条款', async () => {
+    let resolveA;
+    let resolveB;
+    const h = _makePrefillHarness((_method, url) => {
+        if (url.includes('/customers/1/')) {
+            return new Promise((r) => { resolveA = r; });
+        }
+        if (url.includes('/customers/2/')) {
+            return new Promise((r) => { resolveB = r; });
+        }
+        return Promise.resolve(null);
+    });
+
+    h.dom['order-customer'].value = '1';
+    const pA = h._loadOrderPrefill('1');
+    h.dom['order-customer'].value = '2';
+    const pB = h._loadOrderPrefill('2');
+
+    // B 先返回
+    resolveB({ fields: { payment_terms: '100% L/C', incoterm: 'CIF Hamburg' }, extra_terms: [], latest_order_ref: 'B-001' });
+    await pB;
+    assert.equal(h.dom['order-payment'].value, '100% L/C');
+    assert.equal(h.dom['order-incoterm'].value, 'CIF Hamburg');
+    assert.ok(h.dom['order-prefill-bar'].innerHTML.includes('B-001'));
+
+    // A 晚到返回：必须被丢弃，不能覆盖 B
+    resolveA({ fields: { payment_terms: '30% T/T', incoterm: 'FOB Ningbo' }, extra_terms: [], latest_order_ref: 'A-999' });
+    await pA;
+    assert.equal(h.dom['order-payment'].value, '100% L/C');
+    assert.equal(h.dom['order-incoterm'].value, 'CIF Hamburg');
+    assert.ok(!h.dom['order-prefill-bar'].innerHTML.includes('A-999'));
+});
+
+test('C2 M6-2: A 预填成功后切 B 且 B 拉取失败，立即清空 A 的残留预填与参考条', async () => {
+    const h = _makePrefillHarness((_method, url) => {
+        if (url.includes('/customers/1/')) {
+            return Promise.resolve({
+                fields: { payment_terms: '30% T/T', incoterm: 'FOB Ningbo' },
+                extra_terms: [],
+                latest_order_ref: 'A-001',
+            });
+        }
+        // B 拉取失败返回 null
+        return Promise.resolve(null);
+    });
+
+    h.dom['order-customer'].value = '1';
+    await h._loadOrderPrefill('1');
+    assert.equal(h.dom['order-payment'].value, '30% T/T');
+    assert.equal(h.dom['order-prefill-bar'].style.display, 'block');
+
+    h.dom['order-customer'].value = '2';
+    await h._loadOrderPrefill('2');
+    assert.equal(h.dom['order-payment'].value, '');
+    assert.equal(h.dom['order-incoterm'].value, '');
+    assert.equal(h.dom['order-prefill-bar'].style.display, 'none');
+    assert.equal(h.dom['order-prefill-bar'].innerHTML, '');
+});

@@ -220,11 +220,175 @@ def add_suppression(company_id: int, kind: str, fingerprint: str) -> None:
 # 3. 识别水位（按公司记录，单调推进）与每日指标（供 trade doctor 观测）
 # ============================================================================
 
-# 新 P2-2：进程级熔断表（company_id -> 水位写入失败时已处理到的批末 conv_id / email_id），
-# 防止 DB 可读不可写时跨多次 catch_up 调用重复对同一批烧 LLM token
+# 新 P2-2 + C12：可落盘跨重启的水位熔断表（company_id -> 水位写失败时已处理到的批末 conv_id / email_id），
+# 防止 DB 可读不可写时跨多次 catch_up 调用甚至进程重启后重复对同一批烧 LLM token
 _WATERMARK_FAIL_SKIP: dict[int, int] = {}
 _EMAIL_WATERMARK_FAIL_SKIP: dict[int, int] = {}
 _INFLIGHT_EMAIL_COMPANIES: set[int] = set()
+_PENDING_EMAIL_COMPANIES: set[int] = set()
+
+_BREAKER_LOCK = threading.Lock()
+_BREAKER_LOADED_PATH: str = ""
+_BREAKER_TOTAL_TRIPS: int = 0
+_DAILY_EMAIL_CALLS: dict[str, int] = {}
+_DAILY_EMAIL_CAP_SKIPS: dict[str, int] = {}
+_DEFAULT_DAILY_EMAIL_CURATION_LIMIT = 50
+_MAX_EMAIL_CURATION_CHARS = 8000
+
+
+def _breaker_state_path() -> Path | None:
+    """C12：返回跨重启水位熔断与每日邮件配额落盘文件路径（<TRADE_HOME>/data/curation_breakers.json）。"""
+    try:
+        from trade.post_install.skills import _get_trade_home
+
+        return _get_trade_home() / "data" / "curation_breakers.json"
+    except Exception:
+        return None
+
+
+def _ensure_breaker_loaded(*, force: bool = False) -> None:
+    """按当前 TRADE_HOME 路径懒加载落盘的熔断与配额状态；仅在路径切换或显式重载时读取。"""
+    global _BREAKER_LOADED_PATH, _BREAKER_TOTAL_TRIPS
+    path = _breaker_state_path()
+    path_key = str(path) if path is not None else ""
+    with _BREAKER_LOCK:
+        if not force and path_key == _BREAKER_LOADED_PATH:
+            return
+        _BREAKER_LOADED_PATH = path_key
+        _WATERMARK_FAIL_SKIP.clear()
+        _EMAIL_WATERMARK_FAIL_SKIP.clear()
+        _BREAKER_TOTAL_TRIPS = 0
+        _DAILY_EMAIL_CALLS.clear()
+        _DAILY_EMAIL_CAP_SKIPS.clear()
+        if path is None or not path.is_file():
+            return
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(raw, dict):
+            return
+        for k, v in (raw.get("conversation_breakers") or {}).items():
+            try:
+                _WATERMARK_FAIL_SKIP[int(k)] = int(v)
+            except (TypeError, ValueError):
+                pass
+        for k, v in (raw.get("email_breakers") or {}).items():
+            try:
+                _EMAIL_WATERMARK_FAIL_SKIP[int(k)] = int(v)
+            except (TypeError, ValueError):
+                pass
+        try:
+            _BREAKER_TOTAL_TRIPS = max(0, int(raw.get("total_trips") or 0))
+        except (TypeError, ValueError):
+            _BREAKER_TOTAL_TRIPS = 0
+        for k, v in (raw.get("daily_email_calls") or {}).items():
+            try:
+                _DAILY_EMAIL_CALLS[str(k)] = max(0, int(v))
+            except (TypeError, ValueError):
+                pass
+        for k, v in (raw.get("daily_email_cap_skips") or {}).items():
+            try:
+                _DAILY_EMAIL_CAP_SKIPS[str(k)] = max(0, int(v))
+            except (TypeError, ValueError):
+                pass
+
+
+def reload_breaker_state() -> None:
+    """显式从磁盘重载熔断与每日配额状态（供测试模拟进程重启后恢复）。"""
+    _ensure_breaker_loaded(force=True)
+
+
+def _save_breaker_state() -> None:
+    """将水位熔断与当日邮件配额计数原子落盘为 UTF-8 JSON（独立于 SQLite，DB 不可写时仍生效）。"""
+    path = _breaker_state_path()
+    if path is None:
+        return
+    with _BREAKER_LOCK:
+        # 每日计数仅保留最近 14 天，防止文件无限增长
+        recent_calls = dict(sorted(_DAILY_EMAIL_CALLS.items())[-14:])
+        recent_skips = dict(sorted(_DAILY_EMAIL_CAP_SKIPS.items())[-14:])
+        payload = {
+            "conversation_breakers": {str(k): int(v) for k, v in _WATERMARK_FAIL_SKIP.items()},
+            "email_breakers": {str(k): int(v) for k, v in _EMAIL_WATERMARK_FAIL_SKIP.items()},
+            "total_trips": int(_BREAKER_TOTAL_TRIPS),
+            "daily_email_calls": recent_calls,
+            "daily_email_cap_skips": recent_skips,
+            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_path, path)
+    except OSError:
+        _log.warning("memory_curation 写入熔断状态文件失败: %s", path, exc_info=True)
+
+
+def _record_watermark_breaker(kind: str, company_id: int, end_id: int) -> None:
+    """记录水位写入失败熔断并落盘（kind='conversation' | 'email'）。"""
+    global _BREAKER_TOTAL_TRIPS
+    _ensure_breaker_loaded()
+    with _BREAKER_LOCK:
+        target = _EMAIL_WATERMARK_FAIL_SKIP if kind == "email" else _WATERMARK_FAIL_SKIP
+        target[company_id] = max(target.get(company_id, 0), int(end_id))
+        _BREAKER_TOTAL_TRIPS += 1
+    _save_breaker_state()
+
+
+def _clear_watermark_breaker(kind: str, company_id: int) -> None:
+    """水位恢复推进超过熔断值后清理对应熔断条目并落盘。"""
+    _ensure_breaker_loaded()
+    changed = False
+    with _BREAKER_LOCK:
+        target = _EMAIL_WATERMARK_FAIL_SKIP if kind == "email" else _WATERMARK_FAIL_SKIP
+        if company_id in target:
+            target.pop(company_id, None)
+            changed = True
+    if changed:
+        _save_breaker_state()
+
+
+def _daily_email_curation_limit() -> int:
+    """C7：每日邮件识别 LLM 调用总量上限（默认 50，可通过 TRADE_DAILY_EMAIL_CURATION_LIMIT 调整）。"""
+    raw = os.environ.get("TRADE_DAILY_EMAIL_CURATION_LIMIT", "").strip()
+    if raw:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            pass
+    return _DEFAULT_DAILY_EMAIL_CURATION_LIMIT
+
+
+def _consume_daily_email_quota(day_str: str) -> bool:
+    """检查并消耗 1 次当日邮件识别 LLM 配额；超限时累计跳过计数、落盘并返回 False。"""
+    _ensure_breaker_loaded()
+    limit = _daily_email_curation_limit()
+    with _BREAKER_LOCK:
+        used = _DAILY_EMAIL_CALLS.get(day_str, 0)
+        if used >= limit:
+            _DAILY_EMAIL_CAP_SKIPS[day_str] = _DAILY_EMAIL_CAP_SKIPS.get(day_str, 0) + 1
+            exceeded = True
+        else:
+            _DAILY_EMAIL_CALLS[day_str] = used + 1
+            exceeded = False
+    _save_breaker_state()
+    return not exceeded
+
+
+def get_breaker_status(*, day: str | None = None) -> dict[str, Any]:
+    """C7 + C12：返回当前跨重启水位熔断状态与当日邮件调用配额使用情况（供 trade doctor 观测）。"""
+    _ensure_breaker_loaded()
+    day_str = day or date.today().isoformat()
+    with _BREAKER_LOCK:
+        return {
+            "conversation_breakers": dict(_WATERMARK_FAIL_SKIP),
+            "email_breakers": dict(_EMAIL_WATERMARK_FAIL_SKIP),
+            "total_trips": int(_BREAKER_TOTAL_TRIPS),
+            "today_email_calls": int(_DAILY_EMAIL_CALLS.get(day_str, 0)),
+            "today_email_cap_skips": int(_DAILY_EMAIL_CAP_SKIPS.get(day_str, 0)),
+            "daily_email_limit": _daily_email_curation_limit(),
+        }
 
 
 def get_watermark(company_id: int) -> int | None:
@@ -748,6 +912,11 @@ async def curate_turn(
                 # 必须同时具备明确标题、合法具体日期，且 quote 通过原话守卫（至少 2 有效字符且为 query 子串）
                 if not title or not due_date or not _is_valid_source_quote(quote, norm_query, _profile_norm):
                     continue
+                # C5（M7-3）：待办通道同步拦截家庭/礼物敏感词，守住家庭与礼物永不进 AI 红线
+                from trade.privacy_terms import contains_sensitive_terms
+
+                if contains_sensitive_terms(f"{title} {quote}"):
+                    continue
                 fp = make_suppression_fingerprint(company_id, conversation_id, quote)
                 # 已屏蔽（用户删过同对话此条）或同指纹已存在则跳过
                 if is_suppressed(company_id, "todo", fp) or _todo_fingerprint_exists(conn, company_id, fp):
@@ -932,10 +1101,12 @@ async def catch_up_company(
         cur_mark = get_watermark(company_id)
         if cur_mark is None:
             break
-        # 新 P2-2：结合进程级熔断水位跳过已尝试但水位写失败的批次，防跨调用重复调 LLM
+        # 新 P2-2 + C12：结合跨重启落盘熔断水位跳过已尝试但水位写失败的批次，防重复调 LLM
+        _ensure_breaker_loaded()
         skip_mark = _WATERMARK_FAIL_SKIP.get(company_id, 0)
         if cur_mark >= skip_mark and skip_mark > 0:
-            _WATERMARK_FAIL_SKIP.pop(company_id, None)
+            _clear_watermark_breaker("conversation", company_id)
+            skip_mark = 0
         effective_mark = max(cur_mark, skip_mark)
 
         conn = None
@@ -973,11 +1144,11 @@ async def catch_up_company(
                 errors += 1
             processed += 1
 
-        # 新 P2-2 / P2-7：水位未推进到批末（零推进或部分推进）时：
-        # 写入进程级熔断标记（防跨调用重复烧 token）、如实计入 errors 并记失败指标暴露给 doctor
+        # 新 P2-2 / P2-7 / C12：水位未推进到批末（零推进或部分推进）时：
+        # 写入跨重启落盘熔断标记（防重复烧 token）、如实计入 errors 并记失败指标暴露给 doctor
         after_mark = get_watermark(company_id)
         if after_mark is None or after_mark < conv_ids[-1]:
-            _WATERMARK_FAIL_SKIP[company_id] = max(_WATERMARK_FAIL_SKIP.get(company_id, 0), conv_ids[-1])
+            _record_watermark_breaker("conversation", company_id, conv_ids[-1])
             errors += 1
             record_metric(failed=True, day=ref_day)
             _log.warning(
@@ -1096,26 +1267,30 @@ def start_background_catch_up(*, delay_seconds: float = 15.0) -> None:
 
 _EMAIL_QUOTE_SPLIT_RES = (
     re.compile(r"^\s*On\s+.+wrote:\s*$", re.IGNORECASE),
-    re.compile(r"^\s*-{3,}\s*Original Message\s*-{3,}\s*$", re.IGNORECASE),
-    re.compile(r"^\s*-{3,}\s*原始邮件\s*-{3,}\s*$"),
-    re.compile(r"^\s*-{3,}\s*Forwarded message\s*-{3,}\s*$", re.IGNORECASE),
-    re.compile(r"^\s*发件人\s*[:：]\s*.+$"),
+    re.compile(r"^\s*(?:在\s*)?\d{4}[-/年].+写道\s*[:：]\s*$"),
+    re.compile(r"^\s*在\s+.+写道\s*[:：]\s*$"),
+    re.compile(r"^\s*-{2,}\s*Original Message\s*-{2,}\s*$", re.IGNORECASE),
+    re.compile(r"^\s*-{2,}\s*原始邮件\s*-{2,}\s*$"),
+    re.compile(r"^\s*-{2,}\s*Forwarded message\s*-{2,}\s*$", re.IGNORECASE),
+    re.compile(r"^\s*-{2,}\s*(?:转发的邮件|转发邮件)\s*-{2,}\s*$"),
 )
 _EMAIL_HEADER_FROM_RE = re.compile(r"^\s*From\s*:\s*.+$", re.IGNORECASE)
 _EMAIL_HEADER_SENT_RE = re.compile(r"^\s*(?:Sent|Date)\s*:\s*.+$", re.IGNORECASE)
+_EMAIL_ZH_HEADER_FROM_RE = re.compile(r"^\s*发件人\s*[:：]\s*.+$")
+_EMAIL_ZH_HEADER_NEXT_RE = re.compile(r"^\s*(?:发送时间|日期|时间|收件人|主题)\s*[:：]\s*.+$")
 _EMAIL_ADDR_ANGLE_RE = re.compile(r"<\s*([^<>\s]+@[^<>\s]+)\s*>")
 _EMAIL_ADDR_PLAIN_RE = re.compile(r"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})")
 
 
-def strip_email_quoted_reply(body_text: str, *, max_chars: int = 2000) -> str:
-    """M7：剥离邮件正文中的历史引用回复链与 `>` 引用行，只保留最新一封正文并截断长度。"""
+def strip_email_quoted_reply(body_text: str, *, max_chars: int = _MAX_EMAIL_CURATION_CHARS) -> str:
+    """M7（C6）：剥离邮件正文中的中英文历史引用回复链与 `>` 引用行；max_chars<=0 时不截断。"""
     raw = str(body_text or "").replace("\r\n", "\n").replace("\r", "\n")
     if not raw.strip():
         return ""
     lines = raw.split("\n")
     kept: list[str] = []
     for idx, line in enumerate(lines):
-        # 命中中英文历史引用头，直接截断其后所有历史链
+        # 命中中英文历史引用/转发头，直接截断其后所有历史链
         if any(pat.match(line) for pat in _EMAIL_QUOTE_SPLIT_RES):
             break
         # 命中 Outlook 风格 `From: ...` 且紧随 `Sent:` / `Date:`，视为历史引用头
@@ -1123,13 +1298,18 @@ def strip_email_quoted_reply(body_text: str, *, max_chars: int = 2000) -> str:
             next_line = lines[idx + 1] if idx + 1 < len(lines) else ""
             if _EMAIL_HEADER_SENT_RE.match(next_line):
                 break
+        # C6：中文「发件人：」仅在紧随「发送时间/日期/收件人/主题」邮件头时切分，避免误伤正文
+        if _EMAIL_ZH_HEADER_FROM_RE.match(line):
+            lookahead = lines[idx + 1 : idx + 3]
+            if any(_EMAIL_ZH_HEADER_NEXT_RE.match(ln) for ln in lookahead):
+                break
         # 跳过以 `>` 开头的逐行引用
         if line.lstrip().startswith(">"):
             continue
         kept.append(line)
     cleaned = "\n".join(kept).strip()
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
-    return cleaned[:max_chars]
+    return cleaned[:max_chars] if max_chars > 0 else cleaned
 
 
 def _extract_email_addr(raw: str) -> str:
@@ -1142,17 +1322,37 @@ def _extract_email_addr(raw: str) -> str:
     return m2.group(1).strip().lower() if m2 else ""
 
 
+def _normalize_email_alias(addr: str) -> str:
+    """C3（M7-1）：归一化邮箱别名（小写、去 +tag 子地址、Gmail 去点号与域名统一）。"""
+    clean = _extract_email_addr(addr)
+    if not clean or "@" not in clean:
+        return ""
+    local, domain = clean.split("@", 1)
+    if "+" in local:
+        local = local.split("+", 1)[0]
+    if domain in ("gmail.com", "googlemail.com"):
+        local = local.replace(".", "")
+        domain = "gmail.com"
+    return f"{local}@{domain}"
+
+
 def _detect_email_direction(conn: sqlite3.Connection, mailbox_id: int, from_addr: str) -> str:
-    """比对 mailboxes.email 与 emails.from_addr，判定我方发件（outbound）或客户来信（inbound）。"""
-    sender = _extract_email_addr(from_addr)
+    """C3（M7-1）：比对 mailboxes.email_address/username 归一化别名与 from_addr；不确定一律保守判 inbound。"""
+    sender = _normalize_email_alias(from_addr)
     if not sender:
         return "inbound"
     try:
         row = conn.execute(
-            "SELECT email_address FROM mailboxes WHERE id = ?", (int(mailbox_id),),
+            "SELECT email_address, username FROM mailboxes WHERE id = ?", (int(mailbox_id),),
         ).fetchone()
-        own_addr = _extract_email_addr(row["email_address"] if row else "")
-        if own_addr and own_addr == sender:
+        if not row:
+            return "inbound"
+        own_addrs: set[str] = set()
+        for col in ("email_address", "username"):
+            norm_a = _normalize_email_alias(row[col] or "")
+            if norm_a:
+                own_addrs.add(norm_a)
+        if sender in own_addrs:
             return "outbound"
     except sqlite3.Error:
         pass
@@ -1279,14 +1479,30 @@ async def curate_email(
             conn.close()
 
     subject = str(mail_dict.get("subject") or "").strip()
-    body_clean = strip_email_quoted_reply(str(mail_dict.get("body_text") or ""))
+    # C6（M7-4）：完整剥离历史引用且不静默截断；超过 8000 字整封降级跳过并记告警日志，绝不静默丢条款
+    body_clean = strip_email_quoted_reply(str(mail_dict.get("body_text") or ""), max_chars=0)
     source_text = f"{subject}\n{body_clean}".strip()
+    if len(source_text) > _MAX_EMAIL_CURATION_CHARS:
+        _log.warning(
+            "memory_curation 邮件正文过长（%d > %d 字），为避免静默截断遗漏条款整封降级跳过 company=%s email=%s",
+            len(source_text), _MAX_EMAIL_CURATION_CHARS, company_id, email_id,
+        )
+        advance_email_watermark(company_id, email_id)
+        return {"status": "too_long", "created_todos": 0, "completed_ai": 0, "hinted_manual": 0, "created_facts": 0}
     hit, hit_cats = prefilter(source_text, keywords=keywords)
     if not hit:
         advance_email_watermark(company_id, email_id)
         return {"status": "filtered", "created_todos": 0, "completed_ai": 0, "hinted_manual": 0, "created_facts": 0}
 
     ref_date = today or date.today()
+    # C7（M7-5）：每日邮件 LLM 调用总量护栏，超限静默跳过并暴露给 trade doctor
+    if not _consume_daily_email_quota(ref_date.isoformat()):
+        _log.warning(
+            "memory_curation 当日邮件识别调用已达上限（%d），跳过 company=%s email=%s",
+            _daily_email_curation_limit(), company_id, email_id,
+        )
+        advance_email_watermark(company_id, email_id)
+        return {"status": "daily_limit_exceeded", "created_todos": 0, "completed_ai": 0, "hinted_manual": 0, "created_facts": 0}
     weekday_label = _WEEKDAY_CN[ref_date.weekday()]
     dir_hint = (
         "我方发出的邮件（重点提取我方明确承诺与已确认条款）"
@@ -1301,7 +1517,7 @@ async def curate_email(
         f"【今天日期】{ref_date.isoformat()}（{weekday_label}）\n"
         f"【当前客户】{customer_name or '已绑定客户'}\n"
         f"【邮件方向】{dir_hint}\n"
-        f"【邮件主题与最新正文（已剥离历史引用）】\n{source_text[:2000]}\n\n"
+        f"【邮件主题与最新正文（已剥离历史引用）】\n{source_text}\n\n"
         f"【当前未完成待办】\n" + ("\n".join(todo_lines) if todo_lines else "（无）")
     )
     messages = [
@@ -1355,6 +1571,11 @@ async def curate_email(
                 due_date = _valid_iso_date(item.get("due_date"))
                 quote = str(item.get("quote") or "").strip()[:300]
                 if not title or not due_date or not _is_valid_source_quote(quote, norm_source, _profile_norm):
+                    continue
+                # C5（M7-3）：邮件待办同步拦截家庭/礼物敏感词
+                from trade.privacy_terms import contains_sensitive_terms
+
+                if contains_sensitive_terms(f"{title} {quote}"):
                     continue
                 fp = make_email_suppression_fingerprint(company_id, email_id, quote)
                 if is_suppressed(company_id, "todo", fp) or _todo_fingerprint_exists(conn, company_id, fp):
@@ -1530,9 +1751,11 @@ async def catch_up_company_emails(
         cur_mark = get_email_watermark(company_id)
         if cur_mark is None:
             break
+        _ensure_breaker_loaded()
         skip_mark = _EMAIL_WATERMARK_FAIL_SKIP.get(company_id, 0)
         if cur_mark >= skip_mark and skip_mark > 0:
-            _EMAIL_WATERMARK_FAIL_SKIP.pop(company_id, None)
+            _clear_watermark_breaker("email", company_id)
+            skip_mark = 0
         effective_mark = max(cur_mark, skip_mark)
 
         conn = None
@@ -1569,9 +1792,7 @@ async def catch_up_company_emails(
 
         after_mark = get_email_watermark(company_id)
         if after_mark is None or after_mark < email_ids[-1]:
-            _EMAIL_WATERMARK_FAIL_SKIP[company_id] = max(
-                _EMAIL_WATERMARK_FAIL_SKIP.get(company_id, 0), email_ids[-1]
-            )
+            _record_watermark_breaker("email", company_id, email_ids[-1])
             errors += 1
             record_metric(failed=True, day=ref_day)
             _log.warning(
@@ -1587,23 +1808,35 @@ async def catch_up_company_emails(
 
 
 def schedule_email_curation(company_id: int) -> None:
-    """邮件增量同步提交后在后台非阻塞触发识别；任何异常只记日志，绝不影响同步返回。"""
+    """邮件增量同步提交后在后台非阻塞触发识别；C4：在跑期间收到新触发登记复查队列，收尾不丢触发。"""
     if _is_auto_curation_disabled():
         return
     cid = int(company_id)
     with _INFLIGHT_LOCK:
         if cid in _INFLIGHT_EMAIL_COMPANIES:
+            # C4（M7-2）：正在执行时记录待复查标记，收尾前自动再跑一轮，避免吞掉新到达邮件
+            _PENDING_EMAIL_COMPANIES.add(cid)
             return
         _INFLIGHT_EMAIL_COMPANIES.add(cid)
 
     async def _runner() -> None:
         try:
-            await catch_up_company_emails(cid, limit=20)
-        except Exception:
-            _log.warning("memory_curation 后台邮件识别异常 company=%s", cid, exc_info=True)
-        finally:
+            while True:
+                try:
+                    await catch_up_company_emails(cid, limit=20)
+                except Exception:
+                    _log.warning("memory_curation 后台邮件识别异常 company=%s", cid, exc_info=True)
+                with _INFLIGHT_LOCK:
+                    if cid in _PENDING_EMAIL_COMPANIES:
+                        _PENDING_EMAIL_COMPANIES.discard(cid)
+                        continue
+                    _INFLIGHT_EMAIL_COMPANIES.discard(cid)
+                    break
+        except BaseException:
             with _INFLIGHT_LOCK:
+                _PENDING_EMAIL_COMPANIES.discard(cid)
                 _INFLIGHT_EMAIL_COMPANIES.discard(cid)
+            raise
 
     try:
         loop = asyncio.get_running_loop()
@@ -1620,5 +1853,55 @@ def schedule_email_curation(company_id: int) -> None:
         threading.Thread(
             target=_thread_entry,
             name=f"mem-curate-email-{cid}",
+            daemon=True,
+        ).start()
+
+
+async def curate_rematched_emails(
+    company_id: int,
+    email_ids: list[int],
+    *,
+    llm_caller: LlmCaller | None = None,
+    today: date | None = None,
+) -> dict[str, int]:
+    """C4（M7-2）：对补绑客户的非首拉邮件（即使 id <= 水位）逐封定向识别。"""
+    processed = 0
+    errors = 0
+    for eid in sorted({int(x) for x in email_ids if x}):
+        try:
+            res = await curate_email(company_id, eid, llm_caller=llm_caller, today=today)
+            if res.get("status") in ("error", "parse_error", "db_error"):
+                errors += 1
+            processed += 1
+        except Exception:
+            _log.warning("memory_curation 补绑邮件识别异常 company=%s email=%s", company_id, eid, exc_info=True)
+            errors += 1
+    return {"processed": processed, "errors": errors}
+
+
+def schedule_rematched_emails(company_id: int, email_ids: list[int]) -> None:
+    """C4（M7-2）：非阻塞调度补绑客户的非首拉邮件定向识别。"""
+    if _is_auto_curation_disabled() or not email_ids:
+        return
+    cid = int(company_id)
+    ids_copy = [int(x) for x in email_ids if x]
+    if not ids_copy:
+        return
+
+    async def _runner() -> None:
+        try:
+            await curate_rematched_emails(cid, ids_copy)
+        except Exception:
+            _log.warning("memory_curation 后台补绑邮件识别异常 company=%s", cid, exc_info=True)
+
+    try:
+        loop = asyncio.get_running_loop()
+        task = loop.create_task(_runner())
+        _BG_TASKS.add(task)
+        task.add_done_callback(_BG_TASKS.discard)
+    except RuntimeError:
+        threading.Thread(
+            target=lambda: asyncio.run(_runner()),
+            name=f"mem-curate-rematch-{cid}",
             daemon=True,
         ).start()

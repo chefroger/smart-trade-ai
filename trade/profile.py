@@ -962,7 +962,7 @@ def void_fact(fact_id: int, *, customer_id: int, company_id: int) -> dict:
     finally:
         conn.close()
 
-    # 聊天/邮件来源的 AI 事实时按各自口径写入屏蔽指纹，防同对话/同邮件重复生成
+    # C10（M8-3）：聊天/邮件来源的 AI 事实写入双口径屏蔽指纹（绑定归一化 content 与原 quote，防同源换 quote 复活）
     src_type = existing.get("source_type")
     if src_type in ("chat", "email") and existing.get("source_ref") is not None:
         try:
@@ -977,12 +977,11 @@ def void_fact(fact_id: int, *, customer_id: int, company_id: int) -> dict:
                 if src_type == "email"
                 else make_suppression_fingerprint
             )
-            fp = fp_fn(
-                company_id,
-                int(existing["source_ref"]),
-                str(existing.get("source_quote") or existing.get("content") or ""),
-            )
-            add_suppression(company_id, "fact", fp)
+            src_r = int(existing["source_ref"])
+            cont_txt = str(existing.get("content") or "").strip()
+            quo_txt = str(existing.get("source_quote") or "").strip()
+            for txt in {t for t in (cont_txt, quo_txt) if t}:
+                add_suppression(company_id, "fact", fp_fn(company_id, src_r, txt))
         except Exception:
             pass
     return get_fact(fact_id, customer_id=customer_id, company_id=company_id)  # type: ignore[return-value]
@@ -1555,7 +1554,7 @@ def _due_window_todo_lines(
             "SELECT title, due_date FROM todos "
             "WHERE company_id = ? AND customer_id = ? AND done = 0 "
             "AND due_date <> '' AND due_date <= ? "
-            "ORDER BY due_date ASC, id ASC LIMIT 5",
+            "ORDER BY due_date ASC, id ASC LIMIT 15",
             (company_id, customer_id, tomorrow),
         ).fetchall()
     except sqlite3.Error:
@@ -1566,7 +1565,8 @@ def _due_window_todo_lines(
     out: list[str] = []
     for r in rows:
         title = str(r["title"] or "").strip()
-        if not title:
+        # C5（M7-3）：待办注入通道同步拦截家庭/礼物敏感词，守住家庭与礼物永不进 AI 红线
+        if not title or contains_sensitive_terms(title):
             continue
         due = str(r["due_date"] or "").strip()
         if due == today:
@@ -1576,6 +1576,8 @@ def _due_window_todo_lines(
         else:
             tag = f"明天到期({due})"
         out.append(f"- [待办·{tag}] {title}")
+        if len(out) >= 5:
+            break
     return out
 
 
@@ -2208,7 +2210,7 @@ def ingest_ai_fact(
         return "dropped"
     clean_exp = _clean_expires_at(expires_at)
 
-    # 聊天/邮件来源检查屏蔽指纹：用户作废过同对话/同邮件此条事实则跳过（换新源仍可识别）
+    # C10（M8-3）：聊天/邮件来源检查屏蔽指纹（同时查归一化 content 与 quote，防同源换 quote 复活；换源仍可识别）
     if source_type in ("chat", "email") and source_ref is not None:
         try:
             from trade.memory_curation import (
@@ -2222,10 +2224,11 @@ def ingest_ai_fact(
                 if source_type == "email"
                 else make_suppression_fingerprint
             )
-            sup_fp = fp_fn(
-                company_id, int(source_ref), clean_quote or clean_cont
-            )
-            if is_suppressed(company_id, "fact", sup_fp):
+            src_r = int(source_ref)
+            sup_candidates = {fp_fn(company_id, src_r, clean_cont)}
+            if clean_quote:
+                sup_candidates.add(fp_fn(company_id, src_r, clean_quote))
+            if any(is_suppressed(company_id, "fact", sfp) for sfp in sup_candidates):
                 return "suppressed"
         except Exception:
             pass

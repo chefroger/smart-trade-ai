@@ -153,20 +153,30 @@ def ingest_ai_decision(
         if src_type in ("chat", "email") and _contains_trade_term_keywords(clean_summary)
         else "生效"
     )
-    # 检查屏蔽指纹（同对话/同邮件作废过的不再生成）
+    # C10（M8-3）：检查屏蔽指纹（同时按 summary 与 quote 双口径查，同对话/同邮件换 quote 不复活；换源仍可入库）
     if src_type in ("chat", "email") and source_ref is not None:
         try:
             from trade.memory_curation import is_suppressed
 
-            sup_fp = _make_decision_suppression_fp(
-                company_id, src_type, source_ref, clean_quote or clean_summary,
-            )
-            if is_suppressed(company_id, "decision", sup_fp):
+            sup_candidates = {
+                _make_decision_suppression_fp(company_id, src_type, source_ref, clean_summary),
+            }
+            if clean_quote:
+                sup_candidates.add(
+                    _make_decision_suppression_fp(company_id, src_type, source_ref, clean_quote)
+                )
+            if any(is_suppressed(company_id, "decision", sfp) for sfp in sup_candidates):
                 return "suppressed"
         except Exception:
             pass
 
+    from trade.profile import norm as _profile_norm
+
     fp = decision_fingerprint(company_id, customer_id, clean_summary)
+    norm_summary = _profile_norm(clean_summary)
+    legacy_fp = hashlib.sha256(
+        f"dec:{int(company_id)}:{int(customer_id)}:{norm_summary}".encode()
+    ).hexdigest()[:32]
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     hap = str(happened_at or "").strip()[:19] or now
 
@@ -174,14 +184,31 @@ def ingest_ai_decision(
     try:
         conn = get_connection()
         begin_immediate(conn)
-        clash = conn.execute(
-            "SELECT id FROM memory_decisions "
-            "WHERE company_id = ? AND customer_id = ? AND fingerprint = ? AND status <> '已作废'",
-            (company_id, customer_id, fp),
+        # C11（M8-4）：校验 customer_id 归属当前 company_id，防止跨公司错挂
+        owner = conn.execute(
+            "SELECT 1 FROM customers WHERE id = ? AND company_id = ?",
+            (customer_id, company_id),
         ).fetchone()
-        if clash is not None:
-            conn.commit()
-            return "duplicate"
+        if owner is None:
+            conn.rollback()
+            _log.warning(
+                "memory_decisions 拒绝跨公司写入 company=%s customer=%s",
+                company_id, customer_id,
+            )
+            return "dropped"
+        # C9（M8-2）：双口径查重（兼容历史旧指纹 + 归一化 summary 比对，避免存量旧行重复生效）
+        existing_rows = conn.execute(
+            "SELECT id, fingerprint, summary FROM memory_decisions "
+            "WHERE company_id = ? AND customer_id = ? AND status <> '已作废'",
+            (company_id, customer_id),
+        ).fetchall()
+        for er in existing_rows:
+            if (
+                er["fingerprint"] in (fp, legacy_fp)
+                or _profile_norm(str(er["summary"] or "")) == norm_summary
+            ):
+                conn.commit()
+                return "duplicate"
         conn.execute(
             "INSERT INTO memory_decisions ("
             "company_id, customer_id, source_type, source_ref, summary, source_quote, "
@@ -302,18 +329,20 @@ def void_decision(
         if conn is not None:
             conn.close()
 
-    # 写入屏蔽指纹（静默降级）
+    # C10（M8-3）：写入屏蔽指纹（绑定归一化 summary 与原 quote 双口径，防同对话/同邮件换 quote 复活）
     if row_dict and row_dict.get("source_type") in ("chat", "email") and row_dict.get("source_ref") is not None:
         try:
             from trade.memory_curation import add_suppression
 
-            sup_fp = _make_decision_suppression_fp(
-                company_id,
-                str(row_dict["source_type"]),
-                int(row_dict["source_ref"]),
-                str(row_dict.get("source_quote") or row_dict.get("summary") or ""),
-            )
-            add_suppression(company_id, "decision", sup_fp)
+            src_t = str(row_dict["source_type"])
+            src_r = int(row_dict["source_ref"])
+            sum_txt = str(row_dict.get("summary") or "").strip()
+            quo_txt = str(row_dict.get("source_quote") or "").strip()
+            for txt in {t for t in (sum_txt, quo_txt) if t}:
+                add_suppression(
+                    company_id, "decision",
+                    _make_decision_suppression_fp(company_id, src_t, src_r, txt),
+                )
         except Exception:
             pass
     return row_dict

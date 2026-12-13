@@ -1626,10 +1626,12 @@ function _applyOrderPrefillToFields(fields, fieldEls) {
     });
     return filled;
 }
-// #endregion order-prefill
 
-/** M6：拉取 /customers/{cid}/order-prefill 并预填新建订单空字段与只读参考条。 */
+let _orderPrefillSeq = 0;
+
+/** M6：拉取 /customers/{cid}/order-prefill 并预填新建订单空字段与只读参考条（C1/C2 竞态与失败清理）。 */
 async function _loadOrderPrefill(custId) {
+    const reqSeq = ++_orderPrefillSeq;
     const bar = $('order-prefill-bar');
     const cidNum = Number(custId);
     const fieldEls = {
@@ -1638,15 +1640,27 @@ async function _loadOrderPrefill(custId) {
         port_of_loading: $('order-port'),
         lead_time_text: $('order-lead-time'),
     };
-    if (!cidNum) {
+    // C2：发起请求或切换客户时立即清掉上一个客户的预填值与参考条，避免拉取失败或延迟时残留
+    _applyOrderPrefillToFields({}, fieldEls);
+    if (bar) { bar.style.display = 'none'; bar.innerHTML = ''; }
+    if (!cidNum) return;
+
+    let data = null;
+    try {
+        data = await api('GET', '/api/trade/customers/' + cidNum + '/order-prefill', null, undefined, { silent: true });
+    } catch (_e) {
+        data = null;
+    }
+    // C1：若已有更新的切换请求，或当前选中客户已变，或弹窗已关，一律丢弃过期响应
+    if (reqSeq !== _orderPrefillSeq) return;
+    const sel = $('order-customer');
+    if (sel && Number(sel.value) !== cidNum) return;
+    if (!$('order-prefill-bar')) return;
+    if (!data) {
         _applyOrderPrefillToFields({}, fieldEls);
         if (bar) { bar.style.display = 'none'; bar.innerHTML = ''; }
         return;
     }
-    const data = await api('GET', '/api/trade/customers/' + cidNum + '/order-prefill', null, undefined, { silent: true });
-    if (!data) return;
-    // 若用户在此期间已关掉弹窗或切换到其他客户，放弃过期响应
-    if (!$('order-prefill-bar')) return;
     const filled = _applyOrderPrefillToFields(data.fields || {}, fieldEls);
     const extraTerms = Array.isArray(data.extra_terms) ? data.extra_terms : [];
     const latestRef = String(data.latest_order_ref || '').trim();
@@ -1675,6 +1689,7 @@ async function _loadOrderPrefill(custId) {
         bar.style.display = 'none';
     }
 }
+// #endregion order-prefill
 
 // ── 订单明细行（一单多商品）─────────────────────────────────────────────────
 
