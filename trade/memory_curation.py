@@ -707,6 +707,22 @@ async def _default_llm_caller(messages: list[dict], *, company_id: int) -> str |
     return _response_text(response)
 
 
+def _format_open_todos_for_prompt(open_todos: list[dict]) -> list[str]:
+    """T4（原 B4）：拼入聊天/邮件识别提示词前，过滤含家庭/礼物敏感词的待办标题（跳过该条不进提示词）。"""
+    from trade.privacy_terms import contains_sensitive_terms
+
+    lines: list[str] = []
+    for t in open_todos:
+        title = str(t.get("title") or "")
+        # 含家庭或礼物/回扣敏感词的手动待办标题绝不拼进 LLM 识别提示词
+        if contains_sensitive_terms(title):
+            continue
+        lines.append(
+            f"- todo_id={t['id']} | 标题={title} | 截止={t['due_date'] or '无'} | 来源={t['source']}"
+        )
+    return lines
+
+
 def _list_open_todos_for_matching(
     conn: sqlite3.Connection,
     company_id: int,
@@ -837,10 +853,7 @@ async def curate_turn(
     weekday_label = _WEEKDAY_CN[ref_date.weekday()]
     reply_preview = str(conv_dict.get("response") or "").strip()[:400]
 
-    todo_lines = [
-        f"- todo_id={t['id']} | 标题={t['title']} | 截止={t['due_date'] or '无'} | 来源={t['source']}"
-        for t in open_todos
-    ]
+    todo_lines = _format_open_todos_for_prompt(open_todos)
     user_payload = (
         f"【今天日期】{ref_date.isoformat()}（{weekday_label}）\n"
         f"【当前客户】{customer_name or '未绑定客户'}\n"
@@ -1523,10 +1536,7 @@ async def curate_email(
         if direction == "outbound"
         else "客户发来的邮件（重点提取客户明确提出的交易条款、禁忌/喜好、催办日期与完成确认）"
     )
-    todo_lines = [
-        f"- todo_id={t['id']} | 标题={t['title']} | 截止={t['due_date'] or '无'} | 来源={t['source']}"
-        for t in open_todos
-    ]
+    todo_lines = _format_open_todos_for_prompt(open_todos)
     user_payload = (
         f"【今天日期】{ref_date.isoformat()}（{weekday_label}）\n"
         f"【当前客户】{customer_name or '已绑定客户'}\n"

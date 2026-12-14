@@ -188,20 +188,19 @@ def ingest_ai_decision(
     # 家庭称谓与礼物/回扣红线：绝不写入结论库（亦绝不进导出包与 AI 注入）
     if contains_sensitive_terms(f"{clean_summary} {clean_quote}"):
         return "dropped"
+    # T6-1：收紧 source_type="manual" 豁免后门（全仓无生产调用方），所有来源统一走防编造与条款门控
     src_type = source_type if source_type in ("chat", "email", "manual") else "chat"
-    # T1（原 A1）防编造校验（AI 来源必须满足词组级重合及中英文数字出处校验）
-    if src_type in ("chat", "email"):
-        if not _is_grounded_decision_quote(clean_summary, clean_quote):
-            return "dropped"
-        if not _numbers_grounded_in_quote(clean_summary, clean_quote):
-            return "dropped"
+    if not _is_grounded_decision_quote(clean_summary, clean_quote):
+        return "dropped"
+    if not _numbers_grounded_in_quote(clean_summary, clean_quote):
+        return "dropped"
     if not decisions_available():
         return "dropped"
 
     # T1（原 A1）交易条款语义 + T2（原 B1）来信方向门控（force_pending）一律降级「待确认」
     init_status = (
         "待确认"
-        if force_pending or (src_type in ("chat", "email") and _contains_trade_term_keywords(clean_summary))
+        if force_pending or _contains_trade_term_keywords(clean_summary)
         else "生效"
     )
     # C10（M8-3）：检查屏蔽指纹（同时按 summary 与 quote 双口径查，同对话/同邮件换 quote 不复活；换源仍可入库）
@@ -367,6 +366,12 @@ def confirm_decision(
             conn.rollback()
             return None
         row_dict = dict(row)
+        # T3 确认面复查敏感红线：直写脏行也不允许经确认接口转为生效
+        if contains_sensitive_terms(
+            f"{row_dict.get('summary') or ''} {row_dict.get('source_quote') or ''}"
+        ):
+            conn.rollback()
+            return None
         # 已生效时幂等返回，仅在待确认状态执行更新
         if row_dict["status"] != "生效":
             conn.execute(
@@ -403,12 +408,26 @@ def confirm_all_pending_decisions(
     try:
         conn = get_connection()
         begin_immediate(conn)
-        cur = conn.execute(
-            "UPDATE memory_decisions SET status = '生效', updated_at = ? "
+        # T3 批量确认同样复查敏感红线，仅对非敏感待确认行转正
+        pending_rows = conn.execute(
+            "SELECT id, summary, source_quote FROM memory_decisions "
             "WHERE company_id = ? AND customer_id = ? AND status = '待确认'",
-            (now, company_id, customer_id),
-        )
-        confirmed = int(cur.rowcount or 0)
+            (company_id, customer_id),
+        ).fetchall()
+        safe_ids = [
+            int(r["id"]) for r in pending_rows
+            if not contains_sensitive_terms(
+                f"{r['summary'] or ''} {r['source_quote'] or ''}"
+            )
+        ]
+        confirmed = 0
+        for did in safe_ids:
+            cur = conn.execute(
+                "UPDATE memory_decisions SET status = '生效', updated_at = ? "
+                "WHERE id = ? AND company_id = ? AND customer_id = ? AND status = '待确认'",
+                (now, did, company_id, customer_id),
+            )
+            confirmed += int(cur.rowcount or 0)
         conn.commit()
         return confirmed
     except (sqlite3.Error, OSError):

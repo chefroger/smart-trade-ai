@@ -86,14 +86,11 @@ _EXTRACT_LOCK = threading.Lock()
 _CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
-# 「客户索要」的常见说法（W14 / S6）：「客户要了两盒茶叶」应提示改记礼物表。
+# 「客户索要」的常见说法（W14 / S6 / T3）：复用 privacy_terms.GIFT_NOUNS 唯一词表。
 # 宾语必须是礼品/利益类名词，不再靠「件/台/瓶/送/寄」这类通用量词和动词——
 # 否则「客户要求 1000 件起订」「客户要样品 5 件」会被误判成索要。
-_GIFT_NOUNS = (
-    "回扣", "佣金", "好处费", "红包", "购物卡", "礼品卡", "礼物", "礼品",
-    "手机", "iPhone", "名表", "手表", "Rolex", "劳力士",
-    "茅台", "烟酒", "香烟", "茶叶", "特产", "旅游",
-)
+from trade.privacy_terms import GIFT_NOUNS as _GIFT_NOUNS
+
 _GIFT_REQUEST_RE = re.compile(
     r"(?:客户|买家|对方|客人|他|她)\s*"
     r"(?:要了|想要|想|索要|要求|希望|提出要|问我们要|让我|叫我|帮忙买|帮买|代买)"

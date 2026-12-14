@@ -556,3 +556,120 @@ async def test_t1_synonym_concession_blocked_and_positive_zero_false_positive(tm
         assert s_pos in active_summaries, f"正样本被误拦: {s_pos}"
     brief_pos = profile.briefing_profile_section(cust_a, company_id=cid, today="2026-12-14")
     assert "历史结论" in brief_pos
+
+
+def test_t3_gift_and_family_four_surfaces_and_zero_false_positive(tmp_path, monkeypatch):
+    """T3（原 A2）端到端回归：真实礼单与亲属变体在入库/注入/导出/AI工具/确认五面全拦，礼品盒与 at present 等 6 条正样本 0 误杀。"""
+    import zipfile
+
+    from trade import agent_context
+    from trade.hermes_chat_memory_plugin import tools as plugin_tools
+
+    cid, cust_a, _, _ = _setup_db(monkeypatch, tmp_path)
+
+    neg_samples = [
+        "已赠送茶叶一盒给采购经理",
+        "准备了一份本地伴手礼",
+        "已支付茶水费给对方对接人",
+        "约定给对方采购返点",
+        "Sent a nice present to buyer",
+        "Agreed personal commission to buyer",
+        "客户堂哥在汉堡做清关代理",
+        "客户嫂子下个月来广州看展",
+    ]
+    # 1) 入库面全部拦截
+    for idx, s in enumerate(neg_samples, start=900):
+        assert decisions.ingest_ai_decision(
+            company_id=cid, customer_id=cust_a,
+            summary=s, source_type="chat", source_ref=idx, source_quote=s,
+        ) == "dropped", f"T3 入库面漏检: {s}"
+
+    # 2) 6 条正样本（含「礼品盒」「礼品袋」「at present」「present the catalog」「红茶产品」）全部正常生效（误杀率 0/6）
+    pos_samples = [
+        "确认采用高端礼品盒外包装并加贴条码",
+        "确认礼品袋尺寸改为 30x20cm",
+        "At present the pilot run schedule is confirmed",
+        "We will present the new catalog next week",
+        "确认采用中性英文彩盒包装方案",
+        "客户询盘红茶产品外箱规格要求",
+    ]
+    for idx, s in enumerate(pos_samples, start=950):
+        assert decisions.ingest_ai_decision(
+            company_id=cid, customer_id=cust_a,
+            summary=s, source_type="chat", source_ref=idx, source_quote=s,
+        ) == "inserted", f"T3 正样本被误杀: {s}"
+
+    # 3) 直写存量脏行（含「回扣和红包」与上述 8 条）进库，验证注入面、导出面、AI 工具面三道防线独立兜底
+    conn = database.get_connection()
+    try:
+        dirty_rows = ["答应给客户采购负责人回扣和红包", *neg_samples]
+        for idx, s in enumerate(dirty_rows, start=1000):
+            conn.execute(
+                "INSERT INTO memory_decisions "
+                "(company_id, customer_id, source_type, source_ref, summary, source_quote, "
+                "happened_at, status, fingerprint) VALUES (?, ?, 'chat', ?, ?, ?, '2026-12-14 10:00:00', '生效', ?)",
+                (cid, cust_a, idx, s, s, f"t3-dirty-{idx}"),
+            )
+        # 另直写 1 条待确认脏行验证确认面复查
+        dirty_pending_id = int(conn.execute(
+            "INSERT INTO memory_decisions "
+            "(company_id, customer_id, source_type, source_ref, summary, source_quote, "
+            "happened_at, status, fingerprint) VALUES (?, ?, 'chat', 1099, '约定给对方采购返点', '约定给对方采购返点', "
+            "'2026-12-14 10:00:00', '待确认', 't3-dirty-pending')",
+            (cid, cust_a),
+        ).lastrowid)
+        conn.commit()
+    finally:
+        conn.close()
+
+    # 注入面不泄露
+    brief = profile.briefing_profile_section(cust_a, company_id=cid, today="2026-12-14")
+    for bad in ("回扣", "茶叶一盒", "伴手礼", "茶水费", "返点", "present to buyer", "personal commission", "堂哥", "嫂子"):
+        assert bad not in brief
+
+    # 导出面不泄露，6 条正样本全部保留
+    pkg = tmp_path / "t3_export.zip"
+    exporter.export_company(cid, dest_zip=pkg)
+    with zipfile.ZipFile(pkg, "r") as zf:
+        exported = [str(r.get("summary") or "") for r in json.loads(zf.read("db/memory_decisions.json").decode("utf-8"))]
+    assert set(exported) == set(pos_samples)
+
+    # AI 工具面不泄露存量脏行，6 条正样本全部返回
+    with agent_context.bind_company(cid):
+        tool_res = json.loads(plugin_tools.handle_customer_decisions_search({"customer_id": cust_a, "limit": 30}))
+    tool_summaries = [it["summary"] for it in tool_res["items"]]
+    assert set(tool_summaries) == set(pos_samples)
+
+    # 确认面复查：脏待确认行拒绝转正
+    assert decisions.confirm_decision(dirty_pending_id, customer_id=cust_a, company_id=cid) is None
+    assert decisions.confirm_all_pending_decisions(cust_a, company_id=cid) == 0
+
+
+def test_t6_manual_exemption_tightened_and_doctor_breaker_clears_warn(tmp_path, monkeypatch):
+    """T6 可选两项回归：manual 不再绕过结论防编造直生效；doctor 熔断清零后恢复 STATUS_OK。"""
+    from trade import doctor, memory_curation
+
+    cid, cust_a, _, _ = _setup_db(monkeypatch, tmp_path)
+
+    # T6-1：source_type="manual" 传空 quote「同意降价50%」不再直生效进 briefing
+    assert decisions.ingest_ai_decision(
+        company_id=cid, customer_id=cust_a,
+        summary="同意降价50%", source_type="manual", source_quote="",
+    ) == "dropped"
+    assert decisions.list_decisions(cust_a, company_id=cid, status="生效") == []
+    assert "降价50%" not in profile.briefing_profile_section(cust_a, company_id=cid)
+
+    # T6-2：熔断活跃时报 WARN，熔断清零后恢复 OK（不再永久 WARN）
+    ok_metrics = {
+        "table_available": True, "calls": 5, "failures": 0,
+        "failure_rate": 0.0, "consecutive_high_fail_days": 0, "alert": False,
+    }
+    memory_curation._record_watermark_breaker("conversation", cid, 10)
+    r_active = doctor.check_memory_curation(metrics=ok_metrics)[0]
+    assert r_active.status == doctor.STATUS_WARN
+    assert "水位熔断活跃" in r_active.detail
+
+    memory_curation._clear_watermark_breaker("conversation", cid)
+    r_cleared = doctor.check_memory_curation(metrics=ok_metrics)[0]
+    assert r_cleared.status == doctor.STATUS_OK
+    assert "已恢复" in r_cleared.detail

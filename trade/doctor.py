@@ -1107,12 +1107,15 @@ def check_memory_curation(*, metrics: dict | None = None) -> list[CheckResult]:
         active_email = len(b_info.get("email_breakers") or {})
         trips = int(b_info.get("total_trips") or 0)
         cap_skips = int(b_info.get("today_email_cap_skips") or 0)
-        if active_conv or active_email or trips:
+        if active_conv or active_email:
+            # T6-2：仅在当前确有活跃熔断时标 WARN，避免历史熔断清零后仍永久虚报活跃
             breaker_warn = True
             detail += (
                 f"；水位熔断活跃（对话 {active_conv} / 邮件 {active_email}，"
                 f"累计熔断 {trips} 次）"
             )
+        elif trips > 0:
+            detail += f"；历史累计熔断 {trips} 次（当前已恢复）"
         if cap_skips > 0:
             detail += f"；今日邮件超上限跳过 {cap_skips} 封"
     except Exception:

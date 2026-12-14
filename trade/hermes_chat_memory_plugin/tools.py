@@ -1169,9 +1169,20 @@ def handle_customer_decisions_search(args: dict[str, Any], **_kw) -> str:
         finally:
             conn.close()
 
-        items = decisions_mod.list_decisions(
+        raw_items = decisions_mod.list_decisions(
             cust_id, company_id=company_id, query=query, status="生效", limit=lim,
         )
+        # T3（原 A2）AI 工具面结构性红线过滤（fail-closed）：存量脏行绝不经工具返回给 AI
+        try:
+            from trade.privacy_terms import contains_sensitive_terms
+        except Exception:
+            return _json({"customer_id": cust_id, "count": 0, "items": []})
+        items = [
+            it for it in raw_items
+            if not contains_sensitive_terms(
+                f"{it.get('summary') or ''} {it.get('source_quote') or ''}"
+            )
+        ]
         return _json({"customer_id": cust_id, "count": len(items), "items": items})
     except Exception as exc:  # noqa: BLE001
         _log.exception("handle_customer_decisions_search failed")

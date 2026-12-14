@@ -30,10 +30,12 @@ FAMILY_TERMS_CJK = (
     # 兄弟姐妹与姻亲
     "兄弟", "姐妹", "哥哥", "弟弟", "姐姐", "妹妹",
     "表哥", "表姐", "表弟", "表妹",
+    "堂哥", "堂姐", "堂弟", "堂妹",
+    "嫂子", "弟媳", "姐夫", "妹夫", "小舅子",
     "女婿", "儿媳", "媳妇",
     # 晚辈与旁系
     "侄子", "侄女", "外甥", "外甥女",
-    "叔叔", "阿姨", "舅舅", "姑姑",
+    "叔叔", "阿姨", "舅舅", "姑姑", "大伯", "伯父", "伯母", "舅妈", "姨夫", "姨妈",
     # 日文（一般用法，不含需要语境判断的「夫 / 娘」）
     "妻", "奥さん", "息子",
     # 泛称
@@ -67,14 +69,41 @@ FAMILY_TERMS_OTHER = (
 # 日常英文词：只有所属/人称所有格语境才算（S4）
 FAMILY_TERMS_EN_CONTEXT = ("partner", "brother", "son", "family")
 
-# 客户索要/礼物：不进未完成报告的工具结果预览、历史结论与导出包（P1-5）
-GIFT_TERMS_CJK = (
-    "客户索要", "索要", "礼物", "礼品", "送礼",
-    "回扣", "红包", "好处费", "购物卡", "礼品卡", "贿赂",
+# 礼物/利益核心名词唯一词表（T3 统一维护，供 privacy_terms 与 profile.looks_like_gift 共用）
+GIFT_NOUNS = (
+    "回扣", "佣金", "好处费", "茶水费", "返点", "红包",
+    "购物卡", "购物券", "消费卡", "提货券", "礼品卡",
+    "礼物", "礼品", "伴手礼", "礼盒",
+    "手机", "iPhone", "名表", "手表", "Rolex", "劳力士",
+    "茅台", "烟酒", "香烟", "茶叶", "特产", "旅游",
 )
 
+# 客户索要/礼物：不进未完成报告的工具结果预览、历史结论、AI 工具与导出包（T3 真实场景口径）
+# 注：「礼品」单列正则排除「礼品盒/礼品袋/礼品包装」等正常外贸产品名，避免误杀
+GIFT_TERMS_CJK = (
+    "客户索要", "索要", "礼物", "送礼", "伴手礼",
+    "回扣", "红包", "好处费", "茶水费", "返点",
+    "购物卡", "购物券", "消费卡", "提货券", "礼品卡", "贿赂",
+)
+
+# 单独匹配非包装产品名的「礼品」（排除 礼品盒/礼品袋/礼品包装/礼品箱/礼品套/礼品展 等正常外贸品类）
+_GIFT_LIPIN_RE = re.compile(r"礼品(?!盒|袋|包装|箱|套|展)")
+
+# T3：赠送/往来语境 + 礼物核心名词（捕获「已赠送茶叶」「给采购带特产」等真实礼单句式，不误杀纯商品询盘）
+_GIFT_GIVING_RE = re.compile(
+    r"(?:赠送|送了|送给|送点|准备了?|带了?|寄了?|买了?|塞了?|收了?|要了?|索要)"
+    r".{0,12}"
+    r"(?:茶叶|特产|伴手礼|烟酒|香烟|购物券|消费卡|提货券|礼品卡|购物卡|红包|回扣|茶水费|返点|好处费|礼盒|礼物|礼品(?!盒|袋|包装|箱|套|展))"
+)
+
+# T3：英文礼单常见词（present 走语境匹配防误伤 at present / present the plan；
+# commission 走个人私下回扣语境，正常商业代理佣金由 T1 条款门控走待确认，不误杀合法条款）
 _GIFT_EN_RE = re.compile(
-    r"\b(?:gift|gifts|gift\s?cards?|kickback|kickbacks|bribe|bribes|red\s?envelopes?)\b",
+    r"\b(?:gifts?|gift\s?cards?|kickbacks?|bribes?|red\s?envelopes?)\b"
+    r"|\b(?:a|the|nice|small|birthday|holiday|christmas|festival|send|sent|give|gave|buy|bought|bring|brought|personal)\s+presents?\b"
+    r"|\bpresents?\s+(?:for|to)\b"
+    r"|\b(?:personal|private|secret|under[- ]?the[- ]?table|cash)\s+commissions?\b"
+    r"|\bcommissions?\s+(?:to|for)\s+(?:the\s+)?(?:buyer|purchaser|manager|him|her)\b",
     re.IGNORECASE,
 )
 
@@ -130,14 +159,20 @@ def contains_family_terms(text: Any) -> bool:
 
 
 def contains_gift_terms(text: Any) -> bool:
-    """内容是否涉及礼物往来、回扣、红包或客户索要（P1-5：与家庭红线同口径拦截）。"""
+    """内容是否涉及礼物往来、回扣、红包或客户索要（T3：四面统一口径拦截）。"""
     value = str(text or "")
     if not value:
         return False
     # 直接命中中文礼尚往来/回扣红包词表
     if any(term in value for term in GIFT_TERMS_CJK):
         return True
-    # 命中英文 gift/kickback/bribe 词边界
+    # 命中非产品复合词的「礼品」（放行「礼品盒/礼品袋/礼品包装」等正常产品名）
+    if _GIFT_LIPIN_RE.search(value):
+        return True
+    # 命中「已赠送茶叶」等赠送/往来语境 + 礼物核心名词
+    if _GIFT_GIVING_RE.search(value):
+        return True
+    # 命中英文 gift/kickback/bribe/present/personal commission 语境
     if _GIFT_EN_RE.search(value):
         return True
     # 复用 profile.looks_like_gift 捕捉「客户要了两盒茶叶」等语境型索要

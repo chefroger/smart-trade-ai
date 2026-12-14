@@ -637,3 +637,66 @@ async def test_t2_inbound_email_decisions_gated_and_outbound_preserved(tmp_path,
     brief_out = profile.briefing_profile_section(cust_id, company_id=cid, today="2026-12-14")
     assert "确认纸箱外侧加贴环保标志" in brief_out
     assert "3% 折扣" not in brief_out
+
+
+async def test_t4_sensitive_todo_titles_filtered_from_chat_and_email_prompts(tmp_path, monkeypatch):
+    """T4（原 B4）端到端回归：含礼物/家庭敏感词的手动待办标题不进聊天与邮件识别提示词，正常待办标题照常进入。"""
+    cid, cust_id, mb_id = _setup_db(monkeypatch, tmp_path)
+
+    conn = database.get_connection()
+    try:
+        conn.execute(
+            "INSERT INTO todos (company_id, title, due_date, customer_id, source) "
+            "VALUES (?, '周五前给采购转回扣', '2026-12-18', ?, 'manual')",
+            (cid, cust_id),
+        )
+        conn.execute(
+            "INSERT INTO todos (company_id, title, due_date, customer_id, source) "
+            "VALUES (?, '给客户堂哥寄本地伴手礼', '2026-12-18', ?, 'manual')",
+            (cid, cust_id),
+        )
+        conn.execute(
+            "INSERT INTO todos (company_id, title, due_date, customer_id, source) "
+            "VALUES (?, '周五前发 PI 给 Acme', '2026-12-18', ?, 'manual')",
+            (cid, cust_id),
+        )
+        conn.execute(
+            "INSERT INTO todos (company_id, title, due_date, customer_id, source) "
+            "VALUES (?, '确认礼品盒外箱打样', '2026-12-18', ?, 'manual')",
+            (cid, cust_id),
+        )
+        conv_id = int(conn.execute(
+            "INSERT INTO conversations (company_id, customer_id, query, response) "
+            "VALUES (?, ?, '明天前跟进样品进度', 'ok')",
+            (cid, cust_id),
+        ).lastrowid)
+        conn.commit()
+    finally:
+        conn.close()
+
+    email_id = _insert_email(
+        mb_id, company_id=cid, customer_id=cust_id,
+        from_addr="sales@ourco.com",
+        subject="Re: 样品进度",
+        body_text="明天前发最新打样照片给客户确认。",
+        msg_id="t4-prompt-filter-1",
+    )
+
+    captured_prompts: list[str] = []
+
+    async def capture_llm(msgs, _cid):
+        captured_prompts.append(msgs[1]["content"])
+        return '{"commitments":[],"completions":[],"facts":[],"decisions":[]}'
+
+    await memory_curation.curate_turn(cid, conv_id, llm_caller=capture_llm, today=date(2026, 12, 14))
+    await memory_curation.curate_email(cid, email_id, llm_caller=capture_llm, today=date(2026, 12, 14))
+
+    assert len(captured_prompts) == 2
+    for prompt_text in captured_prompts:
+        # 敏感标题不出现在两路提示词中
+        assert "回扣" not in prompt_text
+        assert "堂哥" not in prompt_text
+        assert "伴手礼" not in prompt_text
+        # 正常业务待办标题（含「礼品盒」产品名）照常进入提示词
+        assert "周五前发 PI 给 Acme" in prompt_text
+        assert "确认礼品盒外箱打样" in prompt_text
