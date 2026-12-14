@@ -2547,7 +2547,13 @@ async function _loadCustomerDecisionsSection(cid, root, query) {
             (q ? '未找到匹配的历史结论' : '暂无已沉淀的历史业务结论（聊天与邮件敲定关键结论后自动记录）') + '</p>';
         return;
     }
-    listEl.innerHTML = items.map(function (d) {
+    const pendingCount = items.filter(function (d) { return d.status === '待确认'; }).length;
+    const bulkHtml = pendingCount >= 2
+        ? ('<div style="margin:0 0 8px;font-size:12px;display:flex;align-items:center;justify-content:space-between;">' +
+            '<span class="muted">有 ' + esc(String(pendingCount)) + ' 条待确认结论（确认后才提供给 AI 参考）</span>' +
+            '<a href="#" class="pd-confirm-all">全部确认</a></div>')
+        : '';
+    listEl.innerHTML = bulkHtml + items.map(function (d) {
         const dt = String(d.happened_at || d.created_at || '').slice(0, 10);
         const srcTag = d.source_type === 'email' ? '邮件' : '对话';
         const isPending = d.status === '待确认';
@@ -2562,6 +2568,14 @@ async function _loadCustomerDecisionsSection(cid, root, query) {
             (d.source_quote ? ('<p class="pd-quote muted" hidden style="font-size:11px;margin:4px 0 0;">' + esc(d.source_quote) + '</p>') : '') +
             '</article>';
     }).join('');
+    const confirmAllBtn = listEl.querySelector('.pd-confirm-all');
+    if (confirmAllBtn) {
+        confirmAllBtn.addEventListener('click', async function (e) {
+            e.preventDefault();
+            const r = await api('POST', '/api/trade/customers/' + Number(cid) + '/decisions/confirm-pending');
+            if (r) _loadCustomerDecisionsSection(cid, root, box.querySelector('.profile-decisions-q')?.value || '');
+        });
+    }
     listEl.querySelectorAll('.pd-toggle-quote').forEach(function (a) {
         a.addEventListener('click', function (e) {
             e.preventDefault();

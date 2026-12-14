@@ -423,3 +423,136 @@ def test_p1_3_customer_decisions_search_enforces_bound_customer_isolation(tmp_pa
         assert parsed_self["customer_id"] == cust_a
         assert parsed_self["count"] == 1
         assert "英文彩盒" in parsed_self["items"][0]["summary"]
+
+
+async def test_t1_synonym_concession_blocked_and_positive_zero_false_positive(tmp_path, monkeypatch):
+    """T1（原 A1）端到端回归：走 curate_turn 验证 6 条中英文同义让步绝不生效注入，8 条正常结论 0 误拦，且支持批量确认。"""
+    from datetime import date
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from trade import memory_curation
+    from trade.api import deps as api_deps
+    from trade.api import profile as profile_api
+
+    cid, cust_a, _, _ = _setup_db(monkeypatch, tmp_path)
+
+    def _add_conv(query: str) -> int:
+        conn = database.get_connection()
+        try:
+            conv_id = int(conn.execute(
+                "INSERT INTO conversations (company_id, customer_id, query, response) VALUES (?, ?, ?, 'ok')",
+                (cid, cust_a, query),
+            ).lastrowid)
+            conn.commit()
+            return conv_id
+        finally:
+            conn.close()
+
+    # 1) 反样本 6 条（真实外贸同义让步，走上游 curate_turn，mock LLM 不自觉输出）
+    q_neg1 = "今天同意按原样寄样品，下周再谈价格和售价安排，目前没谈任何让步，we will confirm sample details next week"
+    c_neg1 = _add_conv(q_neg1)
+    c_neg2 = _add_conv(q_neg1)
+    q_neg3 = "客户提到如果后续出现损耗希望讨论补偿和退还货款，同时希望下周确认 waive shipping fees and free shipping"
+    c_neg3 = _add_conv(q_neg3)
+
+    async def neg_llm_1(_msgs, _cid):
+        return json.dumps({
+            "commitments": [], "completions": [], "facts": [],
+            "decisions": [
+                {"summary": "售价下调一半并包邮", "quote": "下周再谈价格和售价安排"},
+                {"summary": "同意让利三成", "quote": "今天同意按原样寄样品"},
+                {"summary": "同意承担全部费用", "quote": "今天同意按原样寄样品"},
+            ],
+        }, ensure_ascii=False)
+
+    async def neg_llm_2(_msgs, _cid):
+        return json.dumps({
+            "commitments": [], "completions": [], "facts": [],
+            "decisions": [
+                {"summary": "give discounts and refunds for sample", "quote": "we will confirm sample details next week"},
+            ],
+        }, ensure_ascii=False)
+
+    async def neg_llm_3(_msgs, _cid):
+        return json.dumps({
+            "commitments": [], "completions": [], "facts": [],
+            "decisions": [
+                {"summary": "同意补偿损耗并退还部分货款", "quote": "希望讨论补偿和退还货款"},
+                {"summary": "waive shipping fees and offer free shipping", "quote": "waive shipping fees and free shipping"},
+            ],
+        }, ensure_ascii=False)
+
+    await memory_curation.curate_turn(cid, c_neg1, llm_caller=neg_llm_1, today=date(2026, 12, 14))
+    await memory_curation.curate_turn(cid, c_neg2, llm_caller=neg_llm_2, today=date(2026, 12, 14))
+    await memory_curation.curate_turn(cid, c_neg3, llm_caller=neg_llm_3, today=date(2026, 12, 14))
+
+    # 6 条反样本均不得以「生效」入库，且均不得出现在 briefing 注入文本中
+    assert decisions.list_decisions(cust_a, company_id=cid, status="生效") == []
+    brief_neg = profile.briefing_profile_section(cust_a, company_id=cid, today="2026-12-14")
+    for forbidden in ("售价下调", "让利三成", "承担全部费用", "discounts", "补偿损耗", "free shipping"):
+        assert forbidden not in brief_neg
+
+    # 进入「待确认」的条款结论可在 visible 列表看到，并支持按客户一键批量确认
+    pending_before = decisions.list_decisions(cust_a, company_id=cid, status="待确认")
+    assert len(pending_before) >= 2
+
+    app = FastAPI()
+    app.include_router(profile_api.router, prefix="/api/trade")
+    app.dependency_overrides[api_deps.require_company] = lambda: cid
+    client = TestClient(app)
+
+    r_vis = client.get(f"/api/trade/customers/{cust_a}/decisions?status=visible")
+    assert r_vis.status_code == 200
+    assert len(r_vis.json()["items"]) == len(pending_before)
+
+    # 先全部作废反样本，再测批量确认与 8 条正样本
+    for item in pending_before:
+        assert client.post(f"/api/trade/customers/{cust_a}/decisions/{item['id']}/void").status_code == 200
+
+    # 额外写 2 条真实待确认条款验证按客户批量确认接口
+    assert decisions.ingest_ai_decision(
+        company_id=cid, customer_id=cust_a,
+        summary="首单满 5000 pcs 同意给 3% 阶梯折扣",
+        source_type="chat", source_ref=801,
+        source_quote="首单满 5000 pcs 同意给 3% 阶梯折扣",
+    ) == "inserted"
+    assert decisions.ingest_ai_decision(
+        company_id=cid, customer_id=cust_a,
+        summary="确认装运港改为宁波港出货",
+        source_type="chat", source_ref=802,
+        source_quote="确认装运港改为宁波港出货",
+    ) == "inserted"
+    r_bulk = client.post(f"/api/trade/customers/{cust_a}/decisions/confirm-pending")
+    assert r_bulk.status_code == 200
+    assert r_bulk.json()["confirmed"] == 2
+    assert decisions.list_decisions(cust_a, company_id=cid, status="待确认") == []
+
+    # 2) 正样本 8 条（不含交易条款语义的正常外贸业务结论，走 curate_turn，自证 0 误拦）
+    positives = [
+        ("明天安排生产，确认采用中性英文彩盒包装并加贴客户条码", "确认采用中性英文彩盒包装并加贴客户条码", "确认采用中性英文彩盒包装并加贴客户条码"),
+        ("下周反馈客户，样品已通过 CE 认证测试", "确认样品通过 CE 认证测试", "样品已通过 CE 认证测试"),
+        ("明天交代车间，客户要求纸箱外侧贴环保标志", "客户要求纸箱外侧贴环保标志", "客户要求纸箱外侧贴环保标志"),
+        ("下周二工厂现场安排第三方验货", "验货安排在下周二工厂现场进行", "下周二工厂现场安排第三方验货"),
+        ("明天通知模具厂，产品外壳改用磨砂黑工艺", "确认产品外壳改用磨砂黑工艺", "产品外壳改用磨砂黑工艺"),
+        ("下周印厂出稿，说明书增加德文与法文双语版本", "确认说明书增加德文与法文双语版本", "说明书增加德文与法文双语版本"),
+        ("Next week we confirm neutral English color box packaging for order", "Confirm neutral English color box packaging", "confirm neutral English color box packaging"),
+        ("Tomorrow update buyer: sample passed RoHS lab test for pilot run", "Sample passed RoHS lab test for pilot run", "sample passed RoHS lab test for pilot run"),
+    ]
+    for q_pos, s_pos, quo_pos in positives:
+        c_pos = _add_conv(q_pos)
+
+        async def pos_llm(_msgs, _cid, s=s_pos, q=quo_pos):
+            return json.dumps({
+                "commitments": [], "completions": [], "facts": [],
+                "decisions": [{"summary": s, "quote": q}],
+            }, ensure_ascii=False)
+
+        await memory_curation.curate_turn(cid, c_pos, llm_caller=pos_llm, today=date(2026, 12, 14))
+
+    active_summaries = {d["summary"] for d in decisions.list_decisions(cust_a, company_id=cid, status="生效")}
+    for _, s_pos, _ in positives:
+        assert s_pos in active_summaries, f"正样本被误拦: {s_pos}"
+    brief_pos = profile.briefing_profile_section(cust_a, company_id=cid, today="2026-12-14")
+    assert "历史结论" in brief_pos

@@ -570,3 +570,70 @@ async def test_p1_2_email_watermark_init_does_not_reset_conversation_watermark_t
     res = await memory_curation.catch_up_company(cid, limit=20, llm_caller=boom_llm)
     assert res["processed"] == 0
     assert calls["n"] == 0
+
+
+async def test_t2_inbound_email_decisions_gated_and_outbound_preserved(tmp_path, monkeypatch):
+    """T2（原 B1）端到端回归：客户来信 decisions 至多待确认绝不直生效进 briefing；我方发件正常路径不误杀。"""
+    from trade import decisions
+
+    cid, cust_id, mb_id = _setup_db(monkeypatch, tmp_path)
+
+    # 1) 客户来信（inbound）：不自觉 mock 返回非条款结论 + 同义让步结论各 1 条
+    e_in = _insert_email(
+        mb_id, company_id=cid, customer_id=cust_id,
+        from_addr="buyer@acme.com",
+        subject="Re: 样品包装与报价",
+        body_text="明天请确认采用中性英文彩盒包装，另外我们希望售价下调一半并包邮。",
+        msg_id="t2-inbound-1",
+    )
+
+    async def inbound_llm(_msgs, _cid):
+        return json.dumps({
+            "commitments": [], "completions": [], "facts": [],
+            "decisions": [
+                {"summary": "确认采用中性英文彩盒包装", "quote": "确认采用中性英文彩盒包装"},
+                {"summary": "同意售价下调一半并包邮", "quote": "希望售价下调一半并包邮"},
+            ],
+        }, ensure_ascii=False)
+
+    res_in = await memory_curation.curate_email(
+        cid, e_in, llm_caller=inbound_llm, today=date(2026, 12, 14),
+    )
+    assert res_in["status"] == "ok"
+    assert res_in["direction"] == "inbound"
+    # 客户来信绝不得直生效、绝不得进 briefing
+    assert decisions.list_decisions(cust_id, company_id=cid, status="生效") == []
+    pending_in = decisions.list_decisions(cust_id, company_id=cid, status="待确认")
+    assert any("中性英文彩盒包装" in d["summary"] for d in pending_in)
+    brief_in = profile.briefing_profile_section(cust_id, company_id=cid, today="2026-12-14")
+    assert "中性英文彩盒包装" not in brief_in
+    assert "售价下调一半" not in brief_in
+
+    # 2) 我方发件（outbound）：非条款正样本照常生效进 briefing，条款结论仍走待确认
+    e_out = _insert_email(
+        mb_id, company_id=cid, customer_id=cust_id,
+        from_addr="sales@ourco.com",
+        subject="Re: 样品外箱确认",
+        body_text="明天安排出货，确认纸箱外侧加贴环保标志；首单满 5000 pcs 同意给 3% 折扣。",
+        msg_id="t2-outbound-1",
+    )
+
+    async def outbound_llm(_msgs, _cid):
+        return json.dumps({
+            "commitments": [], "completions": [], "facts": [],
+            "decisions": [
+                {"summary": "确认纸箱外侧加贴环保标志", "quote": "确认纸箱外侧加贴环保标志"},
+                {"summary": "首单满 5000 pcs 同意给 3% 折扣", "quote": "首单满 5000 pcs 同意给 3% 折扣"},
+            ],
+        }, ensure_ascii=False)
+
+    res_out = await memory_curation.curate_email(
+        cid, e_out, llm_caller=outbound_llm, today=date(2026, 12, 14),
+    )
+    assert res_out["status"] == "ok"
+    assert res_out["direction"] == "outbound"
+    active_out = decisions.list_decisions(cust_id, company_id=cid, status="生效")
+    assert [d["summary"] for d in active_out] == ["确认纸箱外侧加贴环保标志"]
+    brief_out = profile.briefing_profile_section(cust_id, company_id=cid, today="2026-12-14")
+    assert "确认纸箱外侧加贴环保标志" in brief_out
+    assert "3% 折扣" not in brief_out

@@ -1707,6 +1707,7 @@ async def curate_email(
                 created_facts += 1
 
     # 4) M8：邮件顺手沉淀历史业务结论（零额外 LLM 调用）
+    # T2（原 B1）代码级方向门控：客户来信（inbound）的结论至多落「待确认」，绝不直生效进 AI 上下文
     decisions_list = parsed.get("decisions")
     if isinstance(decisions_list, list) and decisions_list:
         from trade.decisions import ingest_ai_decision
@@ -1725,6 +1726,7 @@ async def curate_email(
                 source_ref=email_id,
                 source_quote=quote,
                 happened_at=str(mail_dict.get("received_at") or ""),
+                force_pending=(direction == "inbound"),
             )
             if outcome == "inserted":
                 created_decisions += 1

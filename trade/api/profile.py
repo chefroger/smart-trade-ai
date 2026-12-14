@@ -124,6 +124,21 @@ def get_customer_decisions(
     return {"available": True, "items": items}
 
 
+@router.post("/customers/{customer_id}/decisions/confirm-pending")
+def post_confirm_all_customer_decisions(
+    customer_id: int,
+    cid: int = Depends(require_company),
+):
+    """T1 配套批量确认：按客户一键确认该客户名下全部待确认历史结论。"""
+    from trade import decisions as decisions_mod
+
+    _ensure_customer(customer_id, cid)
+    confirmed = decisions_mod.confirm_all_pending_decisions(
+        customer_id, company_id=cid,
+    )
+    return {"confirmed": confirmed}
+
+
 @router.post("/customers/{customer_id}/decisions/{decision_id}/confirm")
 def post_confirm_customer_decision(
     customer_id: int,
