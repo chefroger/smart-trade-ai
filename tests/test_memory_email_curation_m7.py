@@ -534,3 +534,39 @@ async def test_p1_2_inbound_email_code_gate_blocks_commitments_completions_and_a
         conn.close()
     assert int(ai_row2["done"]) == 1
     assert "ai_done_hint" in (man_row2["extra1"] or "")
+
+
+async def test_p1_2_email_watermark_init_does_not_reset_conversation_watermark_to_zero(tmp_path, monkeypatch):
+    """P1-2 回归：尚无水位行时先初始化邮件水位，不得把 last_conversation_id 写成 0 触发历史对话全量回扫。"""
+    cid, cust_id, _ = _setup_db(monkeypatch, tmp_path)
+    conn = database.get_connection()
+    try:
+        c1 = int(conn.execute(
+            "INSERT INTO conversations (company_id, customer_id, query, response) "
+            "VALUES (?, ?, '明天前发报价单', 'ok')",
+            (cid, cust_id),
+        ).lastrowid)
+        c2 = int(conn.execute(
+            "INSERT INTO conversations (company_id, customer_id, query, response) "
+            "VALUES (?, ?, '下周五前寄样品', 'ok')",
+            (cid, cust_id),
+        ).lastrowid)
+        conn.commit()
+    finally:
+        conn.close()
+
+    # 尚无任何水位行时先初始化邮件水位（如升级后先触发邮箱首拉）
+    memory_curation.init_email_watermark_if_missing(cid)
+    assert memory_curation.get_watermark(cid) == c2
+    assert c2 > c1
+
+    # 后续执行对话补跑，绝不回扫历史旧对话 c1/c2
+    calls = {"n": 0}
+
+    async def boom_llm(_msgs, _cid):
+        calls["n"] += 1
+        return "{}"
+
+    res = await memory_curation.catch_up_company(cid, limit=20, llm_caller=boom_llm)
+    assert res["processed"] == 0
+    assert calls["n"] == 0

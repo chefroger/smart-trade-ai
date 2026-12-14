@@ -319,3 +319,107 @@ def test_p1_5_gift_and_family_variants_blocked_at_ingest_injection_and_export(tm
         raw_decisions = json.loads(zf.read("db/memory_decisions.json").decode("utf-8"))
     exported_summaries = [str(r.get("summary") or "") for r in raw_decisions]
     assert exported_summaries == ["确认采用中性英文彩盒包装并加贴客户条码"]
+
+
+def test_p1_1_pending_decision_visible_and_confirmable_via_api(tmp_path, monkeypatch):
+    """P1-1 回归：待确认结论可通过 status=visible 查看，经 confirm 接口转正后进入 briefing 与 AI 检索。"""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from trade.api import deps as api_deps
+    from trade.api import profile as profile_api
+
+    cid, cust_a, _, _ = _setup_db(monkeypatch, tmp_path)
+    # 含交易条款词「折扣」→ 入库为待确认
+    assert decisions.ingest_ai_decision(
+        company_id=cid, customer_id=cust_a,
+        summary="首单满 5000 pcs 同意给 3% 阶梯折扣",
+        source_type="chat", source_ref=501,
+        source_quote="首单满 5000 pcs 给 3% 阶梯折扣",
+    ) == "inserted"
+    # 正常非条款结论 → 直接生效
+    assert decisions.ingest_ai_decision(
+        company_id=cid, customer_id=cust_a,
+        summary="确认采用中性英文彩盒包装方案",
+        source_type="chat", source_ref=502,
+        source_quote="确认采用中性英文彩盒包装方案",
+    ) == "inserted"
+
+    app = FastAPI()
+    app.include_router(profile_api.router, prefix="/api/trade")
+    app.dependency_overrides[api_deps.require_company] = lambda: cid
+    client = TestClient(app)
+
+    # 默认 status=生效 不包含待确认，status=visible 返回全部未作废且待确认置顶
+    r_active = client.get(f"/api/trade/customers/{cust_a}/decisions")
+    assert r_active.status_code == 200
+    assert len(r_active.json()["items"]) == 1
+
+    r_vis = client.get(f"/api/trade/customers/{cust_a}/decisions?status=visible")
+    assert r_vis.status_code == 200
+    vis_items = r_vis.json()["items"]
+    assert len(vis_items) == 2
+    assert vis_items[0]["status"] == "待确认"
+    pending_id = vis_items[0]["id"]
+
+    # 确认前不进 briefing
+    assert "3% 阶梯折扣" not in profile.briefing_profile_section(cust_a, company_id=cid)
+
+    # 调 confirm 接口转正
+    r_conf = client.post(f"/api/trade/customers/{cust_a}/decisions/{pending_id}/confirm")
+    assert r_conf.status_code == 200
+    assert r_conf.json()["status"] == "生效"
+
+    # 转正后进入默认列表与 briefing
+    assert len(client.get(f"/api/trade/customers/{cust_a}/decisions").json()["items"]) == 2
+    assert "3% 阶梯折扣" in profile.briefing_profile_section(cust_a, company_id=cid)
+
+    # 作废后再次 confirm 应返回 404
+    assert client.post(f"/api/trade/customers/{cust_a}/decisions/{pending_id}/void").status_code == 200
+    assert client.post(f"/api/trade/customers/{cust_a}/decisions/{pending_id}/confirm").status_code == 404
+
+
+def test_p1_3_customer_decisions_search_enforces_bound_customer_isolation(tmp_path, monkeypatch):
+    """P1-3 回归：同公司下已绑定客户 A 的会话中，AI 工具不得跨客户检索客户 B 的历史结论。"""
+    from trade import agent_context
+    from trade.hermes_chat_memory_plugin import tools as plugin_tools
+
+    cid, cust_a, _, _ = _setup_db(monkeypatch, tmp_path)
+    # 在同一公司下新建第二家客户 Beta，验证同公司内的客户级会话隔离
+    conn = database.get_connection()
+    try:
+        cust_b = int(conn.execute(
+            "INSERT INTO customers (company_id, name) VALUES (?, 'Beta Trading')",
+            (cid,),
+        ).lastrowid)
+        conn.commit()
+    finally:
+        conn.close()
+    assert decisions.ingest_ai_decision(
+        company_id=cid, customer_id=cust_a,
+        summary="确认 Acme 样品采用英文彩盒包装",
+        source_type="chat", source_ref=601,
+        source_quote="确认 Acme 样品采用英文彩盒包装",
+    ) == "inserted"
+    assert decisions.ingest_ai_decision(
+        company_id=cid, customer_id=cust_b,
+        summary="确认 Beta 客户专用德文说明书方案",
+        source_type="chat", source_ref=602,
+        source_quote="确认 Beta 客户专用德文说明书方案",
+    ) == "inserted"
+
+    with agent_context.bind_company(cid, customer_id=cust_a):
+        # 试图传 cust_b 的 ID：直接拒绝
+        raw_cross_id = plugin_tools.handle_customer_decisions_search({"customer_id": cust_b})
+        assert "拒绝跨客户检索" in raw_cross_id
+
+        # 试图传 cust_b 的名称：不得返回 cust_b 的结论
+        raw_cross_name = plugin_tools.handle_customer_decisions_search({"customer_name": "Beta"})
+        assert json.loads(raw_cross_name)["count"] == 0
+
+        # 不传 customer_id/name 时默认查绑定客户 cust_a
+        raw_self = plugin_tools.handle_customer_decisions_search({})
+        parsed_self = json.loads(raw_self)
+        assert parsed_self["customer_id"] == cust_a
+        assert parsed_self["count"] == 1
+        assert "英文彩盒" in parsed_self["items"][0]["summary"]

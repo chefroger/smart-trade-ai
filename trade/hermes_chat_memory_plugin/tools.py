@@ -1096,10 +1096,17 @@ CUSTOMER_DECISIONS_SEARCH_SCHEMA = _schema(
 
 
 def handle_customer_decisions_search(args: dict[str, Any], **_kw) -> str:
-    """M8：按客户和可选关键词检索历史业务结论（只读，带公司隔离）。"""
+    """M8：按客户和可选关键词检索历史业务结论（只读，带公司与客户级会话隔离）。"""
     company_id = _bound_company()
     if company_id is None:
         return _err("没有公司上下文，拒绝检索历史结论")
+    bound_customer: int | None = None
+    try:
+        from trade.agent_context import current_customer_id
+
+        bound_customer = current_customer_id()
+    except ImportError:
+        bound_customer = None
     raw_cid = args.get("customer_id")
     cust_name = str(args.get("customer_name") or "").strip()
     query = str(args.get("query") or "").strip()
@@ -1115,6 +1122,10 @@ def handle_customer_decisions_search(args: dict[str, Any], **_kw) -> str:
         except (TypeError, ValueError):
             return _err("customer_id must be an integer")
 
+    # 已绑定特定客户的会话中，禁止跨客户检索历史结论（与 chat_memory_list 同口径）
+    if bound_customer is not None and cust_id is not None and cust_id != bound_customer:
+        return _err("当前会话已绑定特定客户，拒绝跨客户检索历史结论")
+
     try:
         from trade import database as db_mod
         from trade import decisions as decisions_mod
@@ -1122,17 +1133,32 @@ def handle_customer_decisions_search(args: dict[str, Any], **_kw) -> str:
         conn = db_mod.get_connection()
         try:
             if cust_id is None:
-                if not cust_name:
-                    return _err("customer_id or customer_name is required")
-                like_pat = f"%{decisions_mod._escape_like(cust_name)}%"
-                row = conn.execute(
-                    "SELECT id FROM customers WHERE company_id = ? AND name LIKE ? ESCAPE '\\' "
-                    "ORDER BY id ASC LIMIT 1",
-                    (company_id, like_pat),
-                ).fetchone()
-                if not row:
-                    return _json({"customer_id": None, "count": 0, "items": [], "note": "未找到匹配客户"})
-                cust_id = int(row["id"])
+                if bound_customer is not None:
+                    # 已绑定客户且未传 customer_id：若传了 customer_name 则仅在绑定客户内匹配，否则直接查绑定客户
+                    if cust_name:
+                        like_pat = f"%{decisions_mod._escape_like(cust_name)}%"
+                        row = conn.execute(
+                            "SELECT id FROM customers WHERE id = ? AND company_id = ? "
+                            "AND name LIKE ? ESCAPE '\\' LIMIT 1",
+                            (bound_customer, company_id, like_pat),
+                        ).fetchone()
+                        if not row:
+                            return _json({"customer_id": None, "count": 0, "items": [], "note": "未找到匹配客户"})
+                        cust_id = int(row["id"])
+                    else:
+                        cust_id = bound_customer
+                else:
+                    if not cust_name:
+                        return _err("customer_id or customer_name is required")
+                    like_pat = f"%{decisions_mod._escape_like(cust_name)}%"
+                    row = conn.execute(
+                        "SELECT id FROM customers WHERE company_id = ? AND name LIKE ? ESCAPE '\\' "
+                        "ORDER BY id ASC LIMIT 1",
+                        (company_id, like_pat),
+                    ).fetchone()
+                    if not row:
+                        return _json({"customer_id": None, "count": 0, "items": [], "note": "未找到匹配客户"})
+                    cust_id = int(row["id"])
             else:
                 row = conn.execute(
                     "SELECT id FROM customers WHERE id = ? AND company_id = ?",

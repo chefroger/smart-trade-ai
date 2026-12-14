@@ -124,6 +124,24 @@ def get_customer_decisions(
     return {"available": True, "items": items}
 
 
+@router.post("/customers/{customer_id}/decisions/{decision_id}/confirm")
+def post_confirm_customer_decision(
+    customer_id: int,
+    decision_id: int,
+    cid: int = Depends(require_company),
+):
+    """M8：确认一条待确认的客户历史结论摘要并转为生效。"""
+    from trade import decisions as decisions_mod
+
+    _ensure_customer(customer_id, cid)
+    res = decisions_mod.confirm_decision(
+        decision_id, customer_id=customer_id, company_id=cid,
+    )
+    if res is None:
+        raise HTTPException(status_code=404, detail="历史结论不存在或已作废")
+    return res
+
+
 @router.post("/customers/{customer_id}/decisions/{decision_id}/void")
 def post_void_customer_decision(
     customer_id: int,

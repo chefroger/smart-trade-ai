@@ -93,3 +93,19 @@ def _isolate_process_globals():
         chat._last_skill_per_company.clear()
     if db is not None and _db_path_fn is not None:
         db._get_db_path = _db_path_fn
+    # 清理 memory_curation 的内存与磁盘熔断/配额状态，防止跨用例污染（C12 落盘后新增）
+    mc = _sys.modules.get("trade.memory_curation")
+    if mc is not None:
+        with mc._BREAKER_LOCK:
+            mc._WATERMARK_FAIL_SKIP.clear()
+            mc._EMAIL_WATERMARK_FAIL_SKIP.clear()
+            mc._DAILY_EMAIL_CALLS.clear()
+            mc._DAILY_EMAIL_CAP_SKIPS.clear()
+            mc._BREAKER_TOTAL_TRIPS = 0
+            mc._BREAKER_LOADED_PATH = ""
+    breaker_file = _TRADE_TEST_DIR / "data" / "curation_breakers.json"
+    if breaker_file.exists():
+        try:
+            breaker_file.unlink()
+        except OSError:
+            pass

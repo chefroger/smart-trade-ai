@@ -62,7 +62,7 @@ test('M6: 编辑订单模式不触发自动预填，仅新建模式渲染 #order
 function _makePrefillHarness(apiImpl) {
     const dom = {
         'order-prefill-bar': { style: { display: 'none' }, innerHTML: '' },
-        'order-customer': { value: '1' },
+        'order-cust-sel': { value: '1' },
         'order-payment': { value: '', dataset: {} },
         'order-incoterm': { value: '', dataset: {} },
         'order-port': { value: '', dataset: {} },
@@ -91,9 +91,9 @@ test('C1 M6-1: 切换客户竞态（A 响应晚到、B 响应先到）丢弃 A�
         return Promise.resolve(null);
     });
 
-    h.dom['order-customer'].value = '1';
+    h.dom['order-cust-sel'].value = '1';
     const pA = h._loadOrderPrefill('1');
-    h.dom['order-customer'].value = '2';
+    h.dom['order-cust-sel'].value = '2';
     const pB = h._loadOrderPrefill('2');
 
     // B 先返回
@@ -124,15 +124,36 @@ test('C2 M6-2: A 预填成功后切 B 且 B 拉取失败，立即清空 A 的残
         return Promise.resolve(null);
     });
 
-    h.dom['order-customer'].value = '1';
+    h.dom['order-cust-sel'].value = '1';
     await h._loadOrderPrefill('1');
     assert.equal(h.dom['order-payment'].value, '30% T/T');
     assert.equal(h.dom['order-prefill-bar'].style.display, 'block');
 
-    h.dom['order-customer'].value = '2';
+    h.dom['order-cust-sel'].value = '2';
     await h._loadOrderPrefill('2');
     assert.equal(h.dom['order-payment'].value, '');
     assert.equal(h.dom['order-incoterm'].value, '');
     assert.equal(h.dom['order-prefill-bar'].style.display, 'none');
     assert.equal(h.dom['order-prefill-bar'].innerHTML, '');
+});
+
+test('P2-1: presetCid 模式（order-cust-sel 隐藏且 value 为空）正常预填，且下拉值变更时丢弃过期响应', async () => {
+    const h = _makePrefillHarness(() => Promise.resolve({
+        fields: { payment_terms: '30% T/T', incoterm: 'FOB Ningbo' },
+        extra_terms: [],
+        latest_order_ref: 'P-001',
+    }));
+
+    // presetCid 模式：order-cust-sel 存在但 value 为空，不应被误拦截
+    h.dom['order-cust-sel'].value = '';
+    await h._loadOrderPrefill('7');
+    assert.equal(h.dom['order-payment'].value, '30% T/T');
+    assert.equal(h.dom['order-prefill-bar'].style.display, 'block');
+
+    // 下拉框已切到别的客户（非空且不等于请求 cid），即使没有新请求也应丢弃不匹配响应
+    h.dom['order-payment'].value = '';
+    delete h.dom['order-payment'].dataset.prefilled;
+    h.dom['order-cust-sel'].value = '9';
+    await h._loadOrderPrefill('7');
+    assert.equal(h.dom['order-payment'].value, '');
 });

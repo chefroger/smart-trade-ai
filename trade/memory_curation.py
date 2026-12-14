@@ -1390,14 +1390,28 @@ def advance_email_watermark(company_id: int, email_id: int) -> None:
     try:
         conn = get_connection()
         begin_immediate(conn)
+        # 若该公司尚无水位行，先用当前最大对话 ID 初始化 last_conversation_id，
+        # 避免写入 0 导致后续 catch_up_company 误回扫历史旧对话
+        existing_row = conn.execute(
+            "SELECT 1 FROM memory_curation_state WHERE company_id = ?",
+            (company_id,),
+        ).fetchone()
+        if existing_row is None:
+            max_conv_row = conn.execute(
+                "SELECT COALESCE(MAX(id), 0) AS max_id FROM conversations WHERE company_id = ?",
+                (company_id,),
+            ).fetchone()
+            init_conv_id = int(max_conv_row["max_id"]) if max_conv_row else 0
+        else:
+            init_conv_id = 0
         conn.execute(
             "INSERT INTO memory_curation_state "
             "(company_id, last_conversation_id, last_email_id, updated_at) "
-            "VALUES (?, 0, ?, datetime('now', 'localtime')) "
+            "VALUES (?, ?, ?, datetime('now', 'localtime')) "
             "ON CONFLICT(company_id) DO UPDATE SET "
             "last_email_id = MAX(COALESCE(last_email_id, 0), excluded.last_email_id), "
             "updated_at = datetime('now', 'localtime')",
-            (company_id, int(email_id)),
+            (company_id, init_conv_id, int(email_id)),
         )
         conn.commit()
     except (sqlite3.Error, OSError):

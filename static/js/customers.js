@@ -1653,8 +1653,9 @@ async function _loadOrderPrefill(custId) {
     }
     // C1：若已有更新的切换请求，或当前选中客户已变，或弹窗已关，一律丢弃过期响应
     if (reqSeq !== _orderPrefillSeq) return;
-    const sel = $('order-customer');
-    if (sel && Number(sel.value) !== cidNum) return;
+    const sel = $('order-cust-sel');
+    // 仅在下拉已选值时校验当前选中客户（presetCid 模式下下拉隐藏且 value 为空，不误拦截）
+    if (sel && sel.value && Number(sel.value) !== cidNum) return;
     if (!$('order-prefill-bar')) return;
     if (!data) {
         _applyOrderPrefillToFields({}, fieldEls);
@@ -2534,7 +2535,7 @@ async function _loadCustomerDecisionsSection(cid, root, query) {
     const listEl = box ? box.querySelector('.profile-decisions-list') : null;
     if (!box || !listEl) return;
     const q = String(query || '').trim();
-    const url = '/api/trade/customers/' + Number(cid) + '/decisions' + (q ? ('?q=' + encodeURIComponent(q)) : '');
+    const url = '/api/trade/customers/' + Number(cid) + '/decisions?status=visible' + (q ? ('&q=' + encodeURIComponent(q)) : '');
     const res = await api('GET', url, null, undefined, { silent: true });
     if (!res || res.available === false) {
         box.style.display = 'none';
@@ -2549,10 +2550,14 @@ async function _loadCustomerDecisionsSection(cid, root, query) {
     listEl.innerHTML = items.map(function (d) {
         const dt = String(d.happened_at || d.created_at || '').slice(0, 10);
         const srcTag = d.source_type === 'email' ? '邮件' : '对话';
+        const isPending = d.status === '待确认';
         return '<article class="wcard profile-decision-card" data-decision-id="' + esc(String(d.id)) + '" style="margin-bottom:6px;padding:8px 10px;">' +
-            '<div style="font-size:13px;font-weight:500;">' + esc(d.summary || '') + '</div>' +
+            '<div style="font-size:13px;font-weight:500;">' +
+            (isPending ? '<span class="badge" style="margin-right:6px;font-size:11px;">待确认</span>' : '') +
+            esc(d.summary || '') + '</div>' +
             '<p class="muted" style="font-size:11px;margin:4px 0 0;">' + esc(srcTag) + (dt ? (' · ' + esc(dt)) : '') +
             (d.source_quote ? ' · <a href="#" class="pd-toggle-quote">原话</a>' : '') +
+            (isPending ? ' · <a href="#" class="pd-confirm">确认</a>' : '') +
             ' · <a href="#" class="pd-void">作废</a></p>' +
             (d.source_quote ? ('<p class="pd-quote muted" hidden style="font-size:11px;margin:4px 0 0;">' + esc(d.source_quote) + '</p>') : '') +
             '</article>';
@@ -2562,6 +2567,16 @@ async function _loadCustomerDecisionsSection(cid, root, query) {
             e.preventDefault();
             const qEl = a.closest('.profile-decision-card')?.querySelector('.pd-quote');
             if (qEl) qEl.hidden = !qEl.hidden;
+        });
+    });
+    listEl.querySelectorAll('.pd-confirm').forEach(function (a) {
+        a.addEventListener('click', async function (e) {
+            e.preventDefault();
+            const card = a.closest('.profile-decision-card');
+            const did = Number(card?.dataset.decisionId || 0);
+            if (!did) return;
+            const r = await api('POST', '/api/trade/customers/' + Number(cid) + '/decisions/' + did + '/confirm');
+            if (r) _loadCustomerDecisionsSection(cid, root, box.querySelector('.profile-decisions-q')?.value || '');
         });
     });
     listEl.querySelectorAll('.pd-void').forEach(function (a) {

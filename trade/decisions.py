@@ -268,19 +268,72 @@ def list_decisions(
             "FROM memory_decisions WHERE company_id = ? AND customer_id = ?"
         )
         params: list[Any] = [company_id, customer_id]
-        if status and status != "all":
+        if status == "visible":
+            # 前端画像页展示全部未作废结论（待确认置顶，方便业务员一键确认或作废）
+            sql += " AND status IN ('生效', '待确认')"
+        elif status and status != "all":
             sql += " AND status = ?"
             params.append(status)
         if q:
             like_pat = f"%{_escape_like(q)}%"
             sql += " AND (summary LIKE ? ESCAPE '\\' OR source_quote LIKE ? ESCAPE '\\')"
             params.extend([like_pat, like_pat])
-        sql += " ORDER BY happened_at DESC, id DESC LIMIT ?"
+        if status == "visible":
+            sql += " ORDER BY CASE WHEN status = '待确认' THEN 0 ELSE 1 END, happened_at DESC, id DESC LIMIT ?"
+        else:
+            sql += " ORDER BY happened_at DESC, id DESC LIMIT ?"
         params.append(lim)
         rows = conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
     except (sqlite3.Error, OSError):
         return []
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def confirm_decision(
+    decision_id: int,
+    *,
+    customer_id: int,
+    company_id: int,
+) -> dict[str, Any] | None:
+    """确认一条待确认的历史结论并转为生效（已作废或不存在返回 None）。"""
+    if not decisions_available():
+        return None
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = None
+    try:
+        conn = get_connection()
+        begin_immediate(conn)
+        row = conn.execute(
+            "SELECT * FROM memory_decisions "
+            "WHERE id = ? AND company_id = ? AND customer_id = ?",
+            (decision_id, company_id, customer_id),
+        ).fetchone()
+        # 不存在或已作废的结论不允许直接转正
+        if not row or row["status"] == "已作废":
+            conn.rollback()
+            return None
+        row_dict = dict(row)
+        # 已生效时幂等返回，仅在待确认状态执行更新
+        if row_dict["status"] != "生效":
+            conn.execute(
+                "UPDATE memory_decisions SET status = '生效', updated_at = ? "
+                "WHERE id = ? AND company_id = ? AND customer_id = ?",
+                (now, decision_id, company_id, customer_id),
+            )
+            row_dict["status"] = "生效"
+            row_dict["updated_at"] = now
+        conn.commit()
+        return row_dict
+    except (sqlite3.Error, OSError):
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
     finally:
         if conn is not None:
             conn.close()
