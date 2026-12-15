@@ -423,7 +423,7 @@ $TradeHome\venv\Scripts\python.exe server.py
 
 - **AI 引擎**: [Hermes Agent](https://github.com/NousResearch/hermes-agent)（MIT 开源）
 - **后端**: FastAPI + SQLite + uvicorn
-- **前端**: 原生 JavaScript SPA（`static/trade_chat.{html,css}` + `static/js/` 15 个模块化脚本，零构建工具依赖）
+- **前端**: 原生 JavaScript SPA（`static/trade_chat.{html,css}` + `static/js/` 16 个模块化脚本，零构建工具依赖）
 - **LLM**: 推荐 `deepseek-flash`；兼容 OpenAI / Anthropic / GLM / Kimi / Ollama 等
 - **文档解析**: 硬依赖 `firecrawl-anydoc` + `pypdfium2`；PyMuPDF / python-docx / openpyxl / python-pptx 为可选 `[docs]` extra
 
@@ -433,20 +433,22 @@ $TradeHome\venv\Scripts\python.exe server.py
 
 ```
 trade/                     B2B 业务层
-├── api/                   FastAPI 路由（27 个路由模块：客户/供应商/询价/采购/订单/背调/邮箱/用量/迁移/系统等）
+├── api/                   FastAPI 路由（客户/供应商/询价/采购/订单/背调/邮箱/用量/迁移/Copilot 等）
 ├── osint/                 客户背调与离线制裁/UFLPA 筛查模块（6 层检测）
 ├── company/transfer/      单公司数据打包导出/导入（跨电脑迁移）
 ├── skill_router.py        Skill 自动匹配引擎
 ├── skill_registry.py      45 个 skill 注册表（纯数据）
 ├── bootstrap.py           启动引导（Hermes 版本检查、env 加载、Skills 同步）
 ├── app.py                 FastAPI app factory
-└── ... + 61 个顶层业务模块
+├── copilot/               桌面快捷键、上下文捕获与回复草稿
+└── supplier.py / rfq.py / purchase.py   供应商、询价与采购
 
-skills/                    45 个 skill（42 个 b2b-* + 2 个 auto-* + 1 个 chat-memory）
-static/                    前端 SPA（HTML/CSS + static/js/ 15 个模块）
-tests/                     Python 测试（172 个文件，3,350+ 用例）
-tests_js/                  前端测试（49 个文件，256 用例；node:test 零依赖，CI 自动执行）
-server.py                  FastAPI 入口
+skills/                    45 个技能定义，默认安装 44 个（auto-smtp-email 已停用）
+static/                    SPA 入口 trade_chat.html，样式 trade_chat.css，逻辑在 js/ 下
+tests/                     Python 测试（194 个 test_*.py 文件）
+tests_js/                  前端测试（54 个 *.test.js 文件，使用 node:test）
+tests_e2e/                 浏览器冒烟测试（Playwright 和 Chromium）
+server.py / tradewin.py    Web 与桌面应用入口
 ```
 
 ---
@@ -457,6 +459,7 @@ server.py                  FastAPI 入口
 pip install -e ".[dev,docs]"
 python -m pytest tests/ -v                  # Python 测试
 node --test "tests_js/**/*.test.js"         # 前端工具函数测试（零依赖，需 Node）
+python -m pytest tests_e2e/ -v              # 需另装 Playwright 和 Chromium
 ruff check trade/ server.py                 # 代码检查
 ```
 

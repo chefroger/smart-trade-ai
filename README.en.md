@@ -326,7 +326,7 @@ If you really need to reach the UI from another device, set `TRADE_ALLOW_REMOTE_
 
 - **AI Engine**: [Hermes Agent](https://github.com/NousResearch/hermes-agent) (MIT licensed)
 - **Backend**: FastAPI + SQLite + uvicorn
-- **Frontend**: Vanilla JavaScript SPA (`static/trade_chat.{html,css}` + 15 modular scripts under `static/js/`, zero build dependencies)
+- **Frontend**: Vanilla JavaScript SPA (`static/trade_chat.{html,css}` + 16 modular scripts under `static/js/`, zero build dependencies)
 - **LLM**: `deepseek-flash` recommended; compatible with OpenAI / Anthropic / GLM / Kimi / Ollama etc.
 - **Document Parsing**: hard dependencies `firecrawl-anydoc` + `pypdfium2`; PyMuPDF / python-docx / openpyxl / python-pptx are an optional `[docs]` extra
 
@@ -336,20 +336,22 @@ If you really need to reach the UI from another device, set `TRADE_ALLOW_REMOTE_
 
 ```
 trade/                     B2B business layer
-├── api/                   FastAPI routes (27 router modules: customers / suppliers / RFQs / purchase / orders / OSINT / mailboxes / usage / transfer / system, etc.)
+├── api/                   FastAPI routes (customers / suppliers / RFQs / purchase / orders / OSINT / mailboxes / usage / transfer / Copilot, etc.)
 ├── osint/                 Client due diligence & offline sanctions/UFLPA screening (6-layer verification)
 ├── company/transfer/      Single-company data export/import (cross-computer migration)
 ├── skill_router.py        Skill auto-matching engine
 ├── skill_registry.py      45-entry skill registry (pure data)
 ├── bootstrap.py           Startup bootstrap (Hermes version check, env loading, skills sync)
 ├── app.py                 FastAPI app factory
-└── ... + 61 top-level business modules
+├── copilot/               Desktop hotkeys, context capture and reply drafts
+└── supplier.py / rfq.py / purchase.py   Suppliers, RFQs and purchasing
 
-skills/                    45 skills (42 b2b-* + 2 auto-* + 1 chat-memory)
-static/                    Frontend SPA (HTML/CSS + 15 modules under static/js/)
-tests/                     Python tests (172 files, 3,350+ cases)
-tests_js/                  Frontend tests (49 files, 256 cases; zero-dep node:test, run by CI)
-server.py                  FastAPI entry point
+skills/                    45 definitions, 44 installed by default (auto-smtp-email disabled)
+static/                    SPA entry trade_chat.html, styles in trade_chat.css, logic in js/
+tests/                     Python suite (194 test_*.py files)
+tests_js/                  Frontend suite (54 *.test.js files, node:test)
+tests_e2e/                 Browser smoke tests (Playwright and Chromium)
+server.py / tradewin.py    Web and desktop entry points
 ```
 
 ---
@@ -360,6 +362,7 @@ server.py                  FastAPI entry point
 pip install -e ".[dev,docs]"
 python -m pytest tests/ -v                  # Python tests
 node --test "tests_js/**/*.test.js"         # Frontend utility tests (zero deps, requires Node)
+python -m pytest tests_e2e/ -v              # Requires Playwright and Chromium
 ruff check trade/ server.py                 # Lint
 ```
 
