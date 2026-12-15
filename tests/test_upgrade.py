@@ -582,6 +582,24 @@ class TestUpdateStepSeverity:
 
             return update_mod.update_trade()
 
+    def test_license_regression_stops_before_migration(self, tmp_path, monkeypatch):
+        """旧签名可验而新版本验签失败时回退，不改授权或继续迁移。"""
+        monkeypatch.setenv("TRADE_HOME", str(tmp_path))
+        original = tmp_path / "data" / "license.json"
+        original.parent.mkdir()
+        raw = b'{"activated": true, "signature": "sample", "_machine_id": "test"}'
+        original.write_bytes(raw)
+        with (
+            patch.object(_update_mod, "_probe_upgrade_license", side_effect=[0, 21]) as probe,
+            patch.object(_update_mod, "_rollback_checkout", return_value=True) as rollback,
+        ):
+            result = self._run_update(existing_dir=True)
+        assert not result["ok"] and "验签" in result["error"]
+        rollback.assert_called_once()
+        backup = tmp_path / "backups" / "license-before-upgrade.json"
+        assert [call.args[1] for call in probe.call_args_list] == [backup, original]
+        assert backup.read_bytes() == original.read_bytes() == raw
+
     def test_skills_failure_does_not_block_restart(self):
         """skills 安装/更新失败只算警告，升级仍应 ok=True 以便重启到新代码。"""
         result = self._run_update(skills_raise=True)
@@ -2259,3 +2277,21 @@ class TestSystemRouterUpdatePreview:
         assert "set_success_hook(_mark_hermes_restart_required)" in src
         assert "set_success_hook(_perform_restart)" not in src
         assert '"restart_required": _RESTART_REQUIRED["hermes"]' in src
+
+
+def test_upgrade_repairs_only_trade_crypto(tmp_path, monkeypatch):
+    """只有本应用虚拟环境的加载失败可以触发二进制包修复，修复后必须重新验签。"""
+    venv = tmp_path / "venv" / "python"
+    monkeypatch.setattr(_update_mod, "_trade_venv_python", lambda: venv)
+    with patch.object(_update_mod, "_run") as run:
+        run.return_value.returncode = 0
+        with patch.object(_update_mod, "_probe_upgrade_license", return_value=20):
+            assert not _update_mod._check_upgrade_license(tmp_path, 0)
+            run.assert_not_called()
+        monkeypatch.setattr(_update_mod, "_pip_python", lambda: (str(venv), None))
+        with patch.object(_update_mod, "_probe_upgrade_license", side_effect=[20, 0]):
+            assert _update_mod._check_upgrade_license(tmp_path, 0)
+        run.assert_called_once()
+        assert "--only-binary=:all:" in run.call_args.args[0]
+        with patch.object(_update_mod, "_probe_upgrade_license", side_effect=[20, 21]):
+            assert not _update_mod._check_upgrade_license(tmp_path, 0)

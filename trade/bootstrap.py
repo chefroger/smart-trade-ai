@@ -1652,6 +1652,17 @@ def prepare_hermes_import_paths() -> bool:
         Hermes 是否可用。False 时调用方**不得** import Hermes（过旧会崩在缺依赖上）。
     """
     _disable_hermes_lazy_installs()
+    # 在 Hermes 切换依赖搜索路径前加载 Trade 自己的验签后端。
+    # 只导入 cryptography 顶层包不能发现 OpenSSL 动态库缺失。
+    try:
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+
+        from trade.license import _PUBLIC_KEY_BYTES
+
+        ed25519.Ed25519PublicKey.from_public_bytes(_PUBLIC_KEY_BYTES)
+    except Exception as exc:
+        # 依赖异常不阻止启动，也不能把导入结果当作许可证有效的证明。
+        _logging.getLogger(__name__).warning("Trade 许可证验签依赖加载失败：%s", exc)
     _adjust_sys_path()
     usable = hermes_is_usable()
     # 只有明确可用才触发激活：过旧时 import Hermes 只会崩在缺依赖上

@@ -22,6 +22,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 from pathlib import Path
@@ -1171,6 +1172,76 @@ def _rollback_checkout(
     return True
 
 
+# ==== 升级期间保护本机已激活的许可证 ====
+
+def _snapshot_license(trade_home: Path) -> Path | None:
+    """原样备份已签名许可证，不经过会补写试用锚点的运行时读取流程。"""
+    source = trade_home / "data" / "license.json"
+    # 未激活安装没有付费签名需要迁移。
+    if not source.is_file():
+        return None
+    raw = source.read_bytes()
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeError, ValueError):
+        # 原文件已损坏时不覆盖上次备份，也不阻止安装修复版本。
+        return None
+    # 无签名的试用或空记录保持原来的升级行为。
+    if not isinstance(data, dict) or not data.get("activated") or not data.get("signature"):
+        return None
+    directory = trade_home / "backups"
+    directory.mkdir(parents=True, exist_ok=True)
+    snapshot = directory / "license-before-upgrade.json"
+    # 临时文件默认仅所有者可读写，原子替换避免中途失败截断旧备份。
+    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as out:
+        out.write(raw)
+    os.replace(out.name, snapshot)
+    return snapshot
+
+
+def _probe_upgrade_license(trade_dir: Path, license_path: Path) -> int:
+    """独立解释器验证原签名，避免复用升级进程已加载的旧加密库和公钥。"""
+    # 不向命令行、环境变量和日志传递许可证内容，只读文件并用原绑定验签。
+    script = """
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from trade import bootstrap
+bootstrap.prepare_hermes_import_paths()
+from trade import license as lic
+try:
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    ed25519.Ed25519PublicKey.from_public_bytes(lic._PUBLIC_KEY_BYTES)
+except (ImportError, OSError):
+    sys.exit(20)
+data = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8-sig"))
+binding = lic._binding_id(data)
+sys.exit(0 if binding and lic._verify_license_for(data, binding) else 21)
+"""
+    return _run(
+        [_pip_python()[0], "-I", "-c", script, str(trade_dir), str(license_path)],
+        timeout=20, step="license verification", kind="python",
+    ).returncode
+
+
+def _check_upgrade_license(trade_dir: Path, previous: int) -> bool:
+    """升级后复验，专用虚拟环境缺少可加载后端时仅尝试修复一次。"""
+    current = trade_dir.parent / "data" / "license.json"
+    # 复验当前磁盘原件，避免快照尚在但安装过程误删或覆盖授权却通过。
+    result = _probe_upgrade_license(trade_dir, current)
+    # 仅修复本应用管理的解释器，不在系统 Python 或 Hermes 环境中重装依赖。
+    if result == 20 and Path(_pip_python()[0]) == _trade_venv_python():
+        repair = _run(
+            _pip_install_args("--force-reinstall", "--only-binary=:all:", "--no-deps", "cryptography>=42,<52"),
+            timeout=180, step="repair license verification dependency", kind="pip",
+        )
+        # 修复是否有效必须由新进程真实验签确认。
+        if repair.returncode == 0:
+            result = _probe_upgrade_license(trade_dir, current)
+    # 已经无效的旧签名不阻止安装恢复版本，绝不据此授予使用权限。
+    return result == 0 or (previous == 21 and result == 21)
+
+
 def update_trade(
     target_sha_request: str | None = None,
     *,
@@ -1250,6 +1321,8 @@ def update_trade(
     try:
         from trade.post_install.backup import backup_db_before_upgrade
 
+        license_snapshot = _snapshot_license(trade_home)
+        previous_license = _probe_upgrade_license(trade_dir, license_snapshot) if license_snapshot else None
         pre_update_db_backup = backup_db_before_upgrade(
             trade_home / "data" / "trade.db",
             trade_home / "backups",
@@ -1573,6 +1646,14 @@ def update_trade(
 
     # ── Step 4b: 可选依赖（best-effort，失败只警告）────────────────────────
     _install_optional_deps(_emit, warnings)
+
+    # 必须在迁移和自动重启之前确认新版仍能读取原授权，不调用激活或改写原文件。
+    if previous_license is not None and not _check_upgrade_license(trade_dir, previous_license):
+        msg = "新版许可证验签失败，已停止升级。请检查 Trade 加密依赖，保留原许可证。"
+        _emit(f"  ❌ {msg}")
+        errors.append(msg)
+        _rollback_if_possible("license verification failed")
+        return {"ok": False, "version": "", "error": msg, "errors": errors, "warnings": warnings, "messages": messages}
 
     # ── Step 5: template sync ─────────────────────────────────────────────
     _emit("→ Step 4/6: template sync ...")

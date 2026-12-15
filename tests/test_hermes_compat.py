@@ -474,3 +474,35 @@ class TestPrepareHermesImportPaths:
 
         assert bootstrap.prepare_hermes_import_paths() is False
         assert calls == []
+
+
+def test_trade_crypto_loaded_before_dependency_switch(tmp_path):
+    """冷启动时模拟依赖路径切换，验证原 Ed25519 后端可用且坏签名仍被拒绝。"""
+    import subprocess
+    from pathlib import Path
+
+    shadow = tmp_path / "cryptography"
+    shadow.mkdir()
+    (shadow / "__init__.py").write_text("raise ImportError('missing libssl')", encoding="utf-8")
+    script = """
+import sys
+from trade import bootstrap
+bootstrap.hermes_is_usable = lambda: True
+bootstrap._activate_hermes_env_and_restore_trade_paths = lambda: sys.path.insert(0, sys.argv[1])
+bootstrap.prepare_hermes_import_paths()
+from cryptography.hazmat.primitives.asymmetric import ed25519
+from cryptography.exceptions import InvalidSignature
+key = ed25519.Ed25519PrivateKey.generate()
+sig = key.sign(b"original")
+key.public_key().verify(sig, b"original")
+try:
+    key.public_key().verify(sig, b"changed")
+except InvalidSignature:
+    pass
+else:
+    raise AssertionError("invalid signature accepted")
+"""
+    subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        cwd=Path(__file__).resolve().parents[1], check=True, timeout=20,
+    )
