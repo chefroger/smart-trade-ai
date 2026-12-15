@@ -129,14 +129,30 @@ def test_missing_launcher_reports_install_guidance(hu, monkeypatch):
 
 def test_running_upgrade_is_idempotent(hu, monkeypatch):
     """升级进行中重复调用不得起第二个进程。"""
+    running = threading.Event()
+    release = threading.Event()
+
+    def wait_for_release(proc):
+        """让模拟进程保持运行，直到重复请求检查完成。"""
+        running.set()
+        if not release.wait(timeout=10):  # 测试异常时避免遗留阻塞线程
+            raise TimeoutError("未收到模拟升级结束信号")
+        return proc._rc
+
     monkeypatch.setattr(hu, "check_github_reachable", lambda: True)
+    monkeypatch.setattr(FakePopen, "wait", wait_for_release)
 
     hu.start_upgrade()
     first = hu._thread
-    hu.start_upgrade()
-
-    assert hu._thread is first
-    _run(hu)
+    try:
+        assert running.wait(timeout=5), "首次升级未进入进程等待阶段"
+        assert hu.start_upgrade()["status"] == hu.UPGRADING
+        assert hu._thread is first
+    finally:
+        release.set()
+        _run(hu)
+    assert len(FakePopen.instances) == 1
+    assert hu.status()["status"] == hu.DONE
 
 
 def test_success_hook_fires_after_upgrade(hu, monkeypatch):
