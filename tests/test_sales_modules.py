@@ -4,7 +4,7 @@
 - 询盘首响 + 报价异议 → b2b-lead-generation
 - 单客户逼单决策 → b2b-sales-playbook
 - PI 必填项检查 → b2b-doc-generation
-注册表总数保持 45，路由不得抢走既有技能。
+路由不得抢走既有技能。
 """
 
 from __future__ import annotations
@@ -44,11 +44,6 @@ class TestStandaloneSkillsRemoved:
         for name in MERGED_SKILLS:
             assert name not in names, f"{name} 仍留在注册表"
             assert not (ROOT / "skills" / name).exists(), f"{name} 目录未删除"
-
-    def test_registry_count_back_to_45(self):
-        from trade.skill_registry import _SKILLS
-
-        assert len(_SKILLS) == 45
 
 
 class TestMergedContent:

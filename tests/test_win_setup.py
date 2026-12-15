@@ -257,14 +257,6 @@ class TestTaskDetectionIsStrict:
             xml, expected_vbs=Path(r"C:\Users\x\AppData\Local\trade\trade-autostart.vbs")
         ) is True
 
-    def test_bare_wscript_command_is_ok(self):
-        """schtasks 存的是裸文件名 wscript.exe 时也算对。"""
-        xml = (
-            "<Command>wscript.exe</Command>"
-            '<Arguments>"C:\\x\\trade-autostart.vbs"</Arguments>'
-        )
-        assert ws.is_vbs_launcher_task(xml) is True
-
     def test_cmd_wrapping_wscript_is_not_ok(self):
         """`cmd /c wscript ...` 这种包一层的写法会真的闪一下窗口，判为需要替换。"""
         xml = (

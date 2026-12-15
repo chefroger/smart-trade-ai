@@ -382,21 +382,20 @@ class TestLicenseStatus:
 class TestRateLimit:
     """激活限流"""
 
-    def test_allows_up_to_max(self):
+    def test_activation_limit_and_window_expiry(self):
+        """配额内放行，达到上限后拒绝，满 60 秒恢复。"""
         from trade.license import _MAX_ACTIVATE_ATTEMPTS, _check_activate_rate_limit
-        for _ in range(_MAX_ACTIVATE_ATTEMPTS):
+
+        # 仅替换许可证模块的时钟，继续读写临时许可证文件。
+        with mock.patch("trade.license.time") as clock:
+            clock.time.return_value = 1_700_000_000
+            for _ in range(_MAX_ACTIVATE_ATTEMPTS):
+                assert _check_activate_rate_limit() is True
+            assert _check_activate_rate_limit() is False
+            clock.time.return_value += 59
+            assert _check_activate_rate_limit() is False
+            clock.time.return_value += 1
             assert _check_activate_rate_limit() is True
-
-    def test_blocks_after_max(self):
-        # 消耗掉所有配额（测试隔离：rate limit 计数器已被上一个测试填充）
-        # 只测超过上限的行为
-        import time
-
-        from trade.license import _MAX_ACTIVATE_ATTEMPTS, _check_activate_rate_limit
-        time.sleep(61)  # 等 60s 窗口过期
-        for _ in range(_MAX_ACTIVATE_ATTEMPTS):
-            _check_activate_rate_limit()
-        assert _check_activate_rate_limit() is False
 
 
 class TestActivate:

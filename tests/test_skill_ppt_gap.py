@@ -393,14 +393,3 @@ class TestContentHygiene:
             for line in prompt_text.splitlines():
                 if marker in line:
                     assert any(m in line for m in NEGATION_MARKERS), f"prompt.py 出现非禁止语境的 {marker}"
-
-
-class TestInvariants:
-    def test_auto_smtp_email_still_blocked(self):
-        from trade.skill_registry import _BLOCKED_SKILLS
-
-        assert "auto-smtp-email" in _BLOCKED_SKILLS
-
-    def test_skill_count_unchanged(self):
-        dirs = [p for p in SKILLS.iterdir() if p.is_dir() and (p / "SKILL.md").is_file()]
-        assert len(dirs) == 45, f"skill 目录数量变为 {len(dirs)}，应为 45"

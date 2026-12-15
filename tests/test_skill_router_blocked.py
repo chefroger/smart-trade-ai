@@ -47,14 +47,20 @@ class TestBlockedSkills:
         assert "b2b-email-imitation" not in _BLOCKED_SKILLS
 
 
-class TestSkillCount:
-    """测试技能注册表的数量。"""
+class TestSkillRegistry:
+    """核对注册表与随包发布的技能文件。"""
 
     def test_all_skills_registered(self):
-        """skill_registry 应有 45 个条目（39 个既有 + 招标 G1–G6 六个）。"""
-        from trade.skill_registry import _SKILLS
+        """注册项和磁盘技能必须一一对应，禁用项也应保留定义。"""
+        from pathlib import Path
 
-        assert len(_SKILLS) == 45
+        from trade.skill_registry import _BLOCKED_SKILLS, skill_names
+
+        root = Path(__file__).resolve().parents[1] / "skills"
+        installed = {p.parent.name for p in root.glob("*/SKILL.md") if p.is_file()}
+        registered = set(skill_names())
+        assert registered == installed
+        assert _BLOCKED_SKILLS <= registered
 
     def test_all_skill_names_unique(self):
         """所有 skill 名称不能重复。"""
@@ -66,7 +72,7 @@ class TestSkillCount:
         )
 
     def test_new_skills_present(self):
-        """新增的 7 个技能应存在于注册表中。"""
+        """营销和询盘相关技能应存在于注册表中。"""
         from trade.skill_registry import skill_names
 
         names = set(skill_names())

@@ -108,24 +108,22 @@ class TestNoSendCapability:
         assert not offenders, "副驾不得直调聊天软件 API：\n  " + "\n  ".join(offenders)
 
     def test_guard_does_not_flag_readers(self):
-        """守卫不能误伤读取类 API（截图/窗口读取是副驾的正当能力）。
-
-        这些符号**允许**出现在副驾代码里；本测试锁住"放行清单"本身不被误删 ——
-        将来有人精简名单时，会看到这里失败并知道要连读取能力一起考虑。
-        """
-        assert ALLOWED_READERS, "读取类放行清单不许为空（截图/窗口读取是副驾的正当能力）"
+        """截图和窗口读取调用不得触发注入或聊天软件发送规则。"""
+        assert ALLOWED_READERS
         for reader in ALLOWED_READERS:
-            assert re.compile(rf"\b{reader}\b"), reader
+            source = f"{reader}(window)"
+            for pattern, why in FORBIDDEN:
+                assert not re.search(pattern, source), f"{reader} 被误判为 {why}"
+            for pattern in CHAT_APP_HINTS:
+                assert not re.search(pattern, source, re.IGNORECASE), reader
 
 
 class TestUiHasNoSendButton:
     """ui 模块不得出现"发送"按钮文案（§7 验收项）。"""
 
     def test_no_send_wording_in_copilot(self):
-        # 只在将来 ui.py 存在时检查（§11 第 3 段才实现）
+        """副驾界面必须存在，且不能提供发送按钮。"""
         ui_path = COPILOT_DIR / "ui.py"
-        if not ui_path.is_file():
-            pytest.skip("ui 模块尚未实现（§11 第 3 段）")
         text = ui_path.read_text(encoding="utf-8")
         for bad in ("发送", "send", "Send"):
             if bad == "send":  # 英文只在按钮文案语境算

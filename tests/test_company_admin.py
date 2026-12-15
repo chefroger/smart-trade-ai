@@ -239,6 +239,7 @@ class TestPurgeDir:
         assert orphan.is_dir(), "不带 --yes 就删了"
 
     def test_deletes_orphan(self, env):
+        """明确确认目录名后，删除符合工作目录特征的孤立目录。"""
         orphan = self._make_orphan(env)
 
         text, code = company_admin.purge_dir(str(orphan), yes=True, confirm_name=orphan.name)
@@ -518,16 +519,6 @@ class TestPurgeDirPasswordGate:
 
         assert code == 1
         assert orphan.is_dir()
-
-    def test_correct_name_deletes_dir(self, env):
-        orphan = self._make_orphan(env)
-
-        text, code = company_admin.purge_dir(
-            str(orphan), yes=True, confirm_name=orphan.name
-        )
-
-        assert code == 0
-        assert not orphan.exists()
 
     def test_no_name_without_tty_refuses(self, env, monkeypatch):
         import io

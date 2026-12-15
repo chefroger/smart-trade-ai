@@ -1,8 +1,7 @@
 """
 API 层测试 — FastAPI 端点 + skill_router 匹配。
 
-直接测试路由函数（不经过 HTTP），mock 外部 Hermes 依赖。
-HTTP 层测试通过 run_server_smoke 验证即可。
+主要直接测试路由函数，部分用例通过 TestClient 验证 HTTP 响应，模拟外部 Hermes 依赖。
 """
 
 from __future__ import annotations
@@ -501,11 +500,6 @@ class TestSkillRouter:
         original = "这是什么天气"
         assert augment_query(original) == original
 
-    def test_skill_registry_count(self):
-        """注册表应有 45 个 skill（39 个既有 + 招标 G1–G6 六个）。"""
-        from trade.skill_registry import _SKILLS
-        assert len(_SKILLS) == 45
-
     def test_no_duplicate_triggers(self):
         """每个 skill 的触发词不应有重复。"""
         from trade.skill_registry import _SKILLS
@@ -749,9 +743,21 @@ class TestOnboardingFlow:
         assert "Electronics" in result["trade_company"]["agent_identity_md"]
         assert onboarding.is_onboarding_done() is True
 
-    def test_create_first_company_duplicate(self, test_db, company_id, setup_mocks):
-        from trade import onboarding
-        assert onboarding.is_onboarding_done() is True
+    def test_create_first_company_duplicate(self, test_db, company_id, setup_mocks, monkeypatch):
+        """已有活跃公司时，即使引导缓存为空也应返回 409 且不新增公司。"""
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from trade import company, onboarding
+        from trade.api.onboarding import router
+
+        monkeypatch.setattr(onboarding, "_onboarding_done", False)
+        app = FastAPI()
+        app.include_router(router)
+        with TestClient(app) as client:
+            response = client.post("/onboarding/first-company", json={"company_name": "Second Company"})
+        assert response.status_code == 409
+        assert [row["id"] for row in company.list_all(include_inactive=True)] == [company_id]
 
 
 class _FakeClient:
