@@ -236,10 +236,10 @@ class TestHermesMemoryCompanyIsolation:
             company_name="Beta Co", company_slug="beta",
         )
 
-        # Alpha 无特定客户：看到本公司记忆，看不到 Beta 记忆
+        # Alpha 无特定客户：只允许明确的公司通用记忆
         prompt_alpha, _ = helpers.build_query(alpha["id"], None, "整理今日跟进邮件")
         assert "默认 30% T/T 定金" in prompt_alpha
-        assert "FOB Ningbo USD 12.50" in prompt_alpha
+        assert "FOB Ningbo USD 12.50" not in prompt_alpha
         assert "USD 99.00" not in prompt_alpha
 
         # Beta 只看到 Beta 专属记忆，看不到 Alpha 记忆
@@ -259,6 +259,58 @@ class TestHermesMemoryCompanyIsolation:
             alpha["id"], None, "给客户写报价跟进", customer_id=c1["id"]
         )
         assert "FOB Ningbo USD 12.50" in prompt_c1
+
+    def test_saved_customer_memory_stays_bound(self, monkeypatch, tmp_path):
+        """真实保存路径即使没传客户名也不得把客户报价写成公司通用知识。"""
+        from trade import chat_memory, database, memory
+
+        monkeypatch.setenv("TRADE_HOME", str(tmp_path))
+        monkeypatch.setattr(memory, "retain_conversation", lambda **kwargs: False)
+        conn = database.get_connection()
+        try:
+            cid = conn.execute("INSERT INTO companies (name, slug) VALUES ('Alpha', 'alpha')").lastrowid
+            ids = [
+                conn.execute("INSERT INTO customers (company_id, name) VALUES (?, 'Same')", (cid,)).lastrowid
+                for _ in range(2)
+            ]
+            conn.commit()
+        finally:
+            conn.close()
+        saved = chat_memory.save_with_context(cid, "最新报价", "ONLY-A\n\nPRIVATE-A", customer_id=ids[0])
+        memory.retain_to_hermes_memory("客户的儿子", "PRIVATE-FAMILY", company_slug="alpha")
+        assert "PRIVATE-FAMILY" not in memory.read_company_hermes_memory("alpha")
+        assert "ONLY-A" not in memory.read_company_hermes_memory("alpha")
+        other = memory.read_company_hermes_memory("alpha", customer_name="Same", customer_id=ids[1])
+        assert "ONLY-A" not in other and "PRIVATE-A" not in other
+        own = memory.read_company_hermes_memory("alpha", customer_name="Renamed", customer_id=ids[0])
+        assert "ONLY-A" in own and "PRIVATE-A" in own
+        memory.retain_to_hermes_memory("旧记录", "LEGACY", company_slug="alpha", customer_name="Same")
+        assert "LEGACY" not in memory.read_company_hermes_memory("alpha", customer_name="Same", customer_id=ids[0])
+        conn = database.get_connection()
+        try:
+            conn.execute("UPDATE conversations SET customer_id=? WHERE id=?", (ids[1], saved["id"]))
+            conn.commit()
+        finally:
+            conn.close()
+        for owner in ids:
+            assert "ONLY-A" not in memory.read_company_hermes_memory("alpha", customer_id=owner)
+
+    def test_unverified_memory_never_becomes_company_scope(self, tmp_path, monkeypatch):
+        """无法映射客户或对话的摘要、旧无标签问答原样保留，不注入任何客户。"""
+        from trade import memory
+
+        monkeypatch.setenv("TRADE_HOME", str(tmp_path))
+        legacy = "[2026-10-01 12:00] [公司: Alpha]\n  Q: OLD\n  A: PRIVATE"
+        scoped = legacy.replace(" [公司:", " [trade:1:3] [公司:")
+        for customers, conversations in (({}, {3: 4}), ({1: 2}, {})):
+            remapped = memory.remap_memory_scope(scoped, customers, conversations)
+            assert "[trade:unmapped]" in remapped
+            path = tmp_path / "alpha" / "memories" / "MEMORY.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(legacy + "\n\n" + remapped, encoding="utf-8")
+            assert not memory.read_company_hermes_memory("alpha")
+            assert not memory.read_company_hermes_memory("alpha", customer_id=1, customer_name="A")
+            assert "PRIVATE" in path.read_text(encoding="utf-8")
 
     def test_backup_and_transfer_include_isolated_company_memory(
         self, monkeypatch, tmp_path
@@ -297,7 +349,12 @@ class TestHermesMemoryCompanyIsolation:
             mp.setattr("trade.company.workdir._setup_work_directory", _fake_setup)
             mp.setattr("trade.company.workdir._get_desktop_path", lambda: tmp_path)
 
+            from trade import chat_memory, customer
+
             src_co = co.create("Gamma Trade", slug="gamma")
+            cust = customer.create("Northwind", "Tom", "", company_id=src_co["id"])
+            mp.setattr(memory, "retain_conversation", lambda **kwargs: False)
+            chat_memory.save_with_context(src_co["id"], "样品状态", "GAMMA-PRIVATE", customer_id=cust["id"])
             memory.retain_to_hermes_memory(
                 "德国客户认证要求", "必须具备 CE 与 REACH 检测报告",
                 company_name="Gamma Trade", company_slug="gamma",
@@ -313,6 +370,18 @@ class TestHermesMemoryCompanyIsolation:
             dst_mem = trade_home / dst_slug / "memories" / "MEMORY.md"
             assert dst_mem.is_file()
             assert "CE 与 REACH" in dst_mem.read_text(encoding="utf-8")
+            conn = db.get_connection()
+            try:
+                new_id, ref = conn.execute(
+                    "SELECT customer_id, id FROM conversations WHERE company_id=? AND query='样品状态'",
+                    (rep["target"]["id"],),
+                ).fetchone()
+            finally:
+                conn.close()
+            assert new_id != cust["id"]
+            assert f"[trade:{new_id}:{ref}]" in dst_mem.read_text(encoding="utf-8")
+            assert "GAMMA-PRIVATE" in memory.read_company_hermes_memory(dst_slug, customer_id=new_id)
+            assert "GAMMA-PRIVATE" not in memory.read_company_hermes_memory(dst_slug, customer_id=cust["id"])
             assert not (hermes_home / "memories" / "MEMORY.md").exists()
 
             # 2) 验证整机备份 → 删除公司记忆目录 → 还原后完整恢复

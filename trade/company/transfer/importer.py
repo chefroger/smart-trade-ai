@@ -1780,7 +1780,12 @@ def import_company(zip_path: Path, *, target_company_id: int | None = None,
             ]
             target_name = target.get("name") or source_name
             target_slug = str(target.get("slug") or "")
-            rewritten = [merge_mod.rewrite_company_tag(block.strip(), target_name) for block in blocks]
+            from trade.memory import remap_memory_scope
+
+            rewritten = []
+            for block in blocks:
+                scoped = remap_memory_scope(block.strip(), customer_map, conversation_map)
+                rewritten.append(merge_mod.rewrite_company_tag(scoped, target_name))
             report["memory"] = merge_mod.append_memory_blocks(
                 rewritten, company_slug=target_slug
             )

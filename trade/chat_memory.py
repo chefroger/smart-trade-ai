@@ -495,6 +495,8 @@ def save_with_context(
                     response=response,
                     company_name=company_name,
                     company_slug=company_slug,
+                    customer_id=customer_id,
+                    conversation_id=result["id"],
                     library_name=library_name,
                     customer_name=customer_name,
                 )

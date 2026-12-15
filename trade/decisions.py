@@ -6,6 +6,7 @@ import hashlib
 import logging
 import re
 import sqlite3
+import time
 from datetime import datetime
 from typing import Any
 
@@ -340,6 +341,113 @@ def list_decisions(
     finally:
         if conn is not None:
             conn.close()
+
+
+# ==== M10 客户历史问题召回 ====
+
+_HISTORY_CUES = re.compile(
+    r"上次|之前|以前|当时|历史|上回|上月|上周|去年|还记得|为什么|怎么定的|"
+    r"\b(?:last time|previously|earlier|history|remember|why|last week|last month)\b",
+    re.I,
+)
+_QUESTION_FILLER = re.compile(
+    r"为什么|有没有|怎么|什么|如何|哪[个次天]|客户|我们|他们|对方|是否|已经|"
+    r"没有|关于|原因|当时|帮我|查[下询]|一下|[了的是没吗呢啊和与在把]"
+)
+_RECALL_WORDS = re.compile(r"[a-z0-9]+(?:[-./][a-z0-9]+)*")
+_QUESTION_STOP = _STOP_EN_TOKENS | {"what", "how", "when", "did", "do", "about", "please", "us", "not"}
+
+
+def recall_decisions(customer_id: int, *, company_id: int, question: str) -> list[dict[str, Any]] | None:
+    """只为明确的历史问题检索。None 表示保持默认顺序，空列表表示没有可靠候选。"""
+    text = question[:512].lower()
+    # 普通聊天和关闭开关时保持原有最近两条的行为。
+    if not text or not _HISTORY_CUES.search(text):
+        return None
+    topic = _QUESTION_FILLER.sub(" ", _HISTORY_CUES.sub(" ", text))
+    # 明确的 ISO 日期匹配事件发生日，不当作产品型号。
+    event_date = re.search(r"(?<![a-z0-9])\d{4}-\d{2}-\d{2}(?![a-z0-9])", topic)
+    if event_date:
+        topic = topic.replace(event_date[0], " ")
+    words = _RECALL_WORDS.findall(topic)
+    terms = [word for word in words if len(word) >= 2 and word not in _QUESTION_STOP]
+    terms.extend(sorted(_cjk_bigrams(topic)))
+    terms = list(dict.fromkeys(terms))[:12]
+    # “上次怎么定的”没有主题，直接沿用最近两条。
+    if not terms and not event_date:
+        return None
+
+    # 型号在候选截断前按整词核对，避免大量 AX-100 挤掉更早的 AX-10。
+    codes = {word for word in terms if any(ch.isdigit() for ch in word)}
+    predicates = []
+    params = []
+    for term in terms:
+        # 中文直接检索原列，避免逐词重复拼接长引文和转换大小写。
+        if term.isascii():
+            predicates.append("(instr(lower(summary), ?) OR instr(lower(source_quote), ?))")
+        else:
+            predicates.append("(instr(summary, ?) OR instr(source_quote, ?))")
+        params.extend((term, term))
+    score = " + ".join(predicates) or "1"
+    # 只拼接固定表达式，所有问题词均用参数绑定。
+    filters = ["company_id=?", "customer_id=?", "status='生效'"]
+    bindings = [*params, company_id, customer_id]
+    # 用户指定日期时不返回其他日期的事件。
+    if event_date:
+        filters.append("substr(happened_at, 1, 10)=?")
+        bindings.append(event_date[0])
+    # 先由 SQLite 筛掉不含型号的记录，再核对边界，避免逐行调用 Python。
+    if codes:
+        first = next(i for i, word in enumerate(terms) if word in codes)
+        filters.extend((predicates[first], "code_match(summary, source_quote)"))
+        bindings.extend((terms[first], terms[first]))
+    # 未提供型号时至少匹配一个主题词。
+    elif terms:
+        filters.append("(" + " OR ".join(predicates) + ")")
+        bindings.extend(params)
+    sql = (
+        "SELECT id, source_type, source_ref, happened_at, summary, source_quote, "
+        f"({score}) AS score FROM memory_decisions "
+        f"WHERE {' AND '.join(filters)} ORDER BY score DESC, happened_at DESC, id DESC LIMIT 40"
+    )
+    deadline = time.monotonic() + 0.05
+    conn = None
+    try:
+        conn = get_connection()
+        conn.execute("PRAGMA busy_timeout=20")
+        conn.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
+        # 仅有型号约束的请求需要逐行核对完整编号。
+        if codes:
+            conn.create_function(
+                "code_match", 2,
+                lambda summary, quote: codes.issubset(_RECALL_WORDS.findall(f"{summary} {quote}".lower())),
+            )
+        rows = conn.execute(sql, bindings).fetchall()
+    except (sqlite3.Error, OSError):
+        # 超时、旧库缺表或读锁只跳过本次召回，绝不阻塞主聊天。
+        _log.debug("历史结论召回不可用", exc_info=True)
+        return []
+    finally:
+        # 无论超时还是正常返回都释放本次只读连接。
+        if conn is not None:
+            conn.close()
+
+    seen = set()
+    matches = []
+    for row in rows:
+        # 旧库的摘要和依据均需通过敏感内容过滤。
+        if contains_sensitive_terms(f"{row['summary']} {row['source_quote']}"):
+            continue
+        source = (row["source_type"], row["source_ref"], None if row["source_ref"] else row["id"])
+        # 同一原始事件最多占一个位置。
+        if source in seen:
+            continue
+        seen.add(source)
+        matches.append(dict(row))
+        # 不占用交易条款与禁忌的画像预算。
+        if len(matches) == 2:
+            break
+    return matches
 
 
 def confirm_decision(

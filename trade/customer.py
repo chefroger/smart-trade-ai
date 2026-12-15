@@ -1639,6 +1639,7 @@ def build_briefing(
     *,
     company_id: int,
     include_contact: bool = True,
+    decision_query: str = "",
 ) -> str:
     """为指定客户组装 AI 可读的简报上下文。
 
@@ -1762,7 +1763,7 @@ def build_briefing(
     try:
         from trade.profile import briefing_profile_section
 
-        section = briefing_profile_section(customer_id, company_id=company_id)
+        section = briefing_profile_section(customer_id, company_id=company_id, decision_query=decision_query)
         if section:
             if not include_contact:
                 # 审计 P2-11：未开启联系方式注入时，画像自由文本同样过 PII 脱敏防止侧漏

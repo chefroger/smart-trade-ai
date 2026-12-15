@@ -1612,6 +1612,7 @@ def briefing_profile_section(
     company_id: int,
     today: str | None = None,
     now: datetime | None = None,
+    decision_query: str = "",
 ) -> str:
     """已确认且 ai_visible=1 的画像段；客户索要与家庭红线永不出现。
 
@@ -1657,12 +1658,16 @@ def briefing_profile_section(
     order_terms_line = _latest_order_terms_line(customer_id, company_id=company_id)
     due_todo_lines = _due_window_todo_lines(customer_id, company_id=company_id, today=ref_today)
     pending_14d = _recent_pending_terms_count(customer_id, company_id=company_id, now=now)
-    # M8：读取最近 2 条生效历史结论（缺表优雅降级为空；无结论时旧客户完全走 legacy 路径保持快照不变）
+    # M10：明确追问历史时优先按问题召回，保留原有两条上限与画像预算。
     decision_lines: list[str] = []
     try:
-        from trade.decisions import list_decisions
+        from trade.decisions import list_decisions, recall_decisions
 
-        for dec in list_decisions(customer_id, company_id=company_id, status="生效", limit=20):
+        candidates = recall_decisions(customer_id, company_id=company_id, question=decision_query)
+        # 没有明确检索意图才回退最近结论，明确搜索无结果时不填充无关信息。
+        if candidates is None:
+            candidates = list_decisions(customer_id, company_id=company_id, status="生效", limit=20)
+        for dec in candidates:
             s = str(dec.get("summary") or "").strip()
             if not s or contains_sensitive_terms(s):
                 continue

@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 _MEMORY_SECTION_HEADER = "## Foreign Trade Assistant — B2B Trade Memory\n"
 _MAX_COMPANY_MEMORY_BLOCKS = 30
 _MEMORY_ENTRY_TS_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\](?P<ctx>.*)$")
-_MEMORY_CUSTOMER_TAG_RE = re.compile(r"(?:^|\[|,\s*)客户:\s*([^,\]]+)")
+_MEMORY_CUSTOMER_TAG_RE = re.compile(r"(?:^|\[|,\s*)客户:\s*([^\]]+)\]$")
 
 # ── Hindsight 可用性检测 ─────────────────────────────────────────────────────
 
@@ -458,6 +458,8 @@ def retain_to_hermes_memory(
     company_slug: str = "",
     library_name: str = "",
     customer_name: str = "",
+    customer_id: int | None = None,
+    conversation_id: int | None = None,
     limit: int = 200,
 ) -> bool:
     """将对话摘要追加到本地 MEMORY.md（支持按 company_slug 物理隔离）。
@@ -497,8 +499,14 @@ def retain_to_hermes_memory(
     else:
         context_str = ""
 
+    # 空行分隔摘要块，避免问答正文或名称中的换行产生脱离客户归属的片段。
+    q_preview = " ".join(q_preview.splitlines())
+    r_preview = " ".join(r_preview.splitlines())
+    context_str = " ".join(context_str.splitlines())
+    # 0 表示明确的公司范围。只有名称的旧调用仍按旧标签读取，不能标为公司通用。
+    scope = "" if customer_name and not customer_id else f" [trade:{customer_id or 0}:{conversation_id or 0}]"
     entry_lines = [
-        "[" + now + "]" + context_str,
+        "[" + now + "]" + scope + context_str,
         "  Q: " + q_preview,
         "  A: " + r_preview,
         "",
@@ -582,10 +590,72 @@ def retain_to_hermes_memory(
         return False
 
 
+_SCOPE_RE = re.compile(r"^ \[trade:([0-9]{1,19}):([0-9]{1,19})\]")
+
+
+def remap_memory_scope(block: str, customers: dict[int, int], conversations: dict[int, int]) -> str:
+    """迁移时重映射摘要头，失去归属的块保留原文但禁止自动召回。"""
+    header = _MEMORY_ENTRY_TS_RE.match(block.split("\n", 1)[0])
+    # 旧格式没有机器标识，保持原文。
+    if not header or not (scope := _SCOPE_RE.match(header["ctx"])):
+        return block
+    old_customer, old_source = map(int, scope.groups())
+    customer = customers.get(old_customer) if old_customer else 0
+    source = conversations.get(old_source) if old_source else 0
+    # 禁止把找不到映射的旧客户降级成公司级条目。
+    if customer is None or source is None:
+        tag = " [trade:unmapped]"
+    else:
+        tag = f" [trade:{customer}:{source}]"
+    start = header.start("ctx")
+    return block[:start] + tag + block[start + scope.end():]
+
+
+def _memory_source_owners(slug: str, blocks: list[str]) -> dict[int, int]:
+    """批量确认原对话仍属于这家公司，避免迁移错配或已删除对话再次出现。"""
+    from trade.database import get_connection
+
+    refs = set()
+    for block in blocks:
+        header = _MEMORY_ENTRY_TS_RE.match(block.partition("\n")[0])
+        # 只查带来源的新版条目，不扫描公司历史。
+        if header and (scope := _SCOPE_RE.match(header["ctx"])) and int(scope[2]):
+            refs.add(int(scope[2]))
+    # 旧文件和无来源的手工公司条目无需查对话。
+    if not refs:
+        return {}
+    conn = get_connection()
+    try:
+        placeholders = ",".join("?" for _ in refs)
+        rows = conn.execute(
+            "SELECT c.id, c.customer_id FROM conversations c JOIN companies co ON co.id=c.company_id "
+            f"WHERE co.slug=? AND c.id IN ({placeholders})", (slug, *refs),
+        )
+        return {row[0]: row[1] or 0 for row in rows}
+    finally:
+        conn.close()
+
+
+def _unique_legacy_customer(slug: str, customer_id: int, name: str) -> bool:
+    """旧条目只有客户名，同公司同名或归属不明时跳过。"""
+    from trade.database import get_connection
+
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT c.id FROM customers c JOIN companies co ON co.id=c.company_id "
+            "WHERE co.slug=? AND trim(c.name)=? COLLATE NOCASE LIMIT 2", (slug, name.strip()),
+        ).fetchall()
+        return len(rows) == 1 and rows[0][0] == customer_id
+    finally:
+        conn.close()
+
+
 def read_company_hermes_memory(
     company_slug: str,
     *,
     customer_name: str = "",
+    customer_id: int | None = None,
     exclude_queries: set[str] | None = None,
     max_chars: int = 2400,
 ) -> str:
@@ -593,7 +663,7 @@ def read_company_hermes_memory(
 
     - 仅读取 `TRADE_HOME/{slug}/memories/MEMORY.md`（不读全局共享文件）；
     - 用户关闭长期记忆开关时返回空串；
-    - 传入 `customer_name` 时过滤掉明确归属其它客户的条目，防跨客户泄漏报价；
+    - 只注入明确的公司摘要和当前客户摘要，旧客户标签仅在公司内名称唯一时使用；
     - 传入 `exclude_queries` 时跳过已在「最近对话历史」中注入的同轮问答，省 Token。
     """
     # 开关关闭或缺少合法公司 slug 时不注入任何记忆
@@ -624,7 +694,15 @@ def read_company_hermes_memory(
     if not blocks:
         return ""
 
+    from trade.privacy_terms import contains_sensitive_terms
+
     norm_customer = customer_name.strip().casefold() if customer_name else ""
+    try:
+        owners = _memory_source_owners(company_slug, blocks)
+    except Exception:
+        # 无法核实来源只跳过依赖该来源的条目，聊天照常继续。
+        owners = {}
+    legacy_allowed = None
     seen_queries = exclude_queries or set()
     selected: list[str] = []
     used_chars = 0
@@ -636,11 +714,39 @@ def read_company_hermes_memory(
         first_line = lines[0].strip()
         m_ts = _MEMORY_ENTRY_TS_RE.match(first_line)
 
-        # 指定了当前客户时，剔除带有其它客户标签的条目（无客户标签的公司级条目保留）
-        if norm_customer and m_ts:
-            m_cust = _MEMORY_CUSTOMER_TAG_RE.search(m_ts.group("ctx") or "")
-            if m_cust and m_cust.group(1).strip().casefold() != norm_customer:
+        # 格式不完整的旧片段无法确认归属，保留文件原文但不自动注入。
+        if not m_ts:
+            continue
+        ctx = m_ts["ctx"]
+        # ID 优先于显示名，客户改名不影响新记录。
+        if scope := _SCOPE_RE.match(ctx):
+            owner, source_id = map(int, scope.groups())
+            # 导入后失去原始对话、对话已删除或改绑时不沿用旧摘要。
+            if source_id and owners.get(source_id) != owner:
                 continue
+            # 未选客户或同名的其他客户均不能看到其专属摘要。
+            if owner and owner != customer_id:
+                continue
+            # 内部标识不占用模型上下文。
+            block = first_line[:m_ts.start("ctx")] + ctx[scope.end():] + "\n" + "\n".join(lines[1:])
+        else:
+            # 旧版聊天可能只传客户 ID 而没有写入名称，不能把无标签摘要当作通用知识。
+            tag = _MEMORY_CUSTOMER_TAG_RE.search(ctx)
+            if ctx.startswith(" [trade:") or not customer_id or not tag or tag[1].strip().casefold() != norm_customer:
+                continue
+            # 每次读取最多查一次数据库，查询失败只影响旧条目。
+            if legacy_allowed is None:
+                try:
+                    legacy_allowed = _unique_legacy_customer(company_slug, customer_id, customer_name)
+                except Exception:
+                    legacy_allowed = False
+            # 旧版同名客户不按名称猜测归属。
+            if not legacy_allowed:
+                continue
+
+        # 公司摘要同样遵守家庭与礼物红线，不让旧问答绕过画像过滤。
+        if contains_sensitive_terms("\n".join(lines[1:])):
+            continue
 
         # 跳过已由 SQLite 最近历史块注入过的同一条提问，避免同轮重复消耗 Token
         if seen_queries:

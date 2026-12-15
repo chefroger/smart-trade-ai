@@ -835,7 +835,8 @@ def build_query(
     if customer_id and not is_osint:
         include_contact = should_inject_contact(query)
         briefing = _cust.build_briefing(
-            customer_id, company_id=company_id, include_contact=include_contact
+            customer_id, company_id=company_id, include_contact=include_contact,
+            decision_query=query if os.getenv("TRADE_DECISION_RECALL") == "on" else "",
         )
         if briefing:
             customer_context = briefing
@@ -983,6 +984,7 @@ def build_query(
             company_memory_block = _mem_mod.read_company_hermes_memory(
                 company_slug,
                 customer_name=active_customer_name,
+                customer_id=customer_id if active_customer_name else None,
                 exclude_queries=recent_q_prefixes,
             )
 

@@ -673,3 +673,97 @@ def test_t6_manual_exemption_tightened_and_doctor_breaker_clears_warn(tmp_path, 
     r_cleared = doctor.check_memory_curation(metrics=ok_metrics)[0]
     assert r_cleared.status == doctor.STATUS_OK
     assert "已恢复" in r_cleared.detail
+
+
+def test_recall_old_decision_by_question(tmp_path, monkeypatch):
+    """历史问题跨过最近二十条，排除同名他客、待确认和作废记录。"""
+    from trade import helpers
+
+    cid, cust, other_cid, other = _setup_db(monkeypatch, tmp_path)
+    conn = database.get_connection()
+    try:
+        rows = [(cid, cust, "包装图未批准，暂停寄样", "生效")]
+        rows.extend((cid, cust, f"展会展位{i}", "生效") for i in range(25))
+        rows.extend([
+            (cid, cust, "寄样待定", "待确认"),
+            (cid, cust, "寄样作废", "已作废"),
+            (other_cid, other, "寄样其他公司", "生效"),
+        ])
+        conn.executemany(
+            "INSERT INTO memory_decisions(company_id, customer_id, summary, status, fingerprint) "
+            "VALUES(?,?,?,?,?)", [(*row, str(i)) for i, row in enumerate(rows)]
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    question = "上次为什么没寄样？"
+    monkeypatch.delenv("TRADE_DECISION_RECALL", raising=False)
+    old, _ = helpers.build_query(cid, None, question, customer_id=cust)
+    assert "展会展位24" in old and "暂停寄样" not in old
+    monkeypatch.setenv("TRADE_DECISION_RECALL", "on")
+    prompt, _ = helpers.build_query(cid, None, question, customer_id=cust)
+    assert "包装图未批准，暂停寄样" in prompt
+    for excluded in ("展会展位", "寄样待定", "寄样作废", "寄样其他公司"):
+        assert excluded not in prompt
+    miss, _ = helpers.build_query(cid, None, "上次为什么没退款？", customer_id=cust)
+    assert "[历史结论]" not in miss
+
+
+def test_history_recall_bilingual_cases(tmp_path, monkeypatch):
+    """十个主题各查中文、英文原话和型号，另十个无关问题不得返回结论。"""
+    cid, cust, _, _ = _setup_db(monkeypatch, tmp_path)
+    topics = [
+        ("包装", "packaging", "包装图未批准，暂停寄样"),
+        ("认证", "certificate", "认证文件已核验"),
+        ("展会", "exhibition", "展会安排取消"),
+        ("质检", "inspection", "质检已完成"),
+        ("标签", "label", "标签改为法语"),
+        ("颜色", "color", "颜色采用深蓝色"),
+        ("图纸", "drawing", "图纸等待复核"),
+        ("样品", "prototype", "样品审核已经通过"),
+        ("材质", "material", "材质改为不锈钢"),
+        ("模具", "mold", "模具待重新设计"),
+    ]
+    conn = database.get_connection()
+    try:
+        for i, (_, english, summary) in enumerate(topics, 1):
+            conn.execute(
+                "INSERT INTO memory_decisions(company_id, customer_id, summary, source_quote, "
+                "happened_at, fingerprint) VALUES (?,?,?,?,?,?)",
+                (cid, cust, summary, f"AX-{i + 10} {english}", f"2026-11-{i:02d}", str(i)),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    for i, (topic, english, summary) in enumerate(topics, 1):
+        for question in (f"上次{topic}怎么定的？", f"Remember the {english.upper()}?", f"之前 ax-{i + 10} 呢？"):
+            results = decisions.recall_decisions(cust, company_id=cid, question=question)
+            assert results and summary in [item["summary"] for item in results[:2]], question
+    for topic in ("运费", "返修", "投诉", "水洗", "仓库", "开票", "模特", "AX-110", "AX-99", "refund"):
+        assert decisions.recall_decisions(cust, company_id=cid, question=f"上次{topic}？") == []
+    dated = decisions.recall_decisions(cust, company_id=cid, question="之前 2026-11-04 怎么定的？")
+    assert [r["summary"] for r in dated] == ["质检已完成"]
+    assert decisions.recall_decisions(cust, company_id=cid, question="你好") is None
+
+
+def test_recall_filters_before_limit_and_deduplicates(tmp_path, monkeypatch):
+    """相似型号不挤占候选，同源结论去重，敏感原话不回流，缺表时安全降级。"""
+    cid, cust, _, _ = _setup_db(monkeypatch, tmp_path)
+    conn = database.get_connection()
+    try:
+        rows = [(1, "AX-10 原版", ""), (2, "AX-10 同源", ""), (2, "AX-10 更新", ""),
+                (3, "AX-10 隐私", "客户的儿子")]
+        rows.extend((n, "AX-100 无关", "") for n in range(4, 55))
+        conn.executemany(
+            "INSERT INTO memory_decisions(company_id, customer_id, source_ref, summary, source_quote, "
+            "fingerprint) VALUES(?,?,?,?,?,?)",
+            [(cid, cust, ref, summary, quote, str(i)) for i, (ref, summary, quote) in enumerate(rows)],
+        )
+        conn.commit()
+        results = decisions.recall_decisions(cust, company_id=cid, question="上次 AX-10？")
+        assert [row["summary"] for row in results] == ["AX-10 更新", "AX-10 原版"]
+        conn.execute("DROP TABLE memory_decisions")
+        assert decisions.recall_decisions(cust, company_id=cid, question="上次 AX-10？") == []
+    finally:
+        conn.close()
