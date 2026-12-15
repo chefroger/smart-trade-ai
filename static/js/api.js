@@ -16,21 +16,34 @@ function normalizeBody(body) {
     return out;
 }
 
+// #region trade-token-refresh
+// 重连时只刷新会话，不重放聊天或其他业务请求。
+async function refreshTradeToken(signal) {
+    const fresh = await fetch('/trade?_=' + Date.now(), {cache:'no-store', signal});
+    if (!fresh.ok) {
+        if (signal) throw new Error('session unavailable');
+        return false;
+    }
+    const html = await fresh.text();
+    const match = html.match(/(?:const|let|var)\s+TOKEN\s*=\s*"([^"]+)"/);
+    if (!match && signal) throw new Error('missing session');
+    if (!match || match[1] === TOKEN) return false;
+    TOKEN = match[1];
+    const started = html.match(/TRADE_STARTED_AT\s*=\s*Number\("([\d.]+)"\)/);
+    if (started && typeof TRADE_STARTED_AT !== 'undefined') TRADE_STARTED_AT = Number(started[1]);
+    return true;
+}
+
+// #endregion trade-token-refresh
+
 // 401 自动恢复：token 失效（服务重启）→ 重取新 token；公司缺失 → 重载公司列表
 async function recoverAuth(method, path, body, extraHeaders) {
     if (_authRecovering) return null;
     _authRecovering = true;
     try {
-        // 服务重启后旧页面 token 失效：重新拉取 /trade 提取新 token
-        var fresh = await fetch('/trade?_=' + Date.now(), { cache: 'no-store' });
-        if (fresh.ok) {
-            var html = await fresh.text();
-            var m = html.match(/(?:const|let|var)\s+TOKEN\s*=\s*"([^"]+)"/);
-            if (m && m[1] && m[1] !== TOKEN) {
-                TOKEN = m[1];
-                var retry = await api(method, path, body, extraHeaders);
-                if (retry !== null) return retry;
-            }
+        if (await refreshTradeToken()) {
+            var retry = await api(method, path, body, extraHeaders);
+            if (retry !== null) return retry;
         }
         // token 没变 → 可能是 X-Company-ID 缺失/失效 → 重载公司
         var prevCid = currentCompanyId;

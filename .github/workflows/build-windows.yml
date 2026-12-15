@@ -77,6 +77,14 @@ jobs:
           | 构建耗时 | $($m.build_seconds)s |
           "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
+      - name: Upload standalone offline diagnostics
+        uses: actions/upload-artifact@v4
+        with:
+          name: smart-trade-ai-windows-diagnostics
+          path: dist/SmartTradeDiagnostics.exe
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Upload Windows installer artifact
         id: upload-unsigned-artifact
         uses: actions/upload-artifact@v4

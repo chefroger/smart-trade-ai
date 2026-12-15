@@ -8,13 +8,11 @@ Start:
 引导逻辑在 trade.bootstrap 中，app factory 在 trade.app 中。
 """
 
-from trade.app import main
-from trade.bootstrap import setup
+from trade.cli import run_server as main
 
 
 def run() -> None:
     """完整启动：先跑启动序列，再进入 FastAPI 应用。"""
-    setup()
     main()
 
 

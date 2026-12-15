@@ -1766,6 +1766,12 @@ async function sendMsg() {
     // 归属记账：让切换公司时能统一作废这条流（否则旧流会写进新公司的窗口）
     const ownerCid = currentCompanyId;
     const streamCtl = _beginChatStream(ownerCid);
+    const ownerCustomer = currentCustomerId, ownerLibrary = currentLibraryId, ownerContext = currentChatContext;
+    const generation = ct._tradeSend = (ct._tradeSend || 0) + 1;
+    function stillHere() {
+        return !streamCtl.signal.aborted && ct === currentChatContainer && ct._tradeSend === generation && ownerCid === currentCompanyId &&
+            ownerCustomer === currentCustomerId && ownerLibrary === currentLibraryId && ownerContext === currentChatContext;
+    }
     _chatStreamActive++;   // 浮层据此区分“采集完成”与“正在生成回复”
     // 切公司后旧流的输出必须丢弃：addMsg 写的是全局 currentChatContainer
     function deliver(role, text, save, convId, blocks) {
@@ -1860,21 +1866,7 @@ function applyToolProgressEvent(data, wait, armSilenceFn, opts) {
 // #endregion tool-progress
 
 // #region chat-net-error
-/**
- * 返回按当前平台展示的本机 Trade 日志目录路径。
- */
-function _tradeLogDirHint(platformStr) {
-    const p = String(
-        platformStr !== undefined
-            ? platformStr
-            : (typeof navigator !== 'undefined' && navigator.platform) || ''
-    ).toLowerCase();
-    return p.includes('win') ? '%LOCALAPPDATA%\\trade\\logs' : '~/.trade/logs';
-}
-
-/**
- * 探测一次本机 /api/status（2 秒超时，重试最多 3 次）。
- */
+// 轻量探活，不访问模型、业务数据或自检结果。
 async function _probeLocalStatus(fetchFn, retries, timeoutMs) {
     const fn = fetchFn || fetch;
     const maxTries = typeof retries === 'number' ? retries : 3;
@@ -1883,12 +1875,13 @@ async function _probeLocalStatus(fetchFn, retries, timeoutMs) {
         const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
         const tid = ctrl ? setTimeout(() => ctrl.abort(), ms) : null;
         try {
-            const r = await fn('/api/status?_=' + Date.now(), {
+            const r = await fn('/healthz?_=' + Date.now(), {
                 cache: 'no-store',
                 signal: ctrl ? ctrl.signal : undefined,
             });
             if (r && r.ok) {
-                return await r.json();
+                const data = await r.json();
+                if (data.app === 'Trade' && data.status === 'ok' && data.started_at) return data;
             }
         } catch (_) {
             // 尝试下一次探测
@@ -1900,13 +1893,12 @@ async function _probeLocalStatus(fetchFn, retries, timeoutMs) {
 }
 
 /**
- * 根据流失败前后本机 /api/status 的 started_at 变化，生成可操作的故障说明。
+ * 根据流失败前后本机 /healthz 的 started_at 变化，生成可操作的故障说明。
  * 三种分支均不引导「检查网络」——本机 SSE 断连核心原因是本机服务重启、中断或无响应。
  */
 async function describeStreamFailure(err, startedAtBefore, fetchStatus, opts) {
     const o = opts || {};
     const lang = o.lang || (typeof currentLang !== 'undefined' ? currentLang : 'zh');
-    const logDir = _tradeLogDirHint(o.platform);
     let status = null;
     try {
         if (typeof fetchStatus === 'function') {
@@ -1919,21 +1911,58 @@ async function describeStreamFailure(err, startedAtBefore, fetchStatus, opts) {
     }
 
     if (status && status.started_at && startedAtBefore && status.started_at !== startedAtBefore) {
-        if (lang === 'en') {
-            return 'Local Trade service restarted while the task was running. Please retry, or open the log folder (' + logDir + ') to see why it restarted.';
-        }
-        return '本机 Trade 服务在任务进行中重启过，本次连接已中断。你可以直接重试，或查看日志目录（' + logDir + '）了解重启原因。';
+        return lang === 'en' ? 'Trade restarted. Check the task before retrying.'
+            : '本机 Trade 服务在任务进行中重启过。请先确认任务结果，再决定是否重试。';
     }
     if (status) {
-        if (lang === 'en') {
-            return 'Connection to local Trade service was interrupted. Completed partial results are kept in conversation history. Log folder: ' + logDir + '.';
+        return lang === 'en' ? 'Connection interrupted. Trade is responding again. Check the task before retrying.'
+            : '与本机 Trade 服务的连接被中断，目前已恢复响应。请先确认任务结果，再决定是否重试。';
+    }
+    return lang === 'en' ? 'Trade is temporarily unavailable. Checking automatically. Your message will not be resent.'
+        : '本机 Trade 服务目前没有响应，正在自动检查。你的消息不会自动重发。';
+}
+
+// 只重试探活，最长约两分钟。离开原会话或开始下一次发送后停止提示。
+async function watchTradeRecovery(status, before, since, active, notifyUser, expired = false) {
+    let waited = false;
+    for (const delay of [1, 2, 4, 8, 15, 20, 30, 30]) {
+        if (status || !active()) break;
+        waited = true;
+        await new Promise(resolve => setTimeout(resolve, delay * 1000));
+        if (!active()) return;
+        status = await _probeLocalStatus(null, 1, 1500);
+    }
+    if (!active()) return;
+    if (!status) {
+        notifyUser(currentLang === 'en' ? 'Still unavailable. On Windows, open Smart Trade AI Diagnostics from Start.'
+            : '暂时仍未连接。Windows 用户可从开始菜单打开「Smart Trade AI 故障诊断」。');
+        return;
+    }
+    const restarted = !!before && before !== status.started_at;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3000);
+    try {
+        if (expired || restarted || !before) {
+            try {
+                await refreshTradeToken(ctrl.signal);
+            } catch (_) {
+                if (active()) notifyUser(currentLang === 'en' ? 'Trade is responding. Reopen Trade to reconnect.'
+                    : '服务已响应，连接尚未恢复。请保留问题并重新打开 Trade。');
+                return;
+            }
         }
-        return '与本机 Trade 服务的连接被中断，对话历史里会保留已完成的部分结果。你可以重试，必要时查看日志目录（' + logDir + '）。';
+        if (!active()) return;
+        if (waited) notifyUser(currentLang === 'en' ? 'Trade is responding again. Check the task before retrying.'
+            : 'Trade 已恢复响应。消息没有自动重发，请先确认任务结果。');
+        const seconds = Math.min(86400, Math.max(waited ? 1 : 0, Math.round((Date.now() - since) / 1000)));
+        await fetch('/api/trade/system/connection?seconds=' + seconds + '&restarted=' + restarted, {
+            method:'POST', headers:{'X-Hermes-Session-Token':TOKEN}, signal:ctrl.signal,
+        });
+    } catch (_) {
+        // 记录失败不影响用户继续聊天。
+    } finally {
+        clearTimeout(timer);
     }
-    if (lang === 'en') {
-        return 'Local Trade service is not responding right now. Please verify Trade is running and inspect logs in ' + logDir + '.';
-    }
-    return '本机 Trade 服务目前没有响应，请确认 Trade 正在运行，并打开日志目录（' + logDir + '）排查原因。';
 }
 // #endregion chat-net-error
 
@@ -1944,12 +1973,8 @@ async function describeStreamFailure(err, startedAtBefore, fetchStatus, opts) {
     let responseBlocks = null;
     let sawDone = false;  // 服务端是否发过 done（区分「服务端没内容」与「连接断了」）
     _currentConvId = null;
-    // 发流请求前读取一次本机服务 started_at，用于异常断开时区分「服务重启过」与「连接中断」
-    let startedAtBefore = '';
-    try {
-        const st0 = await _probeLocalStatus(null, 1, 2000);
-        if (st0 && st0.started_at) startedAtBefore = st0.started_at;
-    } catch (_) {}
+    // 使用页面会话对应的启动时间，正常聊天无需等待任何诊断请求。
+    const startedAtBefore = typeof TRADE_STARTED_AT !== 'undefined' ? TRADE_STARTED_AT : null;
 
     function ensureProgress() {
         if (!progressDiv) { progressDiv = document.createElement('div'); progressDiv.className = 'tool-progress'; progDiv.appendChild(progressDiv); }
@@ -1991,6 +2016,10 @@ async function describeStreamFailure(err, startedAtBefore, fetchStatus, opts) {
         });
         if (!r.ok) {
             progDiv.remove();
+            if (r.status === 401) {
+                // 旧页面令牌过期，只恢复会话，绝不自动重放聊天。
+                throw Object.assign(new Error('chat session expired'), {sessionExpired:true});
+            }
             if (r.status === 402) {
                 const err = await r.json().catch(() => ({}));
                 showLicenseExpired(err.detail || t('license.expired'));
@@ -2107,6 +2136,7 @@ async function describeStreamFailure(err, startedAtBefore, fetchStatus, opts) {
         }
         progDiv.remove();
         const outcome = _sseStreamOutcome(!!responseText, sawDone);
+        if (outcome.kind === 'interrupted') throw new Error("stream interrupted");
         if (outcome.kind === 'response') deliver('assistant', responseText, true, responseConvId, responseBlocks);
         else deliver('assistant', outcome.message, true, null);
     } catch(e) {
@@ -2119,8 +2149,27 @@ async function describeStreamFailure(err, startedAtBefore, fetchStatus, opts) {
         } else {
             if (wait) { wait.finish({phase:'failed'}); wait = null; }
             progDiv.remove();
-            const failureMsg = await describeStreamFailure(e, startedAtBefore);
-            deliver('assistant', failureMsg);
+            const since = Date.now();
+            const status = await _probeLocalStatus(null, 1, 1500);
+            const failureMsg = await describeStreamFailure(e, startedAtBefore, () => status);
+            if (stillHere()) {
+                if (!input.value && !responseText) {
+                    input.value = query;
+                    input.dispatchEvent(new Event('input'));
+                }
+                // 原位更新状态，避免恢复后仍显示“正在检查”，不将诊断写入聊天历史。
+                const notice = document.createElement('div');
+                notice.className = 'message assistant';
+                notice.setAttribute('role', 'status');
+                notice.textContent = failureMsg;
+                container.appendChild(notice);
+                container.scrollTop = container.scrollHeight;
+                void watchTradeRecovery(status, startedAtBefore, since, stillHere, msg => {
+                    notice.textContent = msg;
+                }, e.sessionExpired).catch(() => {}).finally(() => {
+                    if (!stillHere()) notice.remove();
+                });
+            }
         }
     } finally {
         clearInterval(elapsedTimer);

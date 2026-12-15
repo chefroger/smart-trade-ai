@@ -67,6 +67,7 @@ Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs 
 Source: "INSTALL_README.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
+Name: "{autoprograms}\{#AppName}\Smart Trade AI 故障诊断"; Filename: "{app}\SmartTradeDiagnostics.exe"; WorkingDir: "{app}"
 ; 开始菜单入口：直接指向 GUI 主程序，不经过 cmd/powershell，杜绝终端黑框
 Name: "{autoprograms}\{#AppName}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"
 Name: "{autoprograms}\{#AppName}\安装说明与常见问题"; Filename: "{app}\INSTALL_README.txt"

@@ -4,16 +4,19 @@ Trade AI Assistant — FastAPI application factory.
 不依赖 Hermes 初始化副作用，可被 pytest 安全导入。
 """
 
+import asyncio
 import json
 import os
 import re
 import secrets
 import shlex
 import shutil
+import sqlite3
 import subprocess as _sp
 import sys
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 
 import uvicorn
@@ -21,6 +24,9 @@ from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
+
+from trade import diagnostic_events
 
 # ── Database initialization ──────────────────────────────────────────────────
 
@@ -502,17 +508,7 @@ def _fix_restart_argv(argv: list[str], *, windows: bool | None = None) -> list[s
     return fixed
 
 
-_ALLOWED_START_REASONS = frozenset({
-    "autostart",
-    "open",
-    "desktop",
-    "restart",
-    "watchdog",
-    "rollback",
-    "launchd",
-    "manual",
-    "unknown",
-})
+_ALLOWED_START_REASONS = frozenset(diagnostic_events.REASONS)
 
 
 def _with_start_reason(argv: list[str], reason: str) -> list[str]:
@@ -954,6 +950,14 @@ def _create_system_router() -> APIRouter:
             current_started_at=_STARTED_AT,
         )
 
+    @router.post("/system/connection", include_in_schema=False)
+    def connection_event(request: Request, seconds: int, restarted: bool):
+        """仅记录本地恢复耗时，不接收聊天原文或异常消息。"""
+        if _client_is_loopback(request) and 0 <= seconds <= 86400:  # 限制来源与事件大小
+            kind = "restarted" if restarted else ("reconnected" if seconds else "stream_interrupted")
+            diagnostic_events.record(kind, seconds=seconds)
+        return {"ok": True}
+
     @router.post("/system/backup")
     def api_backup_trade(request: Request):
         """备份 Trade 数据为 tar.gz。"""
@@ -1001,6 +1005,7 @@ def _create_system_router() -> APIRouter:
                 detail = "更新正在进行中，请等更新完成后再点重启。"
             raise HTTPException(status_code=409, detail=detail)
 
+        diagnostic_events.record("restart_requested")
         _perform_restart()
         return {"ok": True, "message": "重启指令已发送"}
 
@@ -1173,7 +1178,7 @@ def create_app() -> FastAPI:
 
     可在测试中导入以创建独立 app 实例。
     """
-    app = FastAPI(title="Foreign Trade Assistant")
+    app = FastAPI(title="Foreign Trade Assistant", lifespan=diagnostic_events.lifespan)
 
     # 数据库初始化
     _db_path = _init_db()
@@ -1276,7 +1281,40 @@ def create_app() -> FastAPI:
                     )
         return await call_next(request)
 
-    # Health check
+    # ==== 本机分层诊断，不走授权、模型或自检 ====
+    @app.get("/healthz", include_in_schema=False)
+    async def health(request: Request):
+        """仅确认事件循环可响应，不触碰线程池和磁盘。"""
+        if not _client_is_loopback(request):  # 拒绝远程探测
+            return JSONResponse({}, status_code=404)
+        return {"app": "Trade", "status": "ok", "started_at": _STARTED_AT}
+
+    ready_lock = asyncio.Lock()
+
+    def check_schema():
+        """只读取现有数据库目录，不初始化或迁移。"""
+        uri = Path(_db_path).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
+            db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+
+    @app.get("/readyz", include_in_schema=False)
+    async def ready(request: Request):
+        """限时经过常规工作线程读取库结构，避免诊断挤占聊天资源。"""
+        if not _client_is_loopback(request):  # 只允许本机读取状态
+            return JSONResponse({}, status_code=404)
+        if ready_lock.locked():  # 不积压重复检查
+            return JSONResponse({"app": "Trade", "status": "busy"}, status_code=503)
+        async with ready_lock:
+            try:
+                await asyncio.wait_for(run_in_threadpool(check_schema), timeout=1)
+            except TimeoutError:
+                return JSONResponse({"app": "Trade", "status": "timeout"}, status_code=503)
+            except Exception:
+                return JSONResponse({"app": "Trade", "status": "unavailable"}, status_code=503)
+        return {"app": "Trade", "status": "ok"}
+
+    diagnostic_events.record("app_created")
+
     @app.get("/api/status", include_in_schema=False)
     async def status():
         # 读取当前版本号：以 version.txt（= 启动时写入的运行版本）为准，只读不写。
@@ -1374,6 +1412,7 @@ def serve_trade_chat(app: FastAPI) -> None:
             )
         html = _TRADE_CHAT_HTML.read_text(encoding="utf-8")
         html = html.replace("__TRADE_SESSION_TOKEN__", _SESSION_TOKEN)
+        html = html.replace("__TRADE_STARTED_AT__", str(_STARTED_AT))
         # CSP nonce（审计 O-17）：内联 <script> 元素每次请求一个 nonce；
         # 内联 on*= 事件属性已全部迁移到 data-* 委托，script-src-attr 为
         # 'none'，script-src/script-src-elem 不再放行 unsafe-inline。
@@ -1483,6 +1522,7 @@ def main() -> None:
         help="本次启动来源（autostart/open/restart/watchdog/launchd/manual）",
     )
     args = parser.parse_args()
+    diagnostic_events.record("bootstrap", reason=args.start_reason)
 
     # 挂载 server.log、轮转超大启动日志、记录本次启动原因与 PID
     _configure_server_logging()
@@ -1541,7 +1581,7 @@ def main() -> None:
     import time as _time
     for _attempt in range(20):
         try:
-            uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+            diagnostic_events.run_server(uvicorn.run, app, host=args.host, port=args.port, log_level="warning")
             break
         except (OSError, SystemExit) as _e:
             # 端口冲突：OSError errno 48 或 SystemExit（uvicorn 内部 sys.exit(1)）

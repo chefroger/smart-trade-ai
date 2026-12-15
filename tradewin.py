@@ -20,8 +20,6 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-import uvicorn
-
 PREFERRED_PORT = 9119
 _PORT_TRIES = 10
 
@@ -166,10 +164,17 @@ def _ensure_stdio_streams() -> None:
 
 
 def main(reason: str = "desktop"):
+    """启动桌面，先记录入口再加载服务依赖。"""
+    from trade.diagnostic_events import install, record, run_server
+
+    install("desktop")
     _ensure_stdio_streams()
+    import uvicorn
+
     # 1. Bootstrap（路径、版本检查、env 加载、skills 同步）
     from trade.bootstrap import setup
     setup()
+    record("bootstrap", reason=reason)
 
     # 2. 创建 FastAPI app
     from trade.app import (
@@ -197,6 +202,7 @@ def main(reason: str = "desktop"):
 
     port = _pick_free_port(host, PREFERRED_PORT)
     if port is None:
+        record("no_port")
         print(f"Error: {PREFERRED_PORT}-{PREFERRED_PORT + _PORT_TRIES - 1} 端口都被占用")
         return 1
     _write_lock_port(lock_path, port)
@@ -219,7 +225,8 @@ def main(reason: str = "desktop"):
 
     # 3. 启动 uvicorn 在后台线程
     server_thread = threading.Thread(
-        target=uvicorn.run,
+        target=run_server,
+        args=(uvicorn.run,),
         kwargs={"app": app, "host": host, "port": port, "log_level": "warning"},
         daemon=True,
     )
@@ -233,6 +240,7 @@ def main(reason: str = "desktop"):
         except Exception:
             time.sleep(0.3)
     else:
+        record("startup_timeout", port=port)
         print("Error: 后端启动超时")
         sys.exit(1)
 
@@ -248,7 +256,9 @@ def main(reason: str = "desktop"):
         min_size=(900, 600),
         text_select=True,
     )
+    record("window_ready", port=port)
     webview.start()
+    record("window_closed", port=port)
     sys.exit(0)
 
 

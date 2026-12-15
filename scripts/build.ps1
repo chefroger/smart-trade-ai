@@ -188,6 +188,33 @@ if (Test-Path $SelfTestLog) {
 if ($SelfTestProc.ExitCode -ne 0) {
     throw "冻结包导入自检失败（退出码 $($SelfTestProc.ExitCode)），禁止继续产出有缺依赖的安装包。"
 }
+# 独立诊断必须自带运行时，主程序及 _internal 损坏时仍可启动。
+& $VenvPython -m PyInstaller --clean --noconfirm --onefile --windowed --noupx --name SmartTradeDiagnostics --add-data "$RepoRoot\pyproject.toml;." --paths $RepoRoot --specpath "$RepoRoot\build" --exclude-module fastapi --exclude-module uvicorn --exclude-module hermes_cli --exclude-module trade.app "$RepoRoot\trade\diagnostics.py"
+if ($LASTEXITCODE -ne 0) { throw "独立诊断打包失败" }
+$DiagExe = Join-Path $RepoRoot "dist\SmartTradeDiagnostics.exe"
+$DiagHome = Join-Path $RepoRoot ("build\diagnosis-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $DiagHome | Out-Null
+$DiagReport = Join-Path $DiagHome "report.json"
+$PrevTradeHome = $env:TRADE_HOME
+$PrevHermesHome = $env:HERMES_HOME
+try {
+    $env:TRADE_HOME = $DiagHome
+    $env:HERMES_HOME = $DiagHome
+    # 在隔离目录植入模拟敏感字段，只允许固定的异常类型通过。
+    $DiagLogs = Join-Path $DiagHome "logs"
+    New-Item -ItemType Directory -Path $DiagLogs | Out-Null
+    [IO.File]::WriteAllText((Join-Path $DiagLogs "events.jsonl"), '{"event":"main_error","error":"ValueError","message":"PRIVATE_SMOKE","frames":[["PRIVATE_SMOKE",42]]}')
+    $DiagProc = Start-Process -FilePath $DiagExe -WorkingDirectory $DiagHome -ArgumentList @("--check-ui", "--output", "report.json") -PassThru
+    if (-not $DiagProc.WaitForExit(45000) -or $DiagProc.ExitCode -ne 0) { throw "诊断自检失败" }
+    $ReportText = Get-Content -Raw -Encoding UTF8 $DiagReport
+    $Report = $ReportText | ConvertFrom-Json
+    if ($ReportText.Contains("PRIVATE_SMOKE") -or $Report.errors[0].error -ne "ValueError") { throw "诊断脱敏自检失败" }
+    if ($Report.quick_check -ne "missing" -or $Report.api -ne "skipped") { throw "离线诊断结果异常" }
+} finally {
+    $env:TRADE_HOME = $PrevTradeHome
+    $env:HERMES_HOME = $PrevHermesHome
+}
+Copy-Item $DiagExe -Destination $OnedirPath -Force
 $OnedirMB = Get-DirectorySizeMB $OnedirPath
 Write-Host "  onedir 目录体积: $OnedirMB MB"
 # 打印 _internal 体积 Top 15 子项，便于持续追踪安装包体积构成
