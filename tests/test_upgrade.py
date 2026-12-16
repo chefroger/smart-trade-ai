@@ -582,23 +582,71 @@ class TestUpdateStepSeverity:
 
             return update_mod.update_trade()
 
-    def test_license_regression_stops_before_migration(self, tmp_path, monkeypatch):
-        """旧签名可验而新版本验签失败时回退，不改授权或继续迁移。"""
+    @pytest.mark.parametrize(("before", "after"), [(0, 0), (0, 21), (0, 20), (20, 20), (1, 1), (21, 21)])
+    def test_license_probe_across_upgrade(self, tmp_path, monkeypatch, before, after):
+        """真实执行两次隔离探针，验证放行、警告和回退，保留签名字节。"""
+        import base64
+        import hashlib
+        import json
+        import subprocess
+        import venv
+
+        crypto = pytest.importorskip("cryptography")
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+
         monkeypatch.setenv("TRADE_HOME", str(tmp_path))
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+        # 隔离解释器不允许触发本机 pip 修复。
+        monkeypatch.setattr(_update_mod, "_trade_venv_python", lambda: None)
+        env = tmp_path / "probe"
+        venv.EnvBuilder(with_pip=False).create(env)
+        python = env / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        monkeypatch.setattr(_update_mod, "_pip_python", lambda: (str(python), None))
+        packages = Path(subprocess.check_output(
+            [str(python), "-I", "-c", "import sysconfig;print(sysconfig.get_path('purelib'))"],
+            text=True,
+        ).strip())
+        key = ed25519.Ed25519PrivateKey.generate()
+        public = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        payload = ("20990101" + hashlib.sha256(b"host:test").hexdigest().upper()).encode()
+        raw = json.dumps({"activated": True, "_machine_id": "host:test", "expires_at": "2099-01-01",
+                          "signature": base64.urlsafe_b64encode(key.sign(payload)).decode()}).encode()
         original = tmp_path / "data" / "license.json"
         original.parent.mkdir()
-        raw = b'{"activated": true, "signature": "sample", "_machine_id": "test"}'
         original.write_bytes(raw)
-        with (
-            patch.object(_update_mod, "_probe_upgrade_license", side_effect=[0, 21]) as probe,
-            patch.object(_update_mod, "_rollback_checkout", return_value=True) as rollback,
-        ):
+        probes = []
+        fake_run = self._fake_run()
+
+        def run(cmd, **kwargs):
+            """Git 和 pip 沿用测试替身，验签命令原样交给真实子进程。"""
+            if cmd[1:3] != ["-I", "-c"]:  # 避免真实更新和安装
+                return fake_run(cmd, **kwargs)
+            scenario = after if probes else before
+            # 用全新解释器模拟缺失源码、缺加密库、替换公钥和完好环境。
+            paths = [] if scenario == 1 else [str(Path(__file__).resolve().parents[1])]
+            if scenario in (0, 21):  # 仅引入真实已安装依赖
+                paths.append(str(Path(crypto.__file__).resolve().parents[1]))
+            setup = f"import sys; sys.path.extend({paths!r})"
+            if scenario == 0:  # 临时公钥仅对隔离解释器有效
+                setup += f"; from trade import license; license._PUBLIC_KEY_BYTES = {public!r}"
+            (packages / "probe.pth").write_text(setup + "\n", encoding="utf-8")
+            result = subprocess.run(cmd, **kwargs)
+            probes.append((Path(cmd[-1]), result.returncode))
+            return result
+
+        with patch.object(self, "_fake_run", return_value=run):
             result = self._run_update(existing_dir=True)
-        assert not result["ok"] and "验签" in result["error"]
-        rollback.assert_called_once()
         backup = tmp_path / "backups" / "license-before-upgrade.json"
-        assert [call.args[1] for call in probe.call_args_list] == [backup, original]
+        assert probes == [(backup, before), (original, after)]
         assert backup.read_bytes() == original.read_bytes() == raw
+        rollback = any(call.args[0][:3] == ["git", "reset", "--keep"]
+                       for call in self.last_subprocess.run.call_args_list)
+        assert rollback == (before != after)
+        assert result["ok"] == (before == after)
+        for field in ("warnings", "messages"):
+            warned = any(f"验签均失败（退出码 {after}）" in msg for msg in result[field])
+            assert warned == (before == after != 0)
 
     def test_skills_failure_does_not_block_restart(self):
         """skills 安装/更新失败只算警告，升级仍应 ok=True 以便重启到新代码。"""

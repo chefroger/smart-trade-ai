@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -1224,7 +1225,7 @@ sys.exit(0 if binding and lic._verify_license_for(data, binding) else 21)
     ).returncode
 
 
-def _check_upgrade_license(trade_dir: Path, previous: int) -> bool:
+def _check_upgrade_license(trade_dir: Path, previous: int, *, warn=None) -> bool:
     """升级后复验，专用虚拟环境缺少可加载后端时仅尝试修复一次。"""
     current = trade_dir.parent / "data" / "license.json"
     # 复验当前磁盘原件，避免快照尚在但安装过程误删或覆盖授权却通过。
@@ -1238,8 +1239,16 @@ def _check_upgrade_license(trade_dir: Path, previous: int) -> bool:
         # 修复是否有效必须由新进程真实验签确认。
         if repair.returncode == 0:
             result = _probe_upgrade_license(trade_dir, current)
-    # 已经无效的旧签名不阻止安装恢复版本，绝不据此授予使用权限。
-    return result == 0 or (previous == 21 and result == 21)
+    if result == 0:  # 新版已能验证原签名
+        return True
+    if result != previous:  # 原本能验证或失败类型发生变化，保留回滚保护
+        return False
+    # 同码失败允许安装修复版本，实际使用权限仍由运行时验签判定。
+    message = f"升级前后许可证验签均失败（退出码 {result}），继续安装。授权尚未验证，请在升级后检查授权状态。"
+    logging.getLogger(__name__).warning(message)
+    if warn is not None:  # 升级进度和最终报告均须可见
+        warn(message)
+    return True
 
 
 def update_trade(
@@ -1648,7 +1657,12 @@ def update_trade(
     _install_optional_deps(_emit, warnings)
 
     # 必须在迁移和自动重启之前确认新版仍能读取原授权，不调用激活或改写原文件。
-    if previous_license is not None and not _check_upgrade_license(trade_dir, previous_license):
+    def _warn_license(message: str) -> None:
+        """将原有验签故障记入升级警告和实时进度。"""
+        warnings.append(message)
+        _emit(f"  ⚠ {message}")
+
+    if previous_license is not None and not _check_upgrade_license(trade_dir, previous_license, warn=_warn_license):
         msg = "新版许可证验签失败，已停止升级。请检查 Trade 加密依赖，保留原许可证。"
         _emit(f"  ❌ {msg}")
         errors.append(msg)

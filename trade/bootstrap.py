@@ -1661,7 +1661,10 @@ def prepare_hermes_import_paths() -> bool:
 
         ed25519.Ed25519PublicKey.from_public_bytes(_PUBLIC_KEY_BYTES)
     except Exception as exc:
-        # 依赖异常不阻止启动，也不能把导入结果当作许可证有效的证明。
+        # 深层扩展加载失败会留下父包及其旧搜索路径，切换环境后必须重新解析整包。
+        for name in tuple(sys.modules):
+            if name == "cryptography" or name.startswith("cryptography."):
+                sys.modules.pop(name, None)
         _logging.getLogger(__name__).warning("Trade 许可证验签依赖加载失败：%s", exc)
     _adjust_sys_path()
     usable = hermes_is_usable()

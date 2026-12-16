@@ -349,8 +349,25 @@ def _earliest_stamp(*values: str | None) -> str | None:
     return best
 
 
+def _invalid_activation_fields(data: dict) -> bool:
+    """识别损坏的激活字段，避免机器码缓存、试用初始化或旧签名恢复覆盖原件。"""
+    if not isinstance(data.get("activated", False), bool):  # 不以容器或字符串的真值判断激活
+        return True
+    for field in ("signature", "_machine_id", "code"):
+        if data.get(field) is not None and not isinstance(data[field], str):  # 签名和绑定只接受文本
+            return True
+    expires = data.get("expires_at")
+    if not data.get("activated") and expires in (None, ""):  # 试用记录可无到期日
+        return False
+    try:
+        datetime.fromisoformat(expires)
+    except (TypeError, ValueError):
+        return True
+    return False
+
+
 def _license_file_is_corrupted() -> bool:
-    """判断磁盘上的 license.json 是否存在且内容损坏（非 UTF-8、非合法 JSON 或非 dict）。"""
+    """判断许可证原件是否存在编码、结构或激活字段损坏。"""
     path = _license_file_path()
     if not path.is_file():
         # 文件尚未创建不算损坏
@@ -360,10 +377,7 @@ def _license_file_is_corrupted() -> bool:
     except (json.JSONDecodeError, UnicodeDecodeError, OSError):
         # 无法解码或解析失败，说明原文件已损坏，后续禁止覆盖写盘
         return True
-    if not isinstance(raw, dict):
-        # 顶层非 JSON 对象同样视为损坏
-        return True
-    return False
+    return not isinstance(raw, dict) or _invalid_activation_fields(raw)
 
 
 def _clamp_future_stamp(stamp: str, now: datetime) -> str:
@@ -571,7 +585,7 @@ def ensure_license_state(company_id: int | None = None) -> tuple[str, str]:
         _log.exception("读取许可证数据失败")
         return state, message
     # 没有原始激活码就无法自恢复，只能要求用户重新激活
-    if not data.get("code"):
+    if not data.get("code") or _invalid_activation_fields(data):
         return state, message
     try:
         if _recover_signature_from_code(data):
@@ -743,6 +757,8 @@ def status(company_id: int | None = None) -> dict:
     now = datetime.now(UTC)
     # 与写门控一致：展示前先尝试自恢复，避免 UI 长期显示「异常」而聊天已恢复
     state, _message = ensure_license_state(company_id)
+    if state == "tampered" and _invalid_activation_fields(data):  # 不把异常类型传给前端
+        data = {}
     machine_mismatch = _activation_owned_by_other_machine(data)
 
     result: dict = {
@@ -822,16 +838,19 @@ def _verify_license_for(data: dict, machine_id: str) -> bool:
     内部静默处理所有异常（cryptography 未安装、签名格式错误等），统一返回 False。
     """
     sig_b64 = data.get("signature")
-    if not sig_b64:
+    if not isinstance(sig_b64, str) or not sig_b64:
         # 无签名字段 → 旧数据或篡改，视为无效
         return False
     expires_at = data.get("expires_at", "")
-    if not expires_at:
+    if not isinstance(expires_at, str) or not expires_at:
         return False
     try:
         from cryptography.exceptions import InvalidSignature
         from cryptography.hazmat.primitives.asymmetric import ed25519
-
+    except (ImportError, OSError):
+        # 扩展加载失败时 InvalidSignature 可能还未绑定，不能在此引用它。
+        return False
+    try:
         sig = base64.urlsafe_b64decode(sig_b64)
         # 验签 payload: YYYYMMDD + SHA256(machine_id).hexdigest()
         # 兼容新旧两种格式：优先用完整 256 bit (64 hex)，失败则回退 64 bit (16 hex)
@@ -851,10 +870,7 @@ def _verify_license_for(data: dict, machine_id: str) -> bool:
         payload_64 = (date_str + full_hash[:16]).encode()
         public_key.verify(sig, payload_64)
         return True
-    except ImportError:
-        # cryptography 未安装 — 无法验签，视为无效（提示用户安装依赖）
-        return False
-    except (InvalidSignature, ValueError, TypeError):
+    except (InvalidSignature, ValueError, TypeError, ImportError, OSError):
         # 签名不匹配 / base64 解码失败 / payload 构造失败 → 篡改证据或数据损坏
         return False
 

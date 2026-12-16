@@ -1009,3 +1009,88 @@ class TestCorruptLicenseFileDefense:
         ok, msg = license_mod.activate("TRADE-VALIDFORMAT")
         assert ok is True
         assert "激活成功" in msg
+
+
+# ==== 升级前后授权原件保护 ====
+@pytest.mark.parametrize("raw", [
+    b"{", b"\xff", b"[]", b"\xef\xbb\xbf{}",
+    b'{"activated":true,"expires_at":"2099-02-30"}',
+    b'{"activated":true,"expires_at":[1],"signature":"AAAA","_machine_id":"host:test"}',
+    b'{"activated":true,"expires_at":{"day":1},"signature":"AAAA","_machine_id":"host:test"}',
+    b'{"activated":true,"expires_at":[]}',
+    b'{"activated":true,"expires_at":{}}',
+])
+def test_corrupt_license_stays_read_only(tmp_path, raw):
+    """损坏的许可证不进入试用、机器码回写或重签流程。"""
+    from trade import license as lic
+
+    path = tmp_path / "license.json"
+    path.write_bytes(raw)
+    result = lic.status()
+    assert result["status"] == "tampered" and result["read_only"]
+    assert not lic.check_license()[0]
+    assert path.read_bytes() == raw
+
+
+def test_crypto_loader_oserror_returns_tampered(tmp_path, monkeypatch):
+    """扩展加载时报系统错误，异常类型尚未绑定也能安全拒绝验签。"""
+    import builtins
+
+    from trade import license as lic
+
+    original = builtins.__import__
+
+    def broken_import(name, *args, **kwargs):
+        """只模拟系统加载加密库失败。"""
+        if name == "cryptography.exceptions":  # 在绑定 InvalidSignature 之前失败
+            raise OSError("DLL unavailable")
+        return original(name, *args, **kwargs)
+
+    raw = b'{"activated":true,"expires_at":"2099-01-01","signature":"AAAA","_machine_id":"host:test"}'
+    path = tmp_path / "license.json"
+    path.write_bytes(raw)
+    monkeypatch.setattr(builtins, "__import__", broken_import)
+    assert lic.status()["status"] == "tampered"
+    assert path.read_bytes() == raw
+
+
+@_crypto_needed
+def test_preload_recovers_after_deep_import_failure(tmp_path):
+    """真实 cryptography 副本缺少原生扩展时，切换路径后能用完好安装完成验签。"""
+    import shutil
+    import subprocess
+    import sys
+
+    source = Path(cryptography.__file__).parent
+    shutil.copytree(source, tmp_path / "cryptography",
+                    ignore=shutil.ignore_patterns("_rust*.so", "_rust*.pyd", "__pycache__"))
+    script = """
+import base64, hashlib, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from trade import bootstrap
+sys.path.insert(0, sys.argv[2])
+def switch_path():
+    '''模拟环境切换，只移除缺失原生扩展的副本。'''
+    sys.path.remove(sys.argv[2])
+bootstrap._adjust_sys_path = switch_path
+bootstrap.hermes_is_usable = lambda: False
+bootstrap.prepare_hermes_import_paths()
+from trade import license as lic
+from cryptography.hazmat.primitives.asymmetric import ed25519
+from cryptography.hazmat.primitives import serialization
+import cryptography
+assert Path(cryptography.__file__).resolve() == Path(sys.argv[3]).resolve()
+key = ed25519.Ed25519PrivateKey.generate()
+lic._PUBLIC_KEY_BYTES = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+payload = ('20990101' + hashlib.sha256(b'host:test').hexdigest().upper()).encode()
+sig = base64.urlsafe_b64encode(key.sign(payload)).decode()
+assert lic._verify_license_for({'signature': sig, 'expires_at': '2099-01-01'}, 'host:test')
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-X", "utf8", "-c", script, str(Path(__file__).resolve().parents[1]),
+         str(tmp_path), str(source / "__init__.py")],
+        timeout=30, capture_output=True, encoding="utf-8",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "许可证验签依赖加载失败" in result.stderr and "_rust" in result.stderr
