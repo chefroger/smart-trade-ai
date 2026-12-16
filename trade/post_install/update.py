@@ -1241,10 +1241,10 @@ def _check_upgrade_license(trade_dir: Path, previous: int, *, warn=None) -> bool
             result = _probe_upgrade_license(trade_dir, current)
     if result == 0:  # 新版已能验证原签名
         return True
-    if result != previous:  # 原本能验证或失败类型发生变化，保留回滚保护
+    if previous == 0:  # 升级前验签成功、升级后失败，必须回滚
         return False
-    # 同码失败允许安装修复版本，实际使用权限仍由运行时验签判定。
-    message = f"升级前后许可证验签均失败（退出码 {result}），继续安装。授权尚未验证，请在升级后检查授权状态。"
+    # 旧版异常可能被新版识别为无效签名，允许安装修复版本，权限仍由运行时验签判定。
+    message = f"升级前后许可证验签均失败（退出码 {previous} → {result}），继续安装。授权尚未验证，请在升级后检查授权状态。"
     logging.getLogger(__name__).warning(message)
     if warn is not None:  # 升级进度和最终报告均须可见
         warn(message)

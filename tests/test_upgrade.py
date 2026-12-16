@@ -582,14 +582,29 @@ class TestUpdateStepSeverity:
 
             return update_mod.update_trade()
 
-    @pytest.mark.parametrize(("before", "after"), [(0, 0), (0, 21), (0, 20), (20, 20), (1, 1), (21, 21)])
-    def test_license_probe_across_upgrade(self, tmp_path, monkeypatch, before, after):
+    @pytest.mark.parametrize(("before", "after", "expected"), [
+        (0, 0, "ok"), (20, 0, "ok"),
+        (0, 1, "rollback"), (0, 20, "rollback"), (0, 21, "rollback"),
+        (1, 1, "warn"), (20, 20, "warn"), (21, 21, "warn"),
+        (1, 21, "warn"), (20, 21, "warn"), (21, 20, "warn"),
+    ])
+    def test_license_probe_across_upgrade(self, tmp_path, monkeypatch, before, after, expected):
+        """覆盖成功、原有故障和验签回归，独立断言升级与警告结果。"""
+        self._exercise_license_upgrade(tmp_path, monkeypatch, before, after, expected)
+
+    def test_legacy_list_expiry_upgrade(self, tmp_path, monkeypatch):
+        """旧版读取列表异常，新版拒绝签名，允许升级但继续限制运行时权限。"""
+        self._exercise_license_upgrade(tmp_path, monkeypatch, 1, 21, "warn", legacy=True)
+
+    def _exercise_license_upgrade(self, tmp_path, monkeypatch, before, after, expected, *, legacy=False):
         """真实执行两次隔离探针，验证放行、警告和回退，保留签名字节。"""
         import base64
         import hashlib
+        import io
         import json
         import subprocess
         import venv
+        import zipfile
 
         crypto = pytest.importorskip("cryptography")
         from cryptography.hazmat.primitives import serialization
@@ -597,6 +612,18 @@ class TestUpdateStepSeverity:
 
         monkeypatch.setenv("TRADE_HOME", str(tmp_path))
         monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+        if legacy:  # 从真实历史提交取出 T3 之前的验签实现，不伪造旧探针结果
+            revision = "99625ec750734b6882dcc1fa64d3df94d50de60e"
+            root = Path(__file__).resolve().parents[1]
+            if subprocess.run(["git", "cat-file", "-e", revision], cwd=root).returncode:
+                pytest.skip("浅克隆缺少旧版提交，常规跨码矩阵仍执行")
+            archive = subprocess.check_output([
+                "git", "archive", "--format=zip", revision, "trade/__init__.py", "trade/bootstrap.py",
+                "trade/license.py", "trade/packaged.py", "trade/hermes_compat.py", "trade/post_install",
+                "pyproject.toml",
+            ], cwd=root)
+            with zipfile.ZipFile(io.BytesIO(archive)) as files:
+                files.extractall(tmp_path / "legacy")
         # 隔离解释器不允许触发本机 pip 修复。
         monkeypatch.setattr(_update_mod, "_trade_venv_python", lambda: None)
         env = tmp_path / "probe"
@@ -610,7 +637,7 @@ class TestUpdateStepSeverity:
         key = ed25519.Ed25519PrivateKey.generate()
         public = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
         payload = ("20990101" + hashlib.sha256(b"host:test").hexdigest().upper()).encode()
-        raw = json.dumps({"activated": True, "_machine_id": "host:test", "expires_at": "2099-01-01",
+        raw = json.dumps({"activated": True, "_machine_id": "host:test", "expires_at": [1] if legacy else "2099-01-01",
                           "signature": base64.urlsafe_b64encode(key.sign(payload)).decode()}).encode()
         original = tmp_path / "data" / "license.json"
         original.parent.mkdir()
@@ -625,13 +652,17 @@ class TestUpdateStepSeverity:
             scenario = after if probes else before
             # 用全新解释器模拟缺失源码、缺加密库、替换公钥和完好环境。
             paths = [] if scenario == 1 else [str(Path(__file__).resolve().parents[1])]
-            if scenario in (0, 21):  # 仅引入真实已安装依赖
+            if legacy and not probes:  # 首次探针必须运行旧版代码，复验使用当前源码
+                paths = [str(tmp_path / "legacy")]
+            if scenario in (0, 21) or legacy:  # 仅引入真实已安装依赖
                 paths.append(str(Path(crypto.__file__).resolve().parents[1]))
             setup = f"import sys; sys.path.extend({paths!r})"
             if scenario == 0:  # 临时公钥仅对隔离解释器有效
                 setup += f"; from trade import license; license._PUBLIC_KEY_BYTES = {public!r}"
             (packages / "probe.pth").write_text(setup + "\n", encoding="utf-8")
             result = subprocess.run(cmd, **kwargs)
+            if legacy and not probes:  # 确认旧版失败确实源于列表而非缺失模块
+                assert "AttributeError" in result.stderr and "replace" in result.stderr
             probes.append((Path(cmd[-1]), result.returncode))
             return result
 
@@ -642,11 +673,20 @@ class TestUpdateStepSeverity:
         assert backup.read_bytes() == original.read_bytes() == raw
         rollback = any(call.args[0][:3] == ["git", "reset", "--keep"]
                        for call in self.last_subprocess.run.call_args_list)
-        assert rollback == (before != after)
-        assert result["ok"] == (before == after)
+        assert rollback == (expected == "rollback")
+        assert result["ok"] == (expected != "rollback")
         for field in ("warnings", "messages"):
-            warned = any(f"验签均失败（退出码 {after}）" in msg for msg in result[field])
-            assert warned == (before == after != 0)
+            notices = [msg for msg in result[field] if "验签均失败" in msg]
+            assert len(notices) == int(expected == "warn")
+            if notices:  # 进度与最终报告均保留前后两次结果
+                assert f"{before} → {after}" in notices[0]
+        if legacy:  # 放行升级不等于恢复付费权限，检查后也不能改写原件
+            from trade import license as lic
+
+            monkeypatch.setattr(lic, "_LICENSE_FILE", original)
+            assert lic.status()["status"] == "tampered"
+            assert lic.check_license()[0] is False
+            assert original.read_bytes() == raw
 
     def test_skills_failure_does_not_block_restart(self):
         """skills 安装/更新失败只算警告，升级仍应 ok=True 以便重启到新代码。"""
