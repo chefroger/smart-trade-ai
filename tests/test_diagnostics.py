@@ -269,3 +269,53 @@ def test_shifted_port(monkeypatch):
         "health": "ok",
         "ready": "timeout",
     }
+
+
+# ==== 独立入口与证据范围 ====
+def test_diagnostic_entry_without_post_install(tmp_path):
+    """以 -m 的执行方式加载入口，安装包初始化会抛错时仍输出同一报告。"""
+    normal = tmp_path / "normal.json"
+    isolated = tmp_path / "isolated.json"
+    subprocess.run(
+        [sys.executable, "-S", "-m", "trade.diagnostics", "--output", str(normal)],
+        check=True,
+        timeout=20,
+    )
+    script = """
+import runpy, sys
+class BrokenInstall:
+    def find_spec(self, fullname, path=None, target=None):
+        '''模拟安装模块顶层损坏。'''
+        if fullname == 'trade.post_install' or fullname.startswith('trade.post_install.'):
+            raise RuntimeError('broken installation')
+sys.meta_path.insert(0, BrokenInstall())
+runpy.run_module('trade.diagnostics', run_name='__main__', alter_sys=True)
+assert not any(name.startswith('trade.post_install') for name in sys.modules)
+"""
+    subprocess.run(
+        [sys.executable, "-S", "-c", script, "--output", str(isolated)], check=True, timeout=20
+    )
+    assert json.loads(isolated.read_text(encoding="utf-8")) == json.loads(
+        normal.read_text(encoding="utf-8")
+    )
+
+
+@pytest.mark.parametrize(
+    ("quick", "expected"),
+    [
+        ("failed", "数据库快检异常"),
+        ("missing", "数据库快检未找到文件"),
+        ("ok", "数据库快检通过"),
+    ],
+)
+def test_summary_limits_claims_to_probes(quick, expected):
+    """探针响应与数据库完整性分开描述，不暗示聊天授权或模型已可用。"""
+    report = {
+        "service": {"listener": "owned", "health": "ok", "ready": "ok"},
+        "quick_check": quick,
+        "api": "tls_ok",
+    }
+    lines = diag.summary(report).splitlines()
+    assert lines[0] == "本机服务已响应，业务读取检查通过。"
+    assert expected in lines[1]
+    assert "未检查许可证状态、API Key 是否已配置或 Hermes 是否可用" in lines[-1]

@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 from trade import __version__
 from trade.diagnostic_events import LIMIT, safe_event, version
-from trade.post_install.skills import _get_hermes_home, _get_trade_home
+from trade.home_paths import _get_hermes_home, _get_trade_home
 
 # ==== 本地记录与只读检查 ====
 HOSTS = {
@@ -286,7 +286,7 @@ def summary(data):
     elif status["ready"] != "ok":  # 后台工作线程或数据库尚未响应
         lines.append("服务有响应，业务检查未通过。请稍后再试。")
     else:
-        lines.append("本机服务和数据库访问目前正常。")
+        lines.append("本机服务已响应，业务读取检查通过。")
     lines.append(
         "数据库快检"
         + {
@@ -301,6 +301,7 @@ def summary(data):
             data["api"], "外部接口连接未确认。"
         )
     )
+    lines.append("未检查许可证状态、API Key 是否已配置或 Hermes 是否可用。")
     return "\n".join(lines)
 
 

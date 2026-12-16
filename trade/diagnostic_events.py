@@ -104,7 +104,7 @@ def safe_event(raw):
 def record(event, exc=None, **fields):
     """尽力追加，日志不可写或元数据不可用时不改变应用行为。"""
     try:
-        from trade.post_install.skills import _get_trade_home
+        from trade.home_paths import _get_trade_home
 
         if exc is not None:  # 不格式化异常消息、源码和局部变量
             frames = []

@@ -189,7 +189,7 @@ if ($SelfTestProc.ExitCode -ne 0) {
     throw "冻结包导入自检失败（退出码 $($SelfTestProc.ExitCode)），禁止继续产出有缺依赖的安装包。"
 }
 # 独立诊断必须自带运行时，主程序及 _internal 损坏时仍可启动。
-& $VenvPython -m PyInstaller --clean --noconfirm --onefile --windowed --noupx --name SmartTradeDiagnostics --add-data "$RepoRoot\pyproject.toml;." --paths $RepoRoot --specpath "$RepoRoot\build" --exclude-module fastapi --exclude-module uvicorn --exclude-module hermes_cli --exclude-module trade.app "$RepoRoot\trade\diagnostics.py"
+& $VenvPython -m PyInstaller --clean --noconfirm --onefile --windowed --noupx --name SmartTradeDiagnostics --add-data "$RepoRoot\pyproject.toml;." --paths $RepoRoot --specpath "$RepoRoot\build" --exclude-module fastapi --exclude-module uvicorn --exclude-module hermes_cli --exclude-module trade.app --exclude-module trade.post_install "$RepoRoot\trade\diagnostics.py"
 if ($LASTEXITCODE -ne 0) { throw "独立诊断打包失败" }
 $DiagExe = Join-Path $RepoRoot "dist\SmartTradeDiagnostics.exe"
 $DiagHome = Join-Path $RepoRoot ("build\diagnosis-" + [guid]::NewGuid())
